@@ -1,0 +1,112 @@
+# ============================================================
+# Governium .gitignore
+# Covers: Python, Node (frontend), Terraform, IDE, secrets
+# CRITICAL: .env MUST stay here — it contains ANTHROPIC_API_KEY
+# ============================================================
+
+# --- Secrets & Environment (NEVER commit these) ---
+# There are .env files in THREE locations:
+#   claude_architect_lab/.env
+#   claude_architect_lab/fidic_agent/.env
+#   frontend/.env
+# This pattern catches all of them recursively.
+.env
+.env.*
+*.pem
+*.key
+secrets/
+
+# --- Infrastructure (separate repo: governium-infra) ---
+# The infra code lives in infrastructure/ but has its own git repo.
+# Exclude it from the app repo entirely.
+infrastructure/
+
+# --- Archives (old tarballs, not source code) ---
+*.tar.gz
+
+# --- Terraform state (CONTAINS SECRETS — never commit) ---
+*.tfstate
+*.tfstate.*
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+*.egg
+dist/
+build/
+eggs/
+*.whl
+pip-log.txt
+pip-delete-this-directory.txt
+.venv/
+venv/
+env/
+.python-version
+
+# --- pytest ---
+.pytest_cache/
+htmlcov/
+.coverage
+.coverage.*
+coverage.xml
+*.cover
+
+# --- Project-specific data (local dev artifacts) ---
+# ChromaDB local vector store — NEVER commit (DEC-002: ChromaDB on EFS, not in repo)
+vector_store/
+chroma_data/
+# Local session/audit JSON files — replaced by DynamoDB in production
+local_data/
+# Ingested document cache
+documents/
+uploads/
+# Dev run output files (local testing artifacts)
+dry_run_output.txt
+dry_run_v2.txt
+wet_run_v2.txt
+
+# --- spaCy models (downloaded at build time, not committed) ---
+**/en_core_web_*/
+**/bg_core_news_*/
+
+# --- Node / Frontend ---
+node_modules/
+.npm
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnp.*
+
+# --- Vite / React build output ---
+frontend/dist/
+frontend/build/
+*.local
+
+# --- Terraform (if any TF files end up here) ---
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraform.lock.hcl
+
+# --- IDE ---
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# --- OS ---
+*.log
+*.tmp
+*.bak

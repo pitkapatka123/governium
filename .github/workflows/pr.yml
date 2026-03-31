@@ -1,0 +1,250 @@
+# ============================================================
+# Governium — PR Validation Pipeline
+# Ref: GOV/ARCH/WP/2026-001 v1.0, Section 11
+# Compliance items: #72, #73, #57
+#
+# Runs on every PR to dev, staging, or main.
+# ALL checks must pass before merge is allowed.
+#
+# Pipeline order (fail-fast — cheapest/fastest checks first):
+#   1. Gitleaks        — secret scanning (#72)
+#   2. SonarCloud+Snyk — SAST + SCA (#73)       ← needs gitleaks
+#   3. pip-licenses    — SBOM + GPL detection (#57) ← needs gitleaks
+#   4. Tests           — pytest suite               ← needs gitleaks
+#
+# Jobs 2-4 run in parallel once gitleaks passes.
+# ============================================================
+
+name: PR Validation
+
+on:
+  pull_request:
+    branches: [dev, staging, main]
+  push:
+    branches: [dev, staging, main]
+
+# Cancel in-progress runs for the same PR (saves CI minutes)
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write
+
+env:
+  PYTHON_VERSION: "3.12"
+  AWS_REGION: eu-west-1
+
+jobs:
+  # -------------------------------------------------------
+  # Job 1: Gitleaks — Secret Scanning
+  # Compliance: #72 (Gitleaks Secret Scanning)
+  # Blocks on: ANY finding (zero tolerance for secrets)
+  #
+  # WHY first: If secrets are in the diff, nothing else
+  # matters — the PR must be rejected immediately and the
+  # secret rotated. Running this first saves CI minutes
+  # because all other jobs depend on it passing.
+  # -------------------------------------------------------
+  gitleaks:
+    name: "🔑 Gitleaks — Secret Scan"
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # Fetch full history so gitleaks can scan the entire diff.
+          # On PRs this scans the diff; on push it scans new commits.
+          fetch-depth: 0
+
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # GITLEAKS_LICENSE is optional for public repos.
+          # For private repos on the free plan, gitleaks-action
+          # works without a license key — it just won't post
+          # inline PR comments. The scan still runs and blocks.
+
+  # -------------------------------------------------------
+  # Job 2: Security Scanning — SonarCloud + Snyk
+  # Compliance: #73 (SAST + Dependency Scanning)
+  #
+  # Uses AWS OIDC to fetch scanner tokens from Secrets Manager,
+  # then runs SonarCloud (SAST + quality gate) and Snyk (SCA).
+  #
+  # WHY: SonarCloud catches code-quality and security issues
+  # (SQL injection, XSS, hardcoded creds, etc.). Snyk catches
+  # known CVEs in Python dependencies. Together they cover
+  # static analysis and supply-chain risk.
+  # -------------------------------------------------------
+  security-scan:
+    needs: [gitleaks]
+    name: "Security Scan — SonarCloud + Snyk"
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Get AWS credentials
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Load scanner tokens
+        uses: aws-actions/aws-secretsmanager-get-secrets@v2
+        with:
+          secret-ids: |
+            github/governium/scanners
+          name-transformation: uppercase
+          parse-json-secrets: true
+
+      - name: Export tokens
+        run: |
+          echo "SONAR_TOKEN=$GITHUB_GOVERNIUM_SCANNERS_SONAR_GHA_TOKEN" >> $GITHUB_ENV
+          echo "SNYK_TOKEN=$GITHUB_GOVERNIUM_SCANNERS_SNYK_GHA_TOKEN"   >> $GITHUB_ENV
+
+      - name: SonarCloud scan
+        uses: SonarSource/sonarqube-scan-action@v7
+        env:
+          SONAR_TOKEN: ${{ env.SONAR_TOKEN }}
+          SONAR_HOST_URL: https://sonarcloud.io
+        with:
+          args: >
+            -Dsonar.organization=${{ vars.SONAR_ORG_KEY }}
+            -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY }}
+            -Dsonar.sources=.
+            -Dsonar.exclusions=tests/**,.github/**,**/*.md,flowcharts/**,frontend/node_modules/**
+            -Dsonar.coverage.exclusions=**
+
+      - name: Pass SonarCloud quality gate
+        uses: SonarSource/sonarqube-quality-gate-action@v1.1.0
+        env:
+          SONAR_TOKEN: ${{ env.SONAR_TOKEN }}
+          SONAR_HOST_URL: https://sonarcloud.io
+        timeout-minutes: 5
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Snyk SCA (Python 3.12) — fail on High
+        uses: snyk/actions/python-3.12@master
+        env:
+          SNYK_TOKEN: ${{ env.SNYK_TOKEN }}
+        with:
+          args: --all-projects --severity-threshold=high
+
+  # -------------------------------------------------------
+  # Job 3: pip-licenses — SBOM & License Compliance
+  # Compliance: #57 (Open Source SBOM)
+  # Blocks on: GPL or AGPL dependency without legal approval
+  #
+  # WHY: GPL/AGPL in a SaaS product can require source code
+  # disclosure. FIDIC-related code is trade-secret-protected
+  # (ЗЗТТ, item #36). A GPL dependency that forces disclosure
+  # conflicts with trade secret protection.
+  #
+  # WHY not rely on Snyk's license detection alone: Snyk flags
+  # licenses but doesn't support an explicit block + allowlist
+  # workflow required for legal review. pip-licenses --fail-on
+  # gives a hard gate that forces legal sign-off before merge.
+  #
+  # KNOWN ISSUE: Pandoc is GPL-2+ (compliance item #56).
+  # Pandoc is NOT a Python dependency — it's a system binary
+  # used in the ingestion pipeline. pip-licenses won't catch
+  # it. Item #56 requires separate legal analysis. If risk:
+  # replace with python-docx (MIT) for DOCX processing.
+  # -------------------------------------------------------
+  pip-licenses:
+    name: "📜 pip-licenses — SBOM & License Check"
+    needs: [gitleaks]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pip-licenses>=4.0.0
+
+      - name: Generate SBOM
+        run: |
+          # Generate full SBOM in JSON format (machine-readable)
+          pip-licenses \
+            --format=json \
+            --with-urls \
+            --with-description \
+            --output-file=sbom.json
+
+          # Also generate human-readable table for CI log
+          echo "=== Software Bill of Materials ==="
+          pip-licenses --format=table --with-urls
+
+      - name: Check for GPL/AGPL licenses
+        run: |
+          # Fail if any GPL or AGPL licensed package is found.
+          # --fail-on: exit non-zero if any package matches these licenses.
+          # This blocks the PR until legal analysis is completed and
+          # the package is either replaced or explicitly approved.
+          #
+          # To approve a specific GPL package after legal review, add it
+          # to an allowlist file and use --ignore-packages. Document the
+          # legal analysis in DECISIONS.md.
+          pip-licenses \
+            --fail-on="GPL-2.0-only;GPL-2.0-or-later;GPL-3.0-only;GPL-3.0-or-later;AGPL-3.0-only;AGPL-3.0-or-later" \
+            --format=table
+
+      - name: Upload SBOM
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: sbom.json
+          retention-days: 90
+
+  # -------------------------------------------------------
+  # Job 4: Tests — pytest
+  # Blocks on: ANY test failure
+  #
+  # WHY: Tests enforce behavioral decisions (see white paper
+  # Section 6.4). A failing test means a settled decision
+  # is being violated.
+  # -------------------------------------------------------
+  tests:
+    needs: [gitleaks]
+    name: "Tests — pytest"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Run tests
+        run: |
+          pytest tests/ \
+            --tb=short \
+            --no-header \
+            -q \
+            || test $? -eq 5

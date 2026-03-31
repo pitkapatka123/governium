@@ -1,0 +1,33 @@
+# ============================================================
+# Governium — Pre-commit Hooks
+# Compliance item #72: Gitleaks secret scanning
+#
+# Install: pre-commit install
+# Run on all files: pre-commit run --all-files
+# Scan full history: gitleaks detect --source . --verbose
+#
+# WHY: Secrets in git history are permanent. Even if you delete
+# the file, the secret exists in every clone's .git/objects.
+# The only fix is rotating the secret. Catching it before
+# commit prevents this entirely.
+# ============================================================
+
+repos:
+  # Gitleaks — detect secrets (API keys, passwords, tokens)
+  # Blocks commit if any secret pattern is found
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.21.2
+    hooks:
+      - id: gitleaks
+
+  # Trailing whitespace and file hygiene
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-added-large-files
+        args: ['--maxkb=500']
+      - id: check-merge-conflict
+      - id: detect-private-key

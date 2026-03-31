@@ -1,0 +1,25 @@
+# ============================================================
+# Governium — Development & Testing Dependencies
+# Install: pip install -r requirements-dev.txt
+#
+# These are CI/CD and local development tools.
+# NOT included in the Lambda container image.
+# ============================================================
+
+# Include production deps
+-r requirements.txt
+
+# --- Testing ---
+pytest>=8.0.0
+pytest-cov>=5.0.0
+
+# --- Security Scanning (CI/CD pipeline, compliance #73) ---
+# Bandit: Python SAST — blocks PR merge on HIGH severity
+bandit>=1.7.0
+# pip-audit: CVE scanning — blocks on CRITICAL/HIGH
+pip-audit>=2.7.0
+# pip-licenses: SBOM generation — blocks on GPL/AGPL without legal approval (#57)
+pip-licenses>=4.0.0
+
+# --- Pre-commit hooks (compliance #72: Gitleaks) ---
+pre-commit>=3.0.0

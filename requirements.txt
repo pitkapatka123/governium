@@ -1,0 +1,48 @@
+# ============================================================
+# Governium — Production Dependencies
+# Install: pip install -r requirements.txt
+#
+# These packages are included in the Lambda container image.
+# Keep this list minimal — every package increases cold start.
+# Dev/test tools go in requirements-dev.txt instead.
+# ============================================================
+
+# --- LLM Client ---
+# Anthropic Claude API (Opus for reasoning, Sonnet for classification/reranking)
+# DEC-005: Model routing is Sonnet for chat/classification/reranking, Opus for everything else
+anthropic>=0.39.0
+
+# --- Vector Database ---
+# DEC-002: ChromaDB on EFS with SQS-serialized writes
+# DO NOT bake ChromaDB data into container images (GDPR Art.17 violation)
+chromadb>=0.5.0
+
+# --- Embeddings ---
+# Model: paraphrase-multilingual-MiniLM-L12-v2 (BG+EN support)
+# Downloaded at container build time, not at runtime
+sentence-transformers>=3.0.0
+
+# --- Document Processing ---
+# PyMuPDF: PDF text extraction (replaces pdfplumber — faster, fewer deps)
+PyMuPDF>=1.24.0
+# python-docx: DOCX text extraction for ingestion pipeline
+python-docx>=1.1.0
+# openpyxl: XLSX reading for tabular document ingestion
+openpyxl>=3.1.0
+# xlrd: Legacy XLS file support (openpyxl rejects .xls)
+xlrd>=2.0.0
+
+# --- PII Detection ---
+# spaCy NER pipeline for BG/EN named entity recognition
+# Models downloaded separately: python -m spacy download en_core_web_sm
+# Bulgarian model: bg_core_news_sm (if available) or custom NER
+spacy>=3.7.0
+
+# --- AWS SDK ---
+# Used for: Secrets Manager, DynamoDB, S3, SQS
+boto3>=1.35.0
+
+# --- Config ---
+# Local development only — production reads from Secrets Manager (DEC-001)
+# .env file must NEVER be committed to git
+python-dotenv>=1.0.0
