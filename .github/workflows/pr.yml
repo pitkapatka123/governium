@@ -35,7 +35,7 @@ permissions:
 
 env:
   PYTHON_VERSION: "3.12"
-  AWS_REGION: eu-west-1
+  AWS_REGION: eu-central-1
 
 jobs:
   # -------------------------------------------------------
