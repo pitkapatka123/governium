@@ -193,7 +193,7 @@ jobs:
 
           # Also generate human-readable table for CI log
           echo "=== Software Bill of Materials ==="
-          pip-licenses --format=table --with-urls
+          pip-licenses --format=plain --with-urls
 
       - name: Check for GPL/AGPL licenses
         run: |
