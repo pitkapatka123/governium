@@ -8,11 +8,11 @@
 #
 # Pipeline order (fail-fast — cheapest/fastest checks first):
 #   1. Gitleaks        — secret scanning (#72)
-#   2. SonarCloud+Snyk — SAST + SCA (#73)       ← needs gitleaks
-#   3. pip-licenses    — SBOM + GPL detection (#57) ← needs gitleaks
-#   4. Tests           — pytest suite               ← needs gitleaks
+#   2. SonarCloud+Snyk — SAST + SCA (#73)          ← needs gitleaks
+#   3. pip-licenses    — SBOM + GPL detection (#57) ← needs security-scan
+#   4. Tests           — pytest suite               ← needs pip-licenses
 #
-# Jobs 2-4 run in parallel once gitleaks passes.
+# Jobs run sequentially — any failure stops the pipeline.
 # ============================================================
 
 name: PR Validation
@@ -167,7 +167,7 @@ jobs:
   # -------------------------------------------------------
   pip-licenses:
     name: "📜 pip-licenses — SBOM & License Check"
-    needs: [gitleaks]
+    needs: [security-scan]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -226,7 +226,7 @@ jobs:
   # is being violated.
   # -------------------------------------------------------
   tests:
-    needs: [gitleaks]
+    needs: [pip-licenses]
     name: "Tests — pytest"
     runs-on: ubuntu-latest
     steps:
