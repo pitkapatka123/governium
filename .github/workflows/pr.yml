@@ -207,7 +207,7 @@ jobs:
           # legal analysis in DECISIONS.md.
           pip-licenses \
             --fail-on="GPL-2.0-only;GPL-2.0-or-later;GPL-3.0-only;GPL-3.0-or-later;AGPL-3.0-only;AGPL-3.0-or-later" \
-            --format=table
+            --format=plain
 
       - name: Upload SBOM
         if: always()
