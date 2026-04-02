@@ -1,16 +1,70 @@
 import json
 import time
+import logging
 import anthropic
-from .config import MAIN_MODEL, API_KEY
+from .config import MAIN_MODEL, get_api_key
 from .prompts.system_prompt import build_system_prompt
 from .tools.deadline import calculate_deadline
 from .tools.notice import generate_notice
 from .tools.orchestrator import determine_procedure
 
+logger = logging.getLogger(__name__)
+
 MAX_TOOL_LOOP = 10
 MAX_HISTORY = 10
+MAX_SEARCHES = 4
 TOOL_RETRIES = 2
 RETRY_DELAY = 1.0
+
+# ============================================================
+# Zero-search hard block — keyword lists
+# Ref: Whitepaper Phase 2 task #28,62; ADR #6
+#
+# WHY code-level, not prompt-level: the system prompt already ASKS
+# Claude to search 4 times, but Claude the model decides whether to
+# call tools. It can — and does — skip searching when it has enough
+# FIDIC knowledge in its training data. A prompt instruction is a
+# suggestion; Python code is a wall. The model cannot override this.
+#
+# WHY the greeting exemption is deliberately narrow: false positives
+# (blocking a casual message) cost the user a rephrase. False negatives
+# (giving ungrounded legal advice) cost the client real money and
+# missed deadlines. The keyword lists are intentionally aggressive.
+# ============================================================
+
+# Keywords that indicate a substantive query requiring contract search.
+# If ANY of these appear in the user message (case-insensitive), the
+# zero-search block applies — no greeting exemption.
+_KEYWORDS_EN = frozenset([
+    "claim", "notice", "clause", "sub-clause", "deadline", "extension",
+    "time", "cost", "delay", "variation", "payment", "dispute",
+    "termination", "force majeure", "employer", "contractor", "engineer",
+    "fidic", "contract", "right", "obligation", "entitlement", "damages",
+    "penalty", "liquidated", "indemnity", "warranty", "defect", "retention",
+    "bond", "guarantee", "insurance", "subcontract", "design", "drawing",
+    "specification", "eot", "dab", "daab",
+])
+
+_KEYWORDS_BG = frozenset([
+    "претенция", "уведомление", "клауза", "подклауза", "срок",
+    "удължаване", "време", "разход", "забавяне", "вариация", "плащане",
+    "спор", "прекратяване", "форсмажор", "работодател", "изпълнител",
+    "инженер", "фидик", "договор", "право", "задължение", "щети",
+    "неустойка", "гаранция", "дефект", "застраховка", "подизпълнител",
+    "проект", "чертеж", "спецификация",
+])
+
+# Bilingual error returned when the agent produces a response without
+# searching contract documents. This is NOT a suggestion to the model —
+# it replaces the model's response entirely in Python.
+_ZERO_SEARCH_ERROR = (
+    "⚠️ СИСТЕМНА ГРЕШКА: Не бяха извършени търсения в документите. "
+    "Отговорът не може да бъде предоставен без справка с договорните "
+    "документи. Моля, преформулирайте въпроса си.\n\n"
+    "⚠️ SYSTEM ERROR: No document searches were performed. Response "
+    "cannot be provided without consulting the contract documents. "
+    "Please rephrase your question."
+)
 
 # Module-level client — reuses connection pool across requests (important on Lambda)
 _client = None
@@ -18,7 +72,7 @@ _client = None
 def _get_client():
     global _client
     if _client is None:
-        _client = anthropic.Anthropic(api_key=API_KEY)
+        _client = anthropic.Anthropic(api_key=get_api_key())
     return _client
 
 
@@ -197,6 +251,112 @@ def _stamp_disclaimer(text: str) -> str:
         timestamp=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     )
 
+
+# ============================================================
+# Greeting detection for zero-search exemption
+# Ref: Whitepaper Phase 2 task #28,62
+# ============================================================
+
+def _is_greeting(user_message: str) -> bool:
+    """
+    Determine if a message is a casual greeting that doesn't need contract searches.
+
+    A message is a greeting ONLY if ALL of these are true:
+    1. Under 50 characters (substantive queries are longer)
+    2. Contains NONE of the contract-related keywords (EN or BG)
+
+    This is intentionally narrow. A message like "What is clause 20.1?"
+    is 22 chars but contains "clause" — it's NOT a greeting.
+    """
+    if len(user_message) >= 50:
+        return False
+
+    lower = user_message.lower()
+    for kw in _KEYWORDS_EN:
+        if kw in lower:
+            return False
+    for kw in _KEYWORDS_BG:
+        if kw in lower:
+            return False
+
+    return True
+
+
+# ============================================================
+# Message sanitization — prevents Anthropic API 400 errors
+# Ref: anthropic.BadRequestError: "user messages must have non-empty content"
+#
+# WHY this happens: during multi-turn tool use conversations, empty
+# content blocks can accumulate in the messages array (e.g., an empty
+# tool_result, or an assistant message with no text after tool execution).
+# When these are replayed on the next API call, the Anthropic API
+# rejects them with a 400 error.
+# ============================================================
+
+def _sanitize_messages(messages: list) -> list:
+    """
+    Remove messages with empty or effectively-empty content before API calls.
+
+    Strips:
+    - content is empty string "", None, or empty list []
+    - content is a list containing only empty text blocks
+    """
+    cleaned = []
+    for i, msg in enumerate(messages):
+        content = msg.get("content")
+
+        # Empty string, None, or missing
+        if not content and content != 0:
+            logger.warning("Sanitized empty message at index %d, role=%s", i, msg.get("role"))
+            continue
+
+        # Empty list
+        if isinstance(content, list) and len(content) == 0:
+            logger.warning("Sanitized empty message at index %d, role=%s", i, msg.get("role"))
+            continue
+
+        # List of only empty text blocks: [{"type": "text", "text": ""}]
+        if isinstance(content, list) and all(
+            isinstance(b, dict) and b.get("type") == "text" and not b.get("text")
+            for b in content
+        ):
+            logger.warning("Sanitized empty message at index %d, role=%s", i, msg.get("role"))
+            continue
+
+        cleaned.append(msg)
+
+    return cleaned
+
+
+def _get_tools_for_call(messages):
+    """
+    Return the tool definitions to send with the next API call.
+
+    Search cap (MAX_SEARCHES=4): after search_contract has been called 4
+    times in this invocation, remove it from the available tools. The model
+    physically cannot call it a 5th time.
+
+    WHY 4 searches:
+      4 is the sweet spot from the original design: (1) direct hit,
+      (2) broader context, (3) scope check, (4) cross-reference.
+      Each additional search adds ~1000 tokens to context AND triggers
+      a full context re-send to the Anthropic API. At Opus pricing,
+      18 searches means the system prompt + full history is sent 5-6
+      times, each time larger — costs compound from ~$3 to ~$6+ per session.
+
+    This does NOT affect determine_procedure, calculate_deadline, or
+    generate_notice — only search_contract is capped.
+    """
+    search_count = _count_search_calls(messages)
+    if search_count >= MAX_SEARCHES:
+        logger.info(
+            "SEARCH CAP: %d searches reached, removing search_contract from available tools",
+            search_count,
+        )
+        return [t for t in TOOL_DEFINITIONS if t["name"] != "search_contract"]
+    return TOOL_DEFINITIONS
+
+
 def _run_tool_loop(response, messages, client, system_prompt, data_source, tool_loop_count):
     """Run the standard tool execution loop. Returns (final_response, updated_tool_loop_count)."""
     while response.stop_reason == "tool_use" and tool_loop_count < MAX_TOOL_LOOP:
@@ -215,11 +375,17 @@ def _run_tool_loop(response, messages, client, system_prompt, data_source, tool_
         messages.append({"role": "assistant", "content": response.content})
         messages.append({"role": "user", "content": tool_results})
 
+        # Sanitize before every API call to prevent 400 errors
+        messages[:] = _sanitize_messages(messages)
+
+        # Cap search_contract at MAX_SEARCHES — other tools remain available
+        tools = _get_tools_for_call(messages)
+
         response = client.messages.create(
             model=MAIN_MODEL,
             max_tokens=4096,
             system=system_prompt,
-            tools=TOOL_DEFINITIONS,
+            tools=tools,
             messages=messages
         )
 
@@ -232,6 +398,15 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
     Returns (response_text, updated_messages).
     Does NOT mutate the input list — works on a copy.
     """
+    # --- Empty message guard ---
+    # Anthropic API rejects empty user messages with 400. Catch it early
+    # before wasting an API call.
+    if not user_message or not user_message.strip():
+        return (
+            "Моля, въведете въпрос или съобщение. / Please enter a question or message.",
+            list(messages),
+        )
+
     client = _get_client()
     system_prompt = build_system_prompt(contract_context)
 
@@ -256,11 +431,14 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
 
     messages.append({"role": "user", "content": user_message})
 
+    # Sanitize before API call to prevent 400 errors from corrupt history
+    messages = _sanitize_messages(messages)
+
     response = client.messages.create(
         model=MAIN_MODEL,
         max_tokens=4096,
         system=system_prompt,
-        tools=TOOL_DEFINITIONS,
+        tools=_get_tools_for_call(messages),
         messages=messages
     )
 
@@ -286,11 +464,13 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
             {"type": "text", "text": "[SYSTEM — not from the user, do not acknowledge this message] " + nudge}
         ]})
 
+        messages = _sanitize_messages(messages)
+
         response = client.messages.create(
             model=MAIN_MODEL,
             max_tokens=4096,
             system=system_prompt,
-            tools=TOOL_DEFINITIONS,
+            tools=_get_tools_for_call(messages),
             messages=messages
         )
 
@@ -300,7 +480,7 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
 
     search_count = _count_search_calls(messages)
 
-# CROSS-SEARCH CONTRADICTION CHECK
+    # CROSS-SEARCH CONTRADICTION CHECK
     if not is_event and search_count >= 2:
         from .data.reranker import check_cross_contradictions
         search_rounds = _collect_search_results(messages)
@@ -325,17 +505,44 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
                     {"type": "text", "text": f"[SYSTEM — not from the user, do not acknowledge this message] {warning_text}"}
                 ]})
 
+                messages = _sanitize_messages(messages)
+
                 response = client.messages.create(
                     model=MAIN_MODEL,
                     max_tokens=4096,
                     system=system_prompt,
-                    tools=TOOL_DEFINITIONS,
+                    tools=_get_tools_for_call(messages),
                     messages=messages
                 )
                 print(f"[DEBUG] Cross-check: {len(contradictions)} contradictions, scope_warning={scope_warning}")
 
     search_count = _count_search_calls(messages)
     print(f"[DEBUG] search_contract called {search_count} times | event_workflow: {is_event}")
+
+    # ============================================================
+    # ZERO-SEARCH HARD BLOCK
+    # Ref: Whitepaper Phase 2 task #28,62; ADR #6
+    #
+    # If the model produced a response without calling search_contract
+    # even once, and the query is NOT a greeting, BLOCK the response.
+    # The model's output is discarded. The user gets a bilingual error.
+    #
+    # WHY: Claude has extensive FIDIC knowledge in its training data.
+    # It produces confident, detailed, potentially WRONG advice based
+    # on standard FIDIC rather than the client's actual contract
+    # (which may have Particular Conditions amending clause deadlines,
+    # thresholds, or procedures). ADR #6 says ZERO hardcoded FIDIC
+    # content — using training knowledge is the same violation.
+    # ============================================================
+    if search_count == 0 and not _is_greeting(user_message):
+        logger.warning(
+            "ZERO-SEARCH BLOCK: Blocked response for query: %.100s. search_count=0.",
+            user_message,
+        )
+        response_text = _ZERO_SEARCH_ERROR
+        response_text = _stamp_disclaimer(response_text)
+        messages.append({"role": "assistant", "content": response_text})
+        return response_text, messages
 
     text_block = next((b for b in response.content if b.type == "text"), None)
     response_text = text_block.text if text_block else "[No response]"

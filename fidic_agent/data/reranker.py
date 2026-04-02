@@ -1,13 +1,13 @@
 import json
 import anthropic
-from ..config import CLASSIFIER_MODEL, API_KEY
+from ..config import CLASSIFIER_MODEL, get_api_key
 
 _client = None
 
 def _get_client():
     global _client
     if _client is None:
-        _client = anthropic.Anthropic(api_key=API_KEY)
+        _client = anthropic.Anthropic(api_key=get_api_key())
     return _client
 
 RERANK_PROMPT = """You are a search result evaluator for a construction project (FEC Popovich, 100 MWp solar plant, Bulgaria).

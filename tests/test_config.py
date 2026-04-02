@@ -1,0 +1,342 @@
+"""
+Tests for fidic_agent/config.py — production configuration module.
+
+Run from project root:
+    python -m pytest tests/test_config.py -v
+
+What these tests verify:
+    - Local mode reads API key from environment/dotenv, uses local defaults
+    - Lambda mode reads API key from Secrets Manager (mocked boto3)
+    - Secrets Manager failure raises RuntimeError, never falls back (ADR #9)
+    - Model strings are pinned constants, not overridable by env vars (#76)
+    - Resource names interpolate {env} correctly for dev/staging/prod
+    - EFS mount path differs between local and lambda modes
+    - API key is cached after first fetch (cold-start optimization)
+    - Utility functions (today_iso, today_bg) remain functional
+"""
+
+import os
+import json
+import importlib
+import pytest
+from unittest.mock import patch, MagicMock
+
+
+def _reload_config(**env_overrides):
+    """
+    Reload the config module with specific environment variables.
+    Removes RUNTIME/ENVIRONMENT/resource overrides not explicitly provided
+    to ensure clean defaults.
+    """
+    import fidic_agent.config as cfg
+
+    # Build a clean env: start from current, apply overrides
+    clean_env = {k: v for k, v in os.environ.items()}
+    # Remove config keys so defaults take effect unless overridden
+    for key in ["RUNTIME", "ENVIRONMENT", "DYNAMODB_TABLE", "S3_BUCKET",
+                "SQS_QUEUE_URL", "EFS_MOUNT_PATH", "COGNITO_USER_POOL_ID",
+                "COGNITO_CLIENT_ID", "LOG_LEVEL"]:
+        clean_env.pop(key, None)
+    clean_env.update(env_overrides)
+
+    with patch.dict(os.environ, clean_env, clear=True):
+        cfg._cached_api_key = None
+        importlib.reload(cfg)
+        return cfg
+
+
+# =============================================================
+# Local mode
+# =============================================================
+
+class TestLocalMode:
+    """Tests for RUNTIME=local (development) mode."""
+
+    def test_local_mode_is_default(self):
+        """RUNTIME defaults to 'local' when the env var is not set.
+        Contract: a developer cloning the repo and running without any
+        env setup gets local mode, not a broken Lambda attempt."""
+        cfg = _reload_config()
+        assert cfg.RUNTIME == "local"
+
+    def test_local_mode_api_key_from_env(self):
+        """In local mode, get_api_key() reads ANTHROPIC_API_KEY from environment.
+        Contract: local development uses .env / shell env for the API key,
+        not Secrets Manager (which requires AWS credentials)."""
+        cfg = _reload_config(RUNTIME="local")
+        cfg._cached_api_key = None
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-test-local-key"}):
+            key = cfg.get_api_key()
+        assert key == "sk-test-local-key"
+
+    def test_local_mode_default_environment(self):
+        """ENVIRONMENT defaults to 'dev' when not set.
+        Contract: local development points to dev resources by default."""
+        cfg = _reload_config(RUNTIME="local")
+        assert cfg.ENVIRONMENT == "dev"
+
+    def test_local_mode_efs_path(self):
+        """Local mode uses ./vector_store for ChromaDB.
+        Contract: EFS is not available on dev machines. The local directory
+        mimics the same ChromaDB layout for development parity."""
+        cfg = _reload_config(RUNTIME="local")
+        assert cfg.EFS_MOUNT_PATH == "./vector_store"
+
+
+# =============================================================
+# Lambda mode
+# =============================================================
+
+class TestLambdaMode:
+    """Tests for RUNTIME=lambda (production) mode."""
+
+    def test_lambda_mode_api_key_from_secrets_manager(self):
+        """In lambda mode, get_api_key() fetches from Secrets Manager and parses JSON.
+        Contract (DEC-001): production API key comes from Secrets Manager,
+        never from env var. Secrets Manager provides encryption, rotation,
+        and audit trail that env vars lack."""
+        cfg = _reload_config(RUNTIME="lambda", ENVIRONMENT="dev")
+
+        mock_client = MagicMock()
+        mock_client.get_secret_value.return_value = {
+            "SecretString": json.dumps({"api_key": "sk-ant-prod-key-123"})
+        }
+
+        with patch("boto3.client", return_value=mock_client):
+            key = cfg.get_api_key()
+
+        assert key == "sk-ant-prod-key-123"
+        mock_client.get_secret_value.assert_called_once_with(
+            SecretId="governium-dev/anthropic-api-key"
+        )
+
+    def test_lambda_mode_secret_name_uses_environment(self):
+        """Secret name follows governium-{env}/anthropic-api-key pattern.
+        Contract: each environment has its own secret so staging/prod
+        keys are never mixed."""
+        cfg = _reload_config(RUNTIME="lambda", ENVIRONMENT="staging")
+
+        mock_client = MagicMock()
+        mock_client.get_secret_value.return_value = {
+            "SecretString": json.dumps({"api_key": "sk-ant-staging"})
+        }
+
+        with patch("boto3.client", return_value=mock_client):
+            cfg.get_api_key()
+
+        mock_client.get_secret_value.assert_called_once_with(
+            SecretId="governium-staging/anthropic-api-key"
+        )
+
+    def test_lambda_mode_api_key_cached(self):
+        """API key is fetched once from Secrets Manager and cached.
+        Contract: cold-start optimization — Secrets Manager adds ~100ms
+        latency. Fetch once, reuse across warm invocations."""
+        cfg = _reload_config(RUNTIME="lambda", ENVIRONMENT="dev")
+
+        mock_client = MagicMock()
+        mock_client.get_secret_value.return_value = {
+            "SecretString": json.dumps({"api_key": "sk-ant-cached"})
+        }
+
+        with patch("boto3.client", return_value=mock_client):
+            key1 = cfg.get_api_key()
+            key2 = cfg.get_api_key()
+
+        assert key1 == key2 == "sk-ant-cached"
+        # Secrets Manager should only be called once, not per invocation
+        assert mock_client.get_secret_value.call_count == 1
+
+    def test_lambda_mode_efs_path(self):
+        """Lambda mode uses /mnt/chromadb (EFS access point mount).
+        Contract: Lambda mounts EFS at /mnt/chromadb via access point
+        fs-06a406f43ed80e87b. This is where ChromaDB persists vectors."""
+        cfg = _reload_config(RUNTIME="lambda")
+        assert cfg.EFS_MOUNT_PATH == "/mnt/chromadb"
+
+    def test_lambda_mode_region_hardcoded(self):
+        """AWS region is always eu-central-1.
+        Contract: data residency requirement — all infra is in eu-central-1."""
+        cfg = _reload_config(RUNTIME="lambda")
+        assert cfg.AWS_REGION == "eu-central-1"
+
+
+# =============================================================
+# Secrets Manager failure — fail closed (ADR #9)
+# =============================================================
+
+class TestSecretsManagerFailure:
+    """Tests for fail-closed behavior when Secrets Manager is unreachable."""
+
+    def test_secrets_manager_error_raises_exception(self):
+        """If Secrets Manager call fails, raise RuntimeError.
+        Contract (ADR #9): a Lambda that silently uses a stale or missing
+        key is worse than a Lambda that fails loudly. Fail closed."""
+        cfg = _reload_config(RUNTIME="lambda", ENVIRONMENT="dev")
+
+        mock_client = MagicMock()
+        mock_client.get_secret_value.side_effect = Exception("AccessDeniedException")
+
+        with patch("boto3.client", return_value=mock_client):
+            with pytest.raises(RuntimeError, match="Failed to fetch API key"):
+                cfg.get_api_key()
+
+    def test_secrets_manager_error_does_not_fallback_to_env(self):
+        """Even if ANTHROPIC_API_KEY is in the environment, lambda mode
+        must NOT use it when Secrets Manager fails.
+        Contract (DEC-001 + ADR #9): env var fallback would defeat the
+        purpose of Secrets Manager and mask infrastructure issues."""
+        cfg = _reload_config(RUNTIME="lambda", ENVIRONMENT="dev")
+
+        mock_client = MagicMock()
+        mock_client.get_secret_value.side_effect = Exception("Timeout")
+
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-env-fallback"}):
+            with patch("boto3.client", return_value=mock_client):
+                with pytest.raises(RuntimeError):
+                    cfg.get_api_key()
+
+    def test_malformed_secret_json_raises_exception(self):
+        """If Secrets Manager returns invalid JSON, raise RuntimeError.
+        Contract: garbage data in the secret is an infrastructure issue
+        that must be surfaced, not swallowed."""
+        cfg = _reload_config(RUNTIME="lambda", ENVIRONMENT="dev")
+
+        mock_client = MagicMock()
+        mock_client.get_secret_value.return_value = {
+            "SecretString": "not-valid-json"
+        }
+
+        with patch("boto3.client", return_value=mock_client):
+            with pytest.raises(RuntimeError):
+                cfg.get_api_key()
+
+    def test_missing_api_key_field_raises_exception(self):
+        """If secret JSON is valid but missing 'api_key' field, raise RuntimeError.
+        Contract: the secret must have the exact expected structure."""
+        cfg = _reload_config(RUNTIME="lambda", ENVIRONMENT="dev")
+
+        mock_client = MagicMock()
+        mock_client.get_secret_value.return_value = {
+            "SecretString": json.dumps({"wrong_field": "value"})
+        }
+
+        with patch("boto3.client", return_value=mock_client):
+            with pytest.raises(RuntimeError):
+                cfg.get_api_key()
+
+
+# =============================================================
+# Model constants (compliance #76)
+# =============================================================
+
+class TestModelConstants:
+    """Tests for pinned model strings that must not be overridable."""
+
+    def test_main_model_is_pinned(self):
+        """MAIN_MODEL must be exactly 'claude-opus-4-6'.
+        Contract (compliance #76): audit trail needs deterministic model
+        versions. Changing model requires code change + PR + test."""
+        cfg = _reload_config()
+        assert cfg.MAIN_MODEL == "claude-opus-4-6"
+
+    def test_classifier_model_is_pinned(self):
+        """CLASSIFIER_MODEL must be exactly 'claude-sonnet-4-20250514'.
+        Contract (ADR #4): Sonnet for classification/reranking."""
+        cfg = _reload_config()
+        assert cfg.CLASSIFIER_MODEL == "claude-sonnet-4-20250514"
+
+    def test_main_model_not_overridable_by_env(self):
+        """Setting MAIN_MODEL env var must NOT change the constant.
+        Contract (compliance #76): a silent model swap via env var
+        bypasses code review and could alter compliance behavior."""
+        cfg = _reload_config(MAIN_MODEL="claude-haiku-4-5-20251001")
+        assert cfg.MAIN_MODEL == "claude-opus-4-6"
+
+    def test_classifier_model_not_overridable_by_env(self):
+        """Setting CLASSIFIER_MODEL env var must NOT change the constant."""
+        cfg = _reload_config(CLASSIFIER_MODEL="claude-haiku-4-5-20251001")
+        assert cfg.CLASSIFIER_MODEL == "claude-sonnet-4-20250514"
+
+
+# =============================================================
+# Resource name interpolation
+# =============================================================
+
+class TestResourceNames:
+    """Tests for {env} interpolation in AWS resource names."""
+
+    @pytest.mark.parametrize("env", ["dev", "staging", "prod"])
+    def test_dynamodb_table_interpolation(self, env):
+        """DynamoDB table follows governium-{env}-tenant-data pattern.
+        Contract: Terraform creates tables with this naming convention.
+        Config must match or Lambda can't find its table."""
+        cfg = _reload_config(ENVIRONMENT=env)
+        assert cfg.DYNAMODB_TABLE == f"governium-{env}-tenant-data"
+
+    @pytest.mark.parametrize("env", ["dev", "staging", "prod"])
+    def test_s3_bucket_interpolation(self, env):
+        """S3 bucket follows governium-{env}-documents-{account_id} pattern.
+        Contract: account ID suffix ensures global uniqueness."""
+        cfg = _reload_config(ENVIRONMENT=env)
+        assert cfg.S3_BUCKET == f"governium-{env}-documents-538661800137"
+
+    def test_sqs_queue_url_no_default(self):
+        """SQS_QUEUE_URL has no default — it's a Lambda env var only.
+        Contract: local mode doesn't use SQS. The URL contains account ID
+        and region, so a default would be misleading."""
+        cfg = _reload_config(RUNTIME="local")
+        assert cfg.SQS_QUEUE_URL is None
+
+    def test_cognito_ids_no_default(self):
+        """Cognito IDs have no defaults — they come from Terraform outputs.
+        Contract: Cognito pool/client IDs are generated by AWS, not predictable."""
+        cfg = _reload_config(RUNTIME="local")
+        assert cfg.COGNITO_USER_POOL_ID is None
+        assert cfg.COGNITO_CLIENT_ID is None
+
+
+# =============================================================
+# EFS path — local vs lambda
+# =============================================================
+
+class TestEFSPath:
+    """Tests for EFS mount path varying by runtime mode."""
+
+    def test_efs_local_vs_lambda(self):
+        """EFS path must differ between modes.
+        Contract: Lambda uses EFS mount, local dev uses project directory.
+        Same ChromaDB layout, different mount points."""
+        cfg_local = _reload_config(RUNTIME="local")
+        local_path = cfg_local.EFS_MOUNT_PATH
+
+        cfg_lambda = _reload_config(RUNTIME="lambda")
+        lambda_path = cfg_lambda.EFS_MOUNT_PATH
+
+        assert local_path == "./vector_store"
+        assert lambda_path == "/mnt/chromadb"
+        assert local_path != lambda_path
+
+
+# =============================================================
+# Utility functions
+# =============================================================
+
+class TestUtilityFunctions:
+    """Tests for date utility functions (must remain unchanged)."""
+
+    def test_today_iso_format(self):
+        """today_iso() returns YYYY-MM-DD format.
+        Contract: used in audit records and deadline calculations."""
+        from fidic_agent.config import today_iso
+        result = today_iso()
+        assert len(result) == 10
+        assert result[4] == "-" and result[7] == "-"
+
+    def test_today_bg_format(self):
+        """today_bg() returns DD.MM.YYYY format.
+        Contract: Bulgarian date convention used in bilingual notices."""
+        from fidic_agent.config import today_bg
+        result = today_bg()
+        assert len(result) == 10
+        assert result[2] == "." and result[5] == "."
