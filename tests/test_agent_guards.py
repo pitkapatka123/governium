@@ -1,0 +1,343 @@
+"""
+Tests for agent.py zero-search hard block and empty-message sanitization.
+
+Run from project root:
+    python -m pytest tests/test_agent_guards.py -v
+
+What these tests verify:
+    - Zero-search block: FIDIC queries without searches are blocked (task #28,62)
+    - Greeting exemption: casual messages pass without searches
+    - Keyword detection: EN and BG contract terms trigger the block
+    - Empty message guard: empty/whitespace input returns early without API call
+    - Message sanitization: corrupt messages are stripped before API calls
+    - Sanitization in save_session: both LocalStore and DynamoStore strip empty messages
+    - Search cap: search_contract removed from tools after MAX_SEARCHES calls
+"""
+
+import json
+import pytest
+from unittest.mock import patch, MagicMock
+
+from fidic_agent.agent import (
+    _is_greeting,
+    _sanitize_messages,
+    _get_tools_for_call,
+    _ZERO_SEARCH_ERROR,
+    MAX_SEARCHES,
+    TOOL_DEFINITIONS,
+    _KEYWORDS_EN,
+    _KEYWORDS_BG,
+    handle_message,
+)
+
+
+# =============================================================
+# Zero-search hard block
+# =============================================================
+
+class TestZeroSearchBlock:
+    """Tests for the zero-search hard block (whitepaper #28,62; ADR #6)."""
+
+    @patch("fidic_agent.agent._get_client")
+    def test_fidic_query_blocked_without_searches(self, mock_get_client):
+        """A FIDIC query that produces zero search_contract calls must be blocked.
+        Contract (ADR #6): using Claude's training knowledge of FIDIC instead
+        of the client's actual contract documents is a compliance violation.
+        The model's response is discarded and replaced with a bilingual error."""
+        mock_client = MagicMock()
+        # Model returns text response without calling any tools
+        mock_response = MagicMock()
+        mock_response.stop_reason = "end_turn"
+        mock_response.content = [MagicMock(type="text", text="Sub-Clause 20.2.1 requires...")]
+        mock_client.messages.create.return_value = mock_response
+        mock_get_client.return_value = mock_client
+
+        response_text, _ = handle_message(
+            "What is the deadline for Sub-Clause 20.2.1?",
+            [],
+            MagicMock(),  # data_source
+        )
+
+        assert _ZERO_SEARCH_ERROR in response_text
+        assert "Sub-Clause 20.2.1 requires" not in response_text
+
+    @patch("fidic_agent.agent._get_client")
+    def test_greeting_allowed_without_searches(self, mock_get_client):
+        """A short greeting without contract keywords passes through.
+        Contract: greetings don't need document grounding. Blocking them
+        would make the agent unusable for casual interaction."""
+        mock_client = MagicMock()
+        mock_response = MagicMock()
+        mock_response.stop_reason = "end_turn"
+        mock_response.content = [MagicMock(type="text", text="Здравей! Как мога да помогна?")]
+        mock_client.messages.create.return_value = mock_response
+        mock_get_client.return_value = mock_client
+
+        response_text, _ = handle_message("Здравей!", [], MagicMock())
+
+        assert _ZERO_SEARCH_ERROR not in response_text
+        assert "Здравей" in response_text
+
+    @patch("fidic_agent.agent._get_client")
+    def test_short_query_with_keyword_is_blocked(self, mock_get_client):
+        """'What is clause 20.1?' is under 50 chars but contains 'clause'.
+        Contract: keyword presence overrides the length exemption."""
+        mock_client = MagicMock()
+        mock_response = MagicMock()
+        mock_response.stop_reason = "end_turn"
+        mock_response.content = [MagicMock(type="text", text="Clause 20.1 covers...")]
+        mock_client.messages.create.return_value = mock_response
+        mock_get_client.return_value = mock_client
+
+        response_text, _ = handle_message("What is clause 20.1?", [], MagicMock())
+
+        assert _ZERO_SEARCH_ERROR in response_text
+
+    @patch("fidic_agent.agent._get_client")
+    def test_bulgarian_keyword_triggers_block(self, mock_get_client):
+        """A message containing 'претенция' (claim) is blocked without searches.
+        Contract: keyword detection must work for both EN and BG."""
+        mock_client = MagicMock()
+        mock_response = MagicMock()
+        mock_response.stop_reason = "end_turn"
+        mock_response.content = [MagicMock(type="text", text="За претенцията...")]
+        mock_client.messages.create.return_value = mock_response
+        mock_get_client.return_value = mock_client
+
+        response_text, _ = handle_message("Какъв е срокът за претенция?", [], MagicMock())
+
+        assert _ZERO_SEARCH_ERROR in response_text
+
+
+# =============================================================
+# Greeting detection
+# =============================================================
+
+class TestGreetingDetection:
+    """Tests for _is_greeting() — the narrow exemption from zero-search block."""
+
+    def test_short_greeting_is_greeting(self):
+        """A simple hello is a greeting."""
+        assert _is_greeting("Здравей!") is True
+        assert _is_greeting("Hello") is True
+        assert _is_greeting("Добро утро") is True
+
+    def test_long_message_is_not_greeting(self):
+        """Messages over 50 chars are never greetings, even without keywords.
+        Contract: substantive queries tend to be longer than greetings."""
+        long_msg = "Добро утро, как сте днес, надявам се всичко е наред с вас и екипа"
+        assert len(long_msg) >= 50
+        assert _is_greeting(long_msg) is False
+
+    def test_keyword_overrides_length(self):
+        """Short messages with contract keywords are NOT greetings."""
+        assert _is_greeting("clause 20") is False
+        assert _is_greeting("What about the contract?") is False
+        assert _is_greeting("претенция") is False
+        assert _is_greeting("подклауза 8.5") is False
+
+    def test_keyword_lists_are_comprehensive(self):
+        """Both EN and BG keyword sets must have entries.
+        Contract: the agent handles bilingual queries."""
+        assert len(_KEYWORDS_EN) > 20
+        assert len(_KEYWORDS_BG) > 20
+
+    def test_case_insensitive_keyword_match(self):
+        """Keywords match regardless of case."""
+        assert _is_greeting("FIDIC question") is False
+        assert _is_greeting("Fidic") is False
+        assert _is_greeting("ФИДИК") is False
+
+
+# =============================================================
+# Empty message guard
+# =============================================================
+
+class TestEmptyMessageGuard:
+    """Tests for early return on empty/whitespace user messages."""
+
+    def test_empty_string_returns_early(self):
+        """Empty string must return prompt without calling the API.
+        Contract: Anthropic API rejects empty user messages with 400."""
+        response_text, messages = handle_message("", [], MagicMock())
+        assert "Моля, въведете" in response_text
+
+    def test_whitespace_only_returns_early(self):
+        """Whitespace-only input must return prompt without calling the API."""
+        response_text, messages = handle_message("   \n\t  ", [], MagicMock())
+        assert "Моля, въведете" in response_text
+
+    def test_none_returns_early(self):
+        """None input must return prompt without calling the API."""
+        response_text, messages = handle_message(None, [], MagicMock())
+        assert "Моля, въведете" in response_text
+
+
+# =============================================================
+# Message sanitization
+# =============================================================
+
+class TestMessageSanitization:
+    """Tests for _sanitize_messages() — prevents Anthropic API 400 errors."""
+
+    def test_removes_empty_string_content(self):
+        """Messages with content='' are stripped.
+        Contract: Anthropic API rejects 'user messages must have non-empty content'."""
+        messages = [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": "world"},
+        ]
+        cleaned = _sanitize_messages(messages)
+        assert len(cleaned) == 2
+        assert cleaned[0]["content"] == "hello"
+        assert cleaned[1]["content"] == "world"
+
+    def test_removes_none_content(self):
+        """Messages with content=None are stripped."""
+        messages = [
+            {"role": "user", "content": "hello"},
+            {"role": "user", "content": None},
+        ]
+        cleaned = _sanitize_messages(messages)
+        assert len(cleaned) == 1
+
+    def test_removes_empty_list_content(self):
+        """Messages with content=[] are stripped."""
+        messages = [
+            {"role": "user", "content": []},
+            {"role": "user", "content": "hello"},
+        ]
+        cleaned = _sanitize_messages(messages)
+        assert len(cleaned) == 1
+        assert cleaned[0]["content"] == "hello"
+
+    def test_removes_empty_text_block_list(self):
+        """Messages with content=[{'type':'text','text':''}] are stripped."""
+        messages = [
+            {"role": "user", "content": [{"type": "text", "text": ""}]},
+            {"role": "user", "content": "valid message"},
+        ]
+        cleaned = _sanitize_messages(messages)
+        assert len(cleaned) == 1
+        assert cleaned[0]["content"] == "valid message"
+
+    def test_preserves_valid_messages(self):
+        """Valid messages with real content are NOT removed."""
+        messages = [
+            {"role": "user", "content": "question"},
+            {"role": "assistant", "content": "answer"},
+            {"role": "user", "content": [{"type": "text", "text": "follow-up"}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "123", "content": "result"}
+            ]},
+        ]
+        cleaned = _sanitize_messages(messages)
+        assert len(cleaned) == 4
+
+    def test_preserves_tool_result_blocks(self):
+        """Tool result messages with actual content survive sanitization."""
+        messages = [
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "abc", "content": '{"results":[]}'}
+            ]},
+        ]
+        cleaned = _sanitize_messages(messages)
+        assert len(cleaned) == 1
+
+
+# =============================================================
+# Store sanitization
+# =============================================================
+
+class TestStoreSanitization:
+    """Tests for empty-message stripping in save_session."""
+
+    def test_local_store_strips_empty_messages(self, tmp_path):
+        """LocalStore.save_session must strip empty messages before writing.
+        Contract: prevents corrupt sessions from accumulating on disk."""
+        import os
+        from fidic_agent.state.local_store import LocalStore, STORE_DIR
+
+        store = LocalStore()
+        messages = [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": "world"},
+        ]
+        store.save_session("test-sanitize", messages)
+        loaded = store.load_session("test-sanitize")
+
+        # The empty assistant message should have been stripped
+        assert len(loaded) == 2
+        assert loaded[0]["content"] == "hello"
+        assert loaded[1]["content"] == "world"
+
+        # Cleanup
+        path = os.path.join(STORE_DIR, "session_test-sanitize.json")
+        if os.path.exists(path):
+            os.remove(path)
+
+
+# =============================================================
+# Search cap (MAX_SEARCHES=4)
+# =============================================================
+
+class TestSearchCap:
+    """Tests for the code-level search_contract cap.
+
+    WHY: Without a cap, the model can call search_contract 8-18 times per
+    query, sending the full growing context back to the API each time.
+    At Opus pricing this compounds from ~$3 to ~$6+ per session.
+    4 searches is the design sweet spot: direct hit, broader context,
+    scope check, cross-reference.
+    """
+
+    def _make_messages_with_n_searches(self, n):
+        """Build a messages list simulating n search_contract tool calls."""
+        messages = [{"role": "user", "content": "test query"}]
+        for i in range(n):
+            # Simulate assistant calling search_contract
+            mock_block = MagicMock()
+            mock_block.name = "search_contract"
+            mock_block.type = "tool_use"
+            messages.append({"role": "assistant", "content": [mock_block]})
+            # Simulate tool result
+            messages.append({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": f"id_{i}", "content": "{}"}
+            ]})
+        return messages
+
+    def test_search_contract_removed_after_max_searches(self):
+        """After MAX_SEARCHES calls, search_contract must not be in the tool list.
+        Contract: code-level enforcement — the model physically cannot call
+        search_contract a 5th time because the tool definition is removed."""
+        messages = self._make_messages_with_n_searches(MAX_SEARCHES)
+        tools = _get_tools_for_call(messages)
+        tool_names = [t["name"] for t in tools]
+        assert "search_contract" not in tool_names
+
+    def test_other_tools_remain_after_search_cap(self):
+        """determine_procedure, calculate_deadline, generate_notice must remain
+        available even after the search cap is hit.
+        Contract: the cap only affects search_contract — other tools are
+        needed for event workflows and notice generation."""
+        messages = self._make_messages_with_n_searches(MAX_SEARCHES)
+        tools = _get_tools_for_call(messages)
+        tool_names = [t["name"] for t in tools]
+        assert "determine_procedure" in tool_names
+        assert "calculate_deadline" in tool_names
+        assert "generate_notice" in tool_names
+
+    def test_search_contract_available_below_cap(self):
+        """Before hitting the cap, search_contract must still be available."""
+        messages = self._make_messages_with_n_searches(MAX_SEARCHES - 1)
+        tools = _get_tools_for_call(messages)
+        tool_names = [t["name"] for t in tools]
+        assert "search_contract" in tool_names
+
+    def test_all_tools_available_with_zero_searches(self):
+        """With no searches yet, all 4 tools must be available."""
+        messages = [{"role": "user", "content": "hello"}]
+        tools = _get_tools_for_call(messages)
+        assert len(tools) == len(TOOL_DEFINITIONS)

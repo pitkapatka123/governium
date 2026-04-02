@@ -29,6 +29,9 @@ class LocalStore:
 
     def save_session(self, session_id: str, messages: list):
         path = os.path.join(STORE_DIR, f"session_{session_id}.json")
+        # Strip empty messages before persisting to prevent corrupt sessions
+        # that cause Anthropic API 400 errors on replay.
+        messages = [m for m in messages if m.get("content") not in ("", None, [])]
         clean = []
         for msg in messages:
             clean.append({

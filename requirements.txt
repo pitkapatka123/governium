@@ -46,3 +46,7 @@ boto3>=1.35.0
 # Local development only — production reads from Secrets Manager (DEC-001)
 # .env file must NEVER be committed to git
 python-dotenv>=1.0.0
+
+# --- YAML parser for system prompt and config files ---
+# Whitepaper #77: system prompt in git-tracked YAML with semantic versioning
+PyYAML>=6.0.0
