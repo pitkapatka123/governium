@@ -1,0 +1,80 @@
+# ============================================================
+# Governium — Snyk Policy File
+# Ref: GOV/ARCH/WP/2026-001 v1.0, Section 11
+# Compliance: #73 (SCA — accepted risk documentation)
+#
+# This file documents accepted CVE risks with justification.
+# Expiry dates force periodic re-review.
+# ============================================================
+version: v1.5.0
+ignore:
+  SNYK-PYTHON-TRANSFORMERS-14560695:
+    - '*':
+        reason: >-
+          0-day (CVE-2025-14926), no fix available — rejected by Hugging Face.
+          Vulnerable code path (SEW convert_config) is never called.
+          Models loaded only from trusted Hugging Face Hub source
+          (paraphrase-multilingual-MiniLM-L12-v2). Supply-chain risk
+          (compromised Hub) mitigated by pinning model hash in production
+          model loading (Backend workstream). Not a CI/CD concern.
+        expires: 2026-10-02T00:00:00.000Z
+  SNYK-PYTHON-TRANSFORMERS-14563374:
+    - '*':
+        reason: >-
+          0-day (CVE-2025-14930), no fix available — rejected by Hugging Face.
+          Vulnerable code path (GLM4 weight parsing) is never called.
+          Models loaded only from trusted Hugging Face Hub source
+          (paraphrase-multilingual-MiniLM-L12-v2). Supply-chain risk
+          (compromised Hub) mitigated by pinning model hash in production
+          model loading (Backend workstream). Not a CI/CD concern.
+        expires: 2026-10-02T00:00:00.000Z
+  SNYK-PYTHON-TRANSFORMERS-14564275:
+    - '*':
+        reason: >-
+          0-day (CVE-2025-14929), no fix available — rejected by Hugging Face.
+          Vulnerable code path (X-CLIP checkpoint conversion) is never called.
+          Models loaded only from trusted Hugging Face Hub source
+          (paraphrase-multilingual-MiniLM-L12-v2). Supply-chain risk
+          (compromised Hub) mitigated by pinning model hash in production
+          model loading (Backend workstream). Not a CI/CD concern.
+        expires: 2026-10-02T00:00:00.000Z
+  SNYK-PYTHON-TRANSFORMERS-14564363:
+    - '*':
+        reason: >-
+          0-day (CVE-2025-14924), no fix available — rejected by Hugging Face.
+          Vulnerable code path (megatron_gpt2 process) is never called.
+          Models loaded only from trusted Hugging Face Hub source
+          (paraphrase-multilingual-MiniLM-L12-v2). Supply-chain risk
+          (compromised Hub) mitigated by pinning model hash in production
+          model loading (Backend workstream). Not a CI/CD concern.
+        expires: 2026-10-02T00:00:00.000Z
+  SNYK-PYTHON-TRANSFORMERS-14564364:
+    - '*':
+        reason: >-
+          0-day (CVE-2025-14928), no fix available — rejected by Hugging Face.
+          Vulnerable code path (HuBERT convert_config) is never called.
+          Models loaded only from trusted Hugging Face Hub source
+          (paraphrase-multilingual-MiniLM-L12-v2). Supply-chain risk
+          (compromised Hub) mitigated by pinning model hash in production
+          model loading (Backend workstream). Not a CI/CD concern.
+        expires: 2026-10-02T00:00:00.000Z
+  SNYK-PYTHON-TRANSFORMERS-14564365:
+    - '*':
+        reason: >-
+          0-day (CVE-2025-14921), no fix available — rejected by Hugging Face.
+          Vulnerable code path (Transformer-XL model file parsing) is never
+          called. Models loaded only from trusted Hugging Face Hub source
+          (paraphrase-multilingual-MiniLM-L12-v2). Supply-chain risk
+          (compromised Hub) mitigated by pinning model hash in production
+          model loading (Backend workstream). Not a CI/CD concern.
+        expires: 2026-10-02T00:00:00.000Z
+  SNYK-PYTHON-TRANSFORMERS-14564366:
+    - '*':
+        reason: >-
+          0-day (CVE-2025-14927), no fix available — rejected by Hugging Face.
+          Vulnerable code path (SEW-D convert_config) is never called.
+          Models loaded only from trusted Hugging Face Hub source
+          (paraphrase-multilingual-MiniLM-L12-v2). Supply-chain risk
+          (compromised Hub) mitigated by pinning model hash in production
+          model loading (Backend workstream). Not a CI/CD concern.
+        expires: 2026-10-02T00:00:00.000Z
