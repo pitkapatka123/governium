@@ -8,20 +8,19 @@
 #
 # Pipeline order (fail-fast gate, then parallel):
 #   1.  Gitleaks        — secret scanning (#72)       [gate]
-#   2a. SonarCloud+Snyk — SAST + SCA (#73)            ← needs gitleaks
-#   2b. pip-licenses    — SBOM + GPL detection (#57)   ← needs gitleaks
-#   2c. Tests           — pytest suite                 ← needs gitleaks
+#   2a. SonarCloud      — SAST + quality gate (#73)   ← needs gitleaks
+#   2b. Snyk            — SCA: Python + Node.js (#73) ← needs gitleaks
+#   2c. pip-licenses    — SBOM + GPL detection (#57)  ← needs gitleaks
+#   2d. Tests           — pytest suite                ← needs gitleaks
 #
 # Gitleaks runs first (cheapest check, zero tolerance for secrets).
-# After it passes, the remaining three jobs run in parallel.
+# After it passes, the remaining four jobs run in parallel.
 # ============================================================
 
 name: PR Validation
 
 on:
   pull_request:
-    branches: [dev, staging, main]
-  push:
     branches: [dev, staging, main]
 
 # Cancel in-progress runs for the same PR (saves CI minutes)
@@ -52,37 +51,32 @@ jobs:
   # -------------------------------------------------------
   gitleaks:
     name: "🔑 Gitleaks — Secret Scan"
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
         with:
-          # Fetch full history so gitleaks can scan the entire diff.
-          # On PRs this scans the diff; on push it scans new commits.
           fetch-depth: 0
 
       - uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # GITLEAKS_LICENSE is optional for public repos.
-          # For private repos on the free plan, gitleaks-action
-          # works without a license key — it just won't post
-          # inline PR comments. The scan still runs and blocks.
 
   # -------------------------------------------------------
-  # Job 2: Security Scanning — SonarCloud + Snyk
-  # Compliance: #73 (SAST + Dependency Scanning)
+  # Job 2a: SonarCloud — SAST + Quality Gate
+  # Compliance: #73 (SAST + Code Quality)
   #
-  # Uses AWS OIDC to fetch scanner tokens from Secrets Manager,
-  # then runs SonarCloud (SAST + quality gate) and Snyk (SCA).
+  # Uses AWS OIDC to fetch the SONAR_TOKEN from Secrets Manager,
+  # then runs SonarCloud analysis and quality gate check.
   #
   # WHY: SonarCloud catches code-quality and security issues
-  # (SQL injection, XSS, hardcoded creds, etc.). Snyk catches
-  # known CVEs in Python dependencies. Together they cover
-  # static analysis and supply-chain risk.
+  # (SQL injection, XSS, hardcoded creds, etc.).
+  #
+  # NOTE: Quality gate check only runs on PRs to main
+  # (SonarCloud free plan only supports main branch analysis).
   # -------------------------------------------------------
-  security-scan:
+  sonarcloud:
     needs: [gitleaks]
-    name: "Security Scan — SonarCloud + Snyk"
+    name: "SonarCloud — SAST"
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
@@ -107,7 +101,6 @@ jobs:
       - name: Export tokens
         run: |
           echo "SONAR_TOKEN=$GITHUB_GOVERNIUM_SCANNERS_SONAR_GHA_TOKEN" >> $GITHUB_ENV
-          echo "SNYK_TOKEN=$GITHUB_GOVERNIUM_SCANNERS_SNYK_GHA_TOKEN"   >> $GITHUB_ENV
 
       - name: SonarCloud scan
         uses: SonarSource/sonarqube-scan-action@v7
@@ -120,28 +113,59 @@ jobs:
             -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY }}
 
       - name: Pass SonarCloud quality gate
-        uses: SonarSource/sonarqube-quality-gate-action@v1.1.0
+        if: github.base_ref == 'main'
+        uses: SonarSource/sonarqube-quality-gate-action@v1.2.0
         env:
           SONAR_TOKEN: ${{ env.SONAR_TOKEN }}
           SONAR_HOST_URL: https://sonarcloud.io
         timeout-minutes: 5
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+  # -------------------------------------------------------
+  # Job 2b: Snyk — SCA (Python + Node.js) + npm License Check
+  # Compliance: #73 (Dependency Scanning), #57 (npm licenses)
+  #
+  # Uses AWS OIDC to fetch the SNYK_TOKEN from Secrets Manager,
+  # then runs Snyk against Python and Node.js dependencies.
+  # Also checks npm licenses for GPL/AGPL (mirrors pip-licenses
+  # gate for the frontend).
+  #
+  # WHY: Snyk catches known CVEs in both Python and npm
+  # dependencies. Together with SonarCloud, this covers
+  # static analysis and supply-chain risk.
+  # -------------------------------------------------------
+  snyk:
+    needs: [gitleaks]
+    name: "Snyk — SCA"
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Get AWS credentials
+        uses: aws-actions/configure-aws-credentials@v5
         with:
-          python-version: ${{ env.PYTHON_VERSION }}
+          role-to-assume: ${{ vars.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
 
-      - name: Install dependencies
+      - name: Load scanner tokens
+        uses: aws-actions/aws-secretsmanager-get-secrets@v2
+        with:
+          secret-ids: |
+            github/governium/scanners
+          name-transformation: uppercase
+          parse-json-secrets: true
+
+      - name: Export tokens
         run: |
-          pip install --upgrade pip
-          pip install -r requirements.txt
+          echo "SNYK_TOKEN=$GITHUB_GOVERNIUM_SCANNERS_SNYK_GHA_TOKEN" >> $GITHUB_ENV
 
+      # --- Snyk SCA: Python dependencies ---
       - name: Snyk SCA — Python (fail on High)
         uses: snyk/actions/python-3.12@master
         env:
           SNYK_TOKEN: ${{ env.SNYK_TOKEN }}
         with:
-          args: --all-projects --severity-threshold=high
+          args: --file=requirements.txt --severity-threshold=high
 
       # --- Snyk SCA: Node.js frontend dependencies ---
       - name: Set up Node.js
@@ -162,8 +186,16 @@ jobs:
         with:
           args: --file=frontend/package.json --severity-threshold=high
 
+      # --- License check: Node.js (GPL/AGPL gate) ---
+      - name: Check frontend licenses (block GPL/AGPL)
+        working-directory: frontend
+        run: |
+          npx license-checker \
+            --failOn 'GPL-2.0;GPL-3.0;AGPL-3.0;AGPL-1.0' \
+            --summary
+
   # -------------------------------------------------------
-  # Job 3: pip-licenses — SBOM & License Compliance
+  # Job 2c: pip-licenses — SBOM & License Compliance
   # Compliance: #57 (Open Source SBOM)
   # Blocks on: GPL or AGPL dependency without legal approval
   #
@@ -186,19 +218,20 @@ jobs:
   pip-licenses:
     name: "📜 pip-licenses — SBOM & License Check"
     needs: [gitleaks]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
 
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
 
       - name: Install dependencies
         run: |
           pip install --upgrade pip
           pip install -r requirements.txt
-          pip install pip-licenses>=4.0.0
+          pip install pip-licenses==5.5.5
 
       - name: Generate SBOM
         run: |
@@ -231,12 +264,12 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sbom
+          name: sbom-${{ github.run_id }}
           path: sbom.json
           retention-days: 90
 
   # -------------------------------------------------------
-  # Job 4: Tests — pytest
+  # Job 2d: Tests — pytest
   # Blocks on: ANY test failure
   #
   # WHY: Tests enforce behavioral decisions (see white paper
@@ -246,13 +279,14 @@ jobs:
   tests:
     needs: [gitleaks]
     name: "Tests — pytest"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
 
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
 
       - name: Install dependencies
         run: |
@@ -265,5 +299,4 @@ jobs:
           pytest tests/ \
             --tb=short \
             --no-header \
-            -q \
-            || test $? -eq 5
+            -q
