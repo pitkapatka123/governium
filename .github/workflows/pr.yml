@@ -6,13 +6,14 @@
 # Runs on every PR to dev, staging, or main.
 # ALL checks must pass before merge is allowed.
 #
-# Pipeline order (fail-fast — cheapest/fastest checks first):
-#   1. Gitleaks        — secret scanning (#72)
-#   2. SonarCloud+Snyk — SAST + SCA (#73)       ← needs gitleaks
-#   3. pip-licenses    — SBOM + GPL detection (#57) ← needs gitleaks
-#   4. Tests           — pytest suite               ← needs gitleaks
+# Pipeline order (fail-fast gate, then parallel):
+#   1.  Gitleaks        — secret scanning (#72)       [gate]
+#   2a. SonarCloud+Snyk — SAST + SCA (#73)            ← needs gitleaks
+#   2b. pip-licenses    — SBOM + GPL detection (#57)   ← needs gitleaks
+#   2c. Tests           — pytest suite                 ← needs gitleaks
 #
-# Jobs 2-4 run in parallel once gitleaks passes.
+# Gitleaks runs first (cheapest check, zero tolerance for secrets).
+# After it passes, the remaining three jobs run in parallel.
 # ============================================================
 
 name: PR Validation
@@ -35,7 +36,8 @@ permissions:
 
 env:
   PYTHON_VERSION: "3.12"
-  AWS_REGION: eu-west-1
+  NODE_VERSION: "20"
+  AWS_REGION: eu-central-1
 
 jobs:
   # -------------------------------------------------------
@@ -116,9 +118,6 @@ jobs:
           args: >
             -Dsonar.organization=${{ vars.SONAR_ORG_KEY }}
             -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY }}
-            -Dsonar.sources=.
-            -Dsonar.exclusions=tests/**,.github/**,**/*.md,flowcharts/**,frontend/node_modules/**
-            -Dsonar.coverage.exclusions=**
 
       - name: Pass SonarCloud quality gate
         uses: SonarSource/sonarqube-quality-gate-action@v1.1.0
@@ -137,12 +136,31 @@ jobs:
           pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Snyk SCA (Python 3.12) — fail on High
+      - name: Snyk SCA — Python (fail on High)
         uses: snyk/actions/python-3.12@master
         env:
           SNYK_TOKEN: ${{ env.SNYK_TOKEN }}
         with:
           args: --all-projects --severity-threshold=high
+
+      # --- Snyk SCA: Node.js frontend dependencies ---
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Snyk SCA — Node.js (fail on High)
+        uses: snyk/actions/node@master
+        env:
+          SNYK_TOKEN: ${{ env.SNYK_TOKEN }}
+        with:
+          args: --file=frontend/package.json --severity-threshold=high
 
   # -------------------------------------------------------
   # Job 3: pip-licenses — SBOM & License Compliance
@@ -193,7 +211,7 @@ jobs:
 
           # Also generate human-readable table for CI log
           echo "=== Software Bill of Materials ==="
-          pip-licenses --format=table --with-urls
+          pip-licenses --format=plain --with-urls
 
       - name: Check for GPL/AGPL licenses
         run: |
@@ -207,7 +225,7 @@ jobs:
           # legal analysis in DECISIONS.md.
           pip-licenses \
             --fail-on="GPL-2.0-only;GPL-2.0-or-later;GPL-3.0-only;GPL-3.0-or-later;AGPL-3.0-only;AGPL-3.0-or-later" \
-            --format=table
+            --format=plain
 
       - name: Upload SBOM
         if: always()
@@ -240,6 +258,7 @@ jobs:
         run: |
           pip install --upgrade pip
           pip install -r requirements-dev.txt
+          pip install -e .
 
       - name: Run tests
         run: |
