@@ -68,6 +68,14 @@ SQS_QUEUE_URL = os.environ.get("SQS_QUEUE_URL")  # Lambda env var only — local
 COGNITO_USER_POOL_ID = os.environ.get("COGNITO_USER_POOL_ID")  # Lambda env var only
 COGNITO_CLIENT_ID = os.environ.get("COGNITO_CLIENT_ID")  # Lambda env var only
 
+# ---- PII mapping table ----
+# Separate DynamoDB table for PII UUID→original mappings (compliance #19).
+# Isolated from main tenant-data table for least-privilege access.
+PII_TABLE = os.environ.get("PII_TABLE", f"governium-{ENVIRONMENT}-pii-mappings")
+
+# ---- Default tenant ID for local development ----
+DEFAULT_TENANT_ID = "default"
+
 # ---- EFS / vector store path ----
 # In Lambda: EFS access point mounted at /mnt/chromadb (fs-06a406f43ed80e87b).
 # Locally: ./vector_store directory in the project root.
@@ -117,7 +125,13 @@ def get_api_key():
     if RUNTIME == "lambda":
         _cached_api_key = _fetch_secret_from_sm()
     else:
-        _cached_api_key = os.environ.get("ANTHROPIC_API_KEY", "")
+        key = os.environ.get("ANTHROPIC_API_KEY", "")
+        if not key:
+            raise RuntimeError(
+                "ANTHROPIC_API_KEY not set in environment. "
+                "Create a .env file with your API key or set the env var."
+            )
+        _cached_api_key = key
 
     return _cached_api_key
 
@@ -147,6 +161,30 @@ def _fetch_secret_from_sm():
             f"Failed to fetch API key from Secrets Manager (secret: {secret_name}). "
             f"Lambda cannot start without a valid API key. Error: {e}"
         ) from e
+
+
+# ============================================================
+# Shared Anthropic client factory
+# Eliminates duplicate _get_client() in agent.py, reranker.py, orchestrator.py
+# Thread-safe with double-checked locking for Lambda concurrency.
+# ============================================================
+
+import threading
+
+_anthropic_client = None
+_anthropic_lock = threading.Lock()
+
+
+def get_anthropic_client():
+    """Return shared Anthropic client. Thread-safe, cached for Lambda warm starts."""
+    global _anthropic_client
+    if _anthropic_client is not None:
+        return _anthropic_client
+    with _anthropic_lock:
+        if _anthropic_client is None:
+            import anthropic
+            _anthropic_client = anthropic.Anthropic(api_key=get_api_key())
+    return _anthropic_client
 
 
 # ============================================================

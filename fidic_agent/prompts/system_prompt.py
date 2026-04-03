@@ -37,6 +37,14 @@ def _load_yaml(filename):
 # Load prompt data at module level (once, not per request)
 _PROMPT_DATA = _load_yaml("system_prompt.yaml")
 
+# Validate YAML schema (M-04: prevent runtime crashes from corrupted YAML)
+_REQUIRED_SECTIONS = {"identity", "knowledge_boundary", "language", "tools", "accuracy", "error_handling", "zut_rules"}
+_missing = _REQUIRED_SECTIONS - set(_PROMPT_DATA.get("sections", {}).keys())
+if _missing:
+    raise RuntimeError(f"system_prompt.yaml missing required sections: {_missing}")
+if "version" not in _PROMPT_DATA:
+    raise RuntimeError("system_prompt.yaml missing 'version' field")
+
 # Exposed for tests and audit trail (whitepaper #77)
 PROMPT_VERSION = _PROMPT_DATA["version"]
 

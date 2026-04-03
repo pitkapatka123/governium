@@ -1,59 +1,178 @@
+import os
+import re
 import json
-from fidic_agent.config import RUNTIME
+import logging
+import tempfile
+from datetime import date
+
+import boto3
+
+from fidic_agent.config import (
+    RUNTIME, DYNAMODB_TABLE, S3_BUCKET, PII_TABLE, EFS_MOUNT_PATH, AWS_REGION,
+    today_iso,
+)
+# NOTE: This import creates a dependency chain: handler → upload_validator → ingest.
+# If ingest.py fails to import (e.g., missing chromadb/sentence-transformers),
+# ALL handlers in this module fail — not just ingestion_handler.
+# Acceptable for container-deployed Lambda (shared image), but if the auth
+# Lambda ever imports this module, it must be decoupled.
+from fidic_agent.data.upload_validator import (
+    validate_upload, scan_for_malware, _SAFE_FILENAME_RE,
+)
 from fidic_agent.agent import handle_message
 from fidic_agent.data.contract import ContractSource
+from fidic_agent.data.ingest import ingest_file
+from fidic_agent.data.pii import DynamoPiiStore
 from fidic_agent.state import get_store
 from fidic_agent.state.local_store import LocalStore
+from fidic_agent.state.dynamo_store import DynamoStore
 from fidic_agent.compliance import decorate_output, build_audit_record
-from fidic_agent.prompts.system_prompt import load_local_context
+from fidic_agent.prompts.system_prompt import load_local_context, PROMPT_VERSION
+
+logger = logging.getLogger(__name__)
+
+# ---- Input validation ----
+# session_id and book_type come from request body (untrusted).
+# Restrict to safe characters to prevent path traversal (LocalStore)
+# and DynamoDB key injection (DynamoStore).
+_SAFE_ID_RE = re.compile(r'^[a-zA-Z0-9_\-]{1,64}$')
+# PF-01: _SAFE_FILENAME_RE imported from upload_validator (includes Cyrillic for BG project)
+_VALID_BOOK_TYPES = frozenset({"red", "yellow", "silver", "gold", "mdb", "white"})
+_ERASURE_ROLES = frozenset({"admin", "tech_lead"})
+# Whitepaper Section 4.4: sensitivity levels 0-6 (M-01)
+MAX_SENSITIVITY_LEVEL = 7  # range(MAX_SENSITIVITY_LEVEL) → 0..6
+
+
+class TenantScopedPiiStore:
+    """Adapter that binds a tenant_id to a DynamoPiiStore.
+
+    ingest_file() calls pii_store.save_mappings(source_file, mappings) with 2 args.
+    DynamoPiiStore.save_mappings(source_file, mappings, tenant_id) takes 3 args.
+    This adapter holds tenant_id and forwards all calls, bridging the gap.
+    """
+
+    def __init__(self, inner, tenant_id):
+        self._inner = inner
+        self._tenant_id = tenant_id
+
+    def save_mappings(self, source_file, mappings):
+        self._inner.save_mappings(source_file, mappings, self._tenant_id)
+
+    def get_mappings(self, source_file):
+        return self._inner.get_mappings(source_file, self._tenant_id)
+
+    def get_subject_ids(self, source_file):
+        return self._inner.get_subject_ids(source_file, self._tenant_id)
+
+    def delete_by_subject_ids(self, subject_uuids):
+        # Note: DynamoPiiStore takes (tenant_id, subject_uuids) — arg order differs
+        return self._inner.delete_by_subject_ids(self._tenant_id, subject_uuids)
+
+    def delete_file_mappings(self, source_file):
+        return self._inner.delete_file_mappings(source_file, self._tenant_id)
+
+
+def _validate_session_id(raw: str) -> str:
+    """Validate and return session_id, or raise ValueError."""
+    if not raw or not _SAFE_ID_RE.match(raw):
+        raise ValueError(f"Invalid session_id format: {raw!r}")
+    return raw
+
+
+def _validate_book_type(raw) -> str:
+    """Validate book_type filter. Returns None if not set."""
+    if raw is None:
+        return None
+    if raw not in _VALID_BOOK_TYPES:
+        raise ValueError(f"Invalid book_type: {raw!r}")
+    return raw
 
 
 def lambda_handler(event, context):
     """AWS Lambda entry point."""
+    # H-02: guard against malformed JSON body
     body = event.get("body", "{}")
     if isinstance(body, str):
-        body = json.loads(body)
+        try:
+            body = json.loads(body)
+        except (json.JSONDecodeError, TypeError):
+            return {"statusCode": 400, "body": json.dumps({"error": "Malformed request body"})}
 
-    session_id = body.get("session_id", "default")
+    # ---- Input validation (C-01: path traversal prevention) ----
+    try:
+        session_id = _validate_session_id(body.get("session_id", "default"))
+        book_type = _validate_book_type(body.get("book_type"))
+    except ValueError as e:
+        logger.warning("Input validation failed: %s", e)
+        return {"statusCode": 400, "body": json.dumps({"error": "Invalid input parameters"})}
+
     user_message = body.get("message", "")
 
-    # ---- Store selection + tenant isolation ----
-    # SECURITY INVARIANT: tenant_id NEVER comes from the request body.
-    # Accepting tenant_id from the body would allow any authenticated user
-    # to read/write another tenant's sessions and audit records — a
-    # complete tenant isolation bypass.
-    #
-    # In lambda mode: tenant_id is extracted from the Lambda Authorizer.
-    # The Authorizer decodes the Cognito JWT, extracts the tenant claim,
-    # and places it in event.requestContext.authorizer.tenant_id.
-    # TODO: Wire this when Lambda Authorizer is built (Phase 4).
-    #
-    # In local mode: single-tenant development, no tenant_id needed.
-    # LocalStore doesn't take tenant_id — it uses flat JSON files.
     store = get_store()
 
     if RUNTIME == "lambda":
-        tenant_id = event["requestContext"]["authorizer"]["tenant_id"]
+        # ---- Auth context extraction (C-02: guard against missing auth) ----
+        # SECURITY INVARIANT: tenant_id NEVER comes from the request body.
+        try:
+            authorizer = event["requestContext"]["authorizer"]
+            tenant_id = authorizer["tenant_id"]
+        except (KeyError, TypeError):
+            logger.error("Missing or malformed authorizer context in request")
+            return {"statusCode": 403, "body": json.dumps({"error": "Unauthorized"})}
+
         messages = store.load_session(tenant_id, session_id)
-        # TODO: Load contract_context from DynamoDB tenant config
-        # (PK=TENANT#{tenant_id}, SK=CONFIG#book_context)
-        # For now, pass empty string — agent works from search results only.
+
+        # Load contract_context from DynamoDB tenant config (ADR #13, Section 10.4)
+        book_context = store.get_tenant_config(tenant_id, "book_context")
         contract_context = ""
+        if isinstance(book_context, dict):
+            contract_context = book_context.get("contract_context", "")
+        elif book_context is not None:
+            logger.warning("Unexpected book_context type for tenant %s: %s", tenant_id, type(book_context))
+
+        # Load RBAC config to determine allowed sensitivity levels
+        rbac_config = store.get_tenant_config(tenant_id, "rbac")
+        user_role = authorizer.get("role")
+        if not user_role:
+            logger.warning("No role claim in JWT for tenant %s session %s, defaulting to viewer",
+                           tenant_id, session_id)
+            user_role = "viewer"
+        allowed_levels = _get_allowed_levels(rbac_config, user_role)
+
+        data_source = ContractSource(
+            tenant_id=tenant_id,
+            allowed_levels=allowed_levels,
+            book_type_filter=book_type,
+        )
     else:
         messages = store.load_session(session_id)
         contract_context = load_local_context()
+        # M-03: pass book_type in local mode too
+        data_source = ContractSource(book_type_filter=book_type)
 
-    data_source = ContractSource()
-    response_text, messages = handle_message(
-        user_message, messages, data_source, contract_context=contract_context
+    # H-01: wrap handle_message in try/except for graceful degradation
+    try:
+        response_text, messages, metadata = handle_message(
+            user_message, messages, data_source, contract_context=contract_context
+        )
+    except Exception as e:
+        logger.error("handle_message failed: %s", e, exc_info=True)
+        return {"statusCode": 500, "body": json.dumps({"error": "Internal processing error"})}
+
+    audit = build_audit_record(
+        response_text,
+        session_id=session_id,
+        prompt_version=metadata.get("prompt_version", PROMPT_VERSION),
+        tier=metadata.get("tier", ""),
+        tools_called=metadata.get("tools_called", []),
     )
 
     if RUNTIME == "lambda":
         store.save_session(tenant_id, session_id, messages)
-        store.append_audit(tenant_id, session_id, build_audit_record(response_text))
+        store.append_audit(tenant_id, session_id, audit)
     else:
         store.save_session(session_id, messages)
-        store.append_audit(session_id, build_audit_record(response_text))
+        store.append_audit(session_id, audit)
 
     decorated = decorate_output(response_text)
 
@@ -75,7 +194,7 @@ def run_local():
 
     data_source = ContractSource()
     store = LocalStore()
-    session_id = "local_dev"
+    session_id = _validate_session_id("local_dev")  # L-02: validate even in dev
     messages = store.load_session(session_id)
     contract_context = load_local_context()
 
@@ -94,17 +213,451 @@ def run_local():
             print("\n--- Conversation reset. ---\n")
             continue
 
-        response_text, messages = handle_message(
+        response_text, messages, metadata = handle_message(
             user_input, messages, data_source, contract_context=contract_context
         )
 
-        store.append_audit(session_id, build_audit_record(response_text))
+        audit = build_audit_record(
+            response_text,
+            session_id=session_id,
+            prompt_version=metadata.get("prompt_version", PROMPT_VERSION),
+            tier=metadata.get("tier", ""),
+            tools_called=metadata.get("tools_called", []),
+        )
+        store.append_audit(session_id, audit)
 
         print(f"\n{'='*60}")
         print(response_text)
         print(f"{'='*60}\n")
 
         store.save_session(session_id, messages)
+
+
+def _get_allowed_levels(rbac_config, user_role):
+    """
+    Determine which sensitivity levels a user role can access.
+
+    Default RBAC template (from PM matrix, ADR #13):
+      admin/tech_lead: 0-6 (all)
+      pm/contract_manager: 0-5
+      engineer/site_manager: 0-3
+      viewer: 0 only
+
+    If rbac_config is None (new tenant, not yet configured), default to
+    the PM's RBAC matrix above.
+    """
+    DEFAULT_RBAC = {
+        "admin": list(range(7)),
+        "tech_lead": list(range(7)),
+        "pm": list(range(6)),
+        "contract_manager": list(range(6)),
+        "engineer": list(range(4)),
+        "site_manager": list(range(4)),
+        "commissioning_manager": list(range(4)),
+        "technical_manager": list(range(5)),
+        "safety_officer": list(range(7)),  # needs HSE access
+        "designer": [0, 1],
+        "viewer": [0],
+    }
+
+    if rbac_config and "roles" in rbac_config:
+        role_config = rbac_config["roles"].get(user_role)
+        if role_config and "allowed_levels" in role_config:
+            return role_config["allowed_levels"]
+
+    return DEFAULT_RBAC.get(user_role, [0])
+
+
+def _get_chromadb_client(path):
+    """Create a ChromaDB PersistentClient. Isolated for testability."""
+    import chromadb
+    return chromadb.PersistentClient(path=path)
+
+
+# ============================================================
+# SQS-triggered ingestion handler
+# Ref: Whitepaper Section 4.1 ingestion flow, Phase 2 task list
+# ============================================================
+
+
+def ingestion_handler(event, context):
+    """
+    SQS-triggered Lambda that ingests documents into ChromaDB.
+
+    Event structure: SQS event containing S3 notification.
+      event["Records"][0]["body"] is a JSON string containing:
+        {"Records": [{"s3": {"bucket": {"name": "..."}, "object": {"key": "tenant_id/path/file.pdf"}}}]}
+
+    Ref: Whitepaper Section 4.1, Phase 2.
+    Handler string for Terraform: fidic_agent.handler.ingestion_handler
+    """
+    tmp_path = None
+    tenant_id = None
+    object_key = None
+
+    # PF-07: Validate SQS event structure before processing
+    if not event.get("Records"):
+        return {"statusCode": 400, "body": json.dumps({"error": "Missing SQS records"})}
+
+    # WARNING: This handler processes only event["Records"][0]. If SQS delivers
+    # a batch with >1 records, records at index 1+ are silently dropped and SQS
+    # will NOT retry them (Lambda returned 200). This is safe because the Infra
+    # spec sets reserved_concurrency=1 and SQS batch_size=1. If batch_size is
+    # ever increased, this handler must be refactored to loop over all records.
+    if len(event["Records"]) > 1:
+        logger.warning("SQS delivered %d records but handler processes only 1. "
+                        "Check Infra batch_size setting.", len(event["Records"]))
+
+    try:
+        # ---- Parse SQS → S3 event ----
+        sqs_body = json.loads(event["Records"][0]["body"])
+        s3_record = sqs_body["Records"][0]["s3"]
+        bucket_name = s3_record["bucket"]["name"]
+        object_key = s3_record["object"]["key"]
+
+        # C-06: Validate bucket matches expected bucket to prevent IDOR
+        # PF-08: Log detail at debug level, raise generic message
+        if bucket_name != S3_BUCKET:
+            logger.debug("Bucket mismatch: got %r, expected %r", bucket_name, S3_BUCKET)
+            raise ValueError("S3 bucket mismatch")
+
+        # ---- Extract and validate tenant_id from S3 key prefix ----
+        parts = object_key.split("/")
+        if len(parts) < 2:
+            raise ValueError("S3 key has no tenant prefix")
+        tenant_id = parts[0]
+        if not _SAFE_ID_RE.match(tenant_id):
+            raise ValueError("Invalid tenant_id in S3 key")
+
+        filename = os.path.basename(object_key)
+
+        # H-08: Use unique temp path to avoid collisions on concurrent invocations
+        tmp_fd, tmp_path = tempfile.mkstemp(suffix=f"_{filename}", dir="/tmp")
+        os.close(tmp_fd)  # Close fd — download_file opens it by name
+
+        # ---- Download file from S3 ----
+        # M-08: Use region from config, not hardcoded
+        s3_client = boto3.client("s3", region_name=AWS_REGION)
+        s3_client.download_file(bucket_name, object_key, tmp_path)
+
+        # ---- Validate upload before ingestion (Phase 3 #75) ----
+        # M-07: validate_upload imported at module level now
+        validation = validate_upload(tmp_path)
+        if not validation.valid:
+            logger.warning("Upload rejected for tenant %s: %s (%s)",
+                           tenant_id, filename, validation.reason)
+            return {
+                "statusCode": 400,
+                "body": json.dumps({"error": validation.reason, "file": filename},
+                                   ensure_ascii=False),
+            }
+
+        scan = scan_for_malware(tmp_path)
+        if not scan.clean:
+            logger.error("MALWARE DETECTED for tenant %s file %s: %s",
+                         tenant_id, filename, scan.threat)
+            return {
+                "statusCode": 400,
+                "body": json.dumps({"error": "File rejected by security scan", "file": filename},
+                                   ensure_ascii=False),
+            }
+
+        # ---- Read ingestion metadata from S3 object metadata ----
+        head = s3_client.head_object(Bucket=bucket_name, Key=object_key)
+        s3_meta = head.get("Metadata", {})
+
+        book_type = s3_meta.get("book_type", "")
+        document_type = s3_meta.get("document_type", "")
+        edition_year = s3_meta.get("edition_year", "")
+        design_part = s3_meta.get("design_part", "")
+        copyright_consent_ref = s3_meta.get("copyright_consent_ref", "")
+
+        # H-03: safe int cast with fallback
+        try:
+            sensitivity_level = int(s3_meta.get("sensitivity_level", "0"))
+        except (ValueError, TypeError):
+            logger.warning("Invalid sensitivity_level in S3 metadata, defaulting to 0")
+            sensitivity_level = 0
+
+        ingestion_meta = {
+            "book_type": book_type,
+            "document_type": document_type,
+            "edition_year": edition_year,
+            "design_part": design_part,
+            "copyright_consent_ref": copyright_consent_ref,
+        }
+
+        # ---- Build consent checker (ЗАПСП Чл.18, Whitepaper Section 20) ----
+        # WARNING: This closure captures tenant_id by reference. Safe with
+        # reserved_concurrency=1 and SQS batch_size=1 (one file per invocation).
+        # If batch processing is added later, the closure must be rebuilt per
+        # record to avoid using a stale tenant_id from the first SQS record.
+        dynamo_store = DynamoStore(DYNAMODB_TABLE)
+
+        def consent_checker(specialty):
+            consent = dynamo_store.get_design_consent(tenant_id, specialty)
+            if not consent or not consent.get("consent_verified"):
+                return False
+            expiry = consent.get("expiry_date", "")
+            if not expiry:
+                return True  # No expiry set = perpetual consent
+            # M-02: proper date parsing. PF-06: strip time component if present.
+            try:
+                date_str = expiry.split("T")[0] if "T" in expiry else expiry
+                expiry_date = date.fromisoformat(date_str)
+                return expiry_date >= date.fromisoformat(today_iso())
+            except (ValueError, TypeError):
+                logger.warning("Malformed expiry_date (first 20 chars: %s), treating as expired",
+                               str(expiry)[:20])
+                return False
+
+        # ---- Build tenant-scoped PII store ----
+        pii_store = TenantScopedPiiStore(DynamoPiiStore(PII_TABLE), tenant_id)
+
+        # ---- Run ingestion pipeline ----
+        result = ingest_file(
+            filepath=tmp_path,
+            vector_store_path=EFS_MOUNT_PATH,
+            tenant_id=tenant_id,
+            sensitivity_level=sensitivity_level,
+            ingestion_meta=ingestion_meta,
+            consent_checker=consent_checker,
+            pii_store=pii_store,
+        )
+
+        logger.info("Ingestion complete for tenant %s file %s: %s",
+                     tenant_id, filename, result.get("status"))
+
+        return {"statusCode": 200, "body": json.dumps(result, ensure_ascii=False)}
+
+    except Exception as e:
+        # H-05: log full details server-side, return generic error to client
+        logger.error("Ingestion failed for tenant %s key %s: %s",
+                     tenant_id, object_key, e, exc_info=True)
+        return {
+            "statusCode": 500,
+            "body": json.dumps({"error": "Ingestion failed"}, ensure_ascii=False),
+        }
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                logger.warning("Failed to clean up temp file: %s", tmp_path)
+
+
+# ============================================================
+# GDPR Art.17 erasure handler
+# Ref: Whitepaper Section 9 (Data Subject Erasure), Phase 5 #24
+# ============================================================
+
+
+def erasure_handler(event, context):
+    """
+    GDPR Art.17 right-to-erasure. Deletes all data for a data subject.
+
+    API route: DELETE /gdpr/erase/{subject_id}
+
+    Deletes across: PII mappings (DynamoDB), chunks (ChromaDB), source files (S3).
+
+    PHASE 5 GAP: CloudWatch log scrubbing is NOT implemented here. The whitepaper
+    erasure flow (Section 9) includes "scrub CloudWatch logs" but this requires
+    logs:DeleteLogGroup/logs:DeleteLogStream IAM permissions and is operationally
+    risky (deleting logs can mask incidents). Deferred to Phase 5 full erasure
+    workflow with Step Functions.
+
+    Event structure: API Gateway event with Lambda Authorizer context.
+      event["pathParameters"]["subject_id"]
+      event["requestContext"]["authorizer"]["tenant_id"]
+      event["requestContext"]["authorizer"]["role"]
+
+    Ref: Whitepaper Section 9, Phase 5 #24.
+    Handler string for Terraform: fidic_agent.handler.erasure_handler
+    """
+    # ---- Extract and validate subject_id ----
+    try:
+        subject_id = event.get("pathParameters", {}).get("subject_id", "")
+    except (TypeError, AttributeError):
+        return {"statusCode": 400, "body": json.dumps({"error": "Missing path parameters"})}
+
+    if not subject_id or not _SAFE_ID_RE.match(subject_id):
+        return {"statusCode": 400, "body": json.dumps({"error": "Invalid subject_id format"})}
+
+    # ---- Extract auth context ----
+    try:
+        authorizer = event["requestContext"]["authorizer"]
+        tenant_id = authorizer["tenant_id"]
+        role = authorizer.get("role", "")
+    except (KeyError, TypeError):
+        logger.error("Missing or malformed authorizer context in erasure request")
+        return {"statusCode": 403, "body": json.dumps({"error": "Unauthorized"})}
+
+    # ---- RBAC check: only admin and tech_lead can perform erasure ----
+    if role not in _ERASURE_ROLES:
+        logger.warning("Erasure denied for role %s, tenant %s", role, tenant_id)
+        return {"statusCode": 403, "body": json.dumps({"error": "Insufficient permissions for erasure"})}
+
+    # ---- Cross-store erasure ----
+    errors = []
+    mappings_deleted = 0
+    chunks_deleted = 0
+    files_affected = []
+    s3_deleted = 0
+
+    dynamo_store = DynamoStore(DYNAMODB_TABLE)
+    pii_store = DynamoPiiStore(PII_TABLE)
+
+    # Step A: Find affected source files from PII mappings
+    # C-02: paginate DynamoDB query to handle tenants with many PII records
+    try:
+        from boto3.dynamodb.conditions import Key
+
+        query_kwargs = {
+            "KeyConditionExpression": (
+                Key("PK").eq(f"TENANT#{tenant_id}")
+                & Key("SK").begins_with("PII#")
+            ),
+        }
+        # PF-05: iteration limit to prevent infinite loops on DynamoDB edge cases
+        max_pages = 100
+        page_count = 0
+        while True:
+            page_count += 1
+            if page_count > max_pages:
+                logger.error("Erasure PII scan exceeded %d pages, breaking", max_pages)
+                errors.append(f"PII scan incomplete: exceeded {max_pages} page limit")
+                break
+            response = pii_store.table.query(**query_kwargs)
+            for item in response.get("Items", []):
+                # PF-09: handle both JSON string and native list for mappings
+                mappings_raw = item.get("mappings", "[]")
+                if isinstance(mappings_raw, list):
+                    mappings = mappings_raw
+                elif isinstance(mappings_raw, str):
+                    try:
+                        mappings = json.loads(mappings_raw)
+                    except (json.JSONDecodeError, TypeError):
+                        logger.warning("Skipping item with unparseable mappings: SK=%s",
+                                       item.get("SK", "unknown"))
+                        continue
+                else:
+                    logger.warning("Unexpected mappings type %s, skipping", type(mappings_raw).__name__)
+                    continue
+                for m in mappings:
+                    if m.get("uuid") == subject_id:
+                        source = item.get("source", "")
+                        # C-01: validate source_file to prevent path traversal in S3 key
+                        if source and source not in files_affected and _SAFE_FILENAME_RE.match(source):
+                            files_affected.append(source)
+                        elif source and not _SAFE_FILENAME_RE.match(source):
+                            logger.warning("Skipping unsafe source filename in PII mapping: %r", source[:100])
+            # Pagination: continue if there are more pages
+            last_key = response.get("LastEvaluatedKey")
+            if not last_key:
+                break
+            query_kwargs["ExclusiveStartKey"] = last_key
+    except Exception as e:
+        logger.error("Erasure step A (find files) failed: %s", e, exc_info=True)
+        errors.append(f"PII file scan: {e}")
+
+    # H-04: Delete data FIRST (ChromaDB, S3), then mappings LAST.
+    # If data deletion fails, PII mappings still exist and erasure can be retried.
+    # Deleting mappings first would lose the lookup path to the actual data.
+
+    # Step B: Delete ChromaDB chunks containing this subject
+    try:
+        chroma_client = _get_chromadb_client(EFS_MOUNT_PATH)
+        # M-01: use constant for sensitivity level range
+        for level in range(MAX_SENSITIVITY_LEVEL):
+            collection_name = f"tenant_{tenant_id}_level_{level}"
+            try:
+                collection = chroma_client.get_collection(name=collection_name)
+            except Exception:
+                continue  # Collection doesn't exist for this level
+
+            try:
+                all_data = collection.get(include=["metadatas"])
+                ids_to_delete = []
+                for i, meta in enumerate(all_data.get("metadatas", [])):
+                    dsids_raw = meta.get("data_subject_ids", "[]")
+                    try:
+                        dsids = json.loads(dsids_raw) if isinstance(dsids_raw, str) else dsids_raw
+                    except (json.JSONDecodeError, TypeError):
+                        dsids = []
+                    if subject_id in dsids:
+                        ids_to_delete.append(all_data["ids"][i])
+
+                if ids_to_delete:
+                    collection.delete(ids=ids_to_delete)
+                    chunks_deleted += len(ids_to_delete)
+            except Exception as e:
+                logger.error("Erasure ChromaDB collection %s error: %s", collection_name, e)
+                errors.append(f"ChromaDB {collection_name}: {e}")
+    except Exception as e:
+        logger.error("Erasure step B (ChromaDB) failed: %s", e, exc_info=True)
+        errors.append(f"ChromaDB initialization: {e}")
+
+    # Step C: Delete S3 source documents
+    try:
+        # M-08: use region from config
+        s3_client = boto3.client("s3", region_name=AWS_REGION)
+        for source_file in files_affected:
+            try:
+                s3_client.delete_object(Bucket=S3_BUCKET, Key=f"{tenant_id}/{source_file}")
+                s3_deleted += 1
+            except Exception as e:
+                logger.warning("S3 delete failed for %s/%s: %s", tenant_id, source_file, e)
+                errors.append(f"S3 delete {source_file}: {e}")
+    except Exception as e:
+        logger.error("Erasure step C (S3) failed: %s", e, exc_info=True)
+        errors.append(f"S3 initialization: {e}")
+
+    # Step D: Delete PII mappings LAST (H-04: preserve lookup path until data is gone)
+    try:
+        mappings_deleted = pii_store.delete_by_subject_ids(tenant_id, [subject_id])
+    except Exception as e:
+        logger.error("Erasure step D (PII delete) failed: %s", e, exc_info=True)
+        errors.append(f"PII mapping deletion: {e}")
+
+    # Step E: Audit the erasure
+    try:
+        dynamo_store.append_audit(tenant_id, "erasure", {
+            "action": "gdpr_erasure",
+            "subject_id": subject_id,
+            "files_affected": files_affected,
+            "mappings_deleted": mappings_deleted,
+            "chunks_deleted": chunks_deleted,
+            "s3_deleted": s3_deleted,
+            "errors": errors,
+        })
+    except Exception as e:
+        logger.error("Erasure step E (audit) failed: %s", e, exc_info=True)
+        errors.append(f"Audit record: {e}")
+
+    # ---- Return result ----
+    # If ALL steps failed and nothing was deleted, return 500
+    if errors and mappings_deleted == 0 and chunks_deleted == 0 and s3_deleted == 0:
+        return {
+            "statusCode": 500,
+            "body": json.dumps({
+                "erased": False,
+                "subject_id": subject_id,
+                "errors": errors,
+            }, ensure_ascii=False),
+        }
+
+    return {
+        "statusCode": 200,
+        "body": json.dumps({
+            "erased": True,
+            "subject_id": subject_id,
+            "mappings_deleted": mappings_deleted,
+            "chunks_deleted": chunks_deleted,
+            "files_affected": files_affected,
+            "s3_deleted": s3_deleted,
+            "errors": errors,
+        }, ensure_ascii=False),
+    }
 
 
 if __name__ == "__main__":

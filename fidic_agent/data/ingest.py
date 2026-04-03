@@ -11,6 +11,14 @@ Handles two document types:
 Type C (scanned docs with garbage OCR) are detected and blocked.
 Drawings are detected by filename, text-extracted, and tagged for future vision enrichment.
 
+v1.1 additions:
+  - merge_small_chunks() — merge adjacent chunks < 200 chars
+  - PII detection + pseudonymization via pii.py
+  - Metadata fields: book_type, document_type, edition_year, design_part,
+    copyright_consent_ref, data_subject_ids, sensitivity_level (ADR #12)
+  - Document type routing: DESIGN → consent check, COST → metadata tagging
+  - Tenant-scoped collection naming: tenant_{id}_level_{n}
+
 Usage:
     python3 -m fidic_agent.data.ingest /path/to/documents/
     python3 -m fidic_agent.data.ingest /path/to/single_file.pdf
@@ -22,13 +30,14 @@ import re
 import sys
 import json
 import hashlib
+import logging
 from pathlib import Path
 from . import get_embedding_function
 
-BOILERPLATE_PATTERNS = [
-    r'Keld Engineering LTD\s*',
-    r'KelD Engineering LTD\s*',
-    r'www\.keld-engineering\.com\s*',
+logger = logging.getLogger(__name__)
+
+# Default boilerplate patterns — can be overridden per-tenant
+DEFAULT_BOILERPLATE_PATTERNS = [
     r'^\s*\d+\s*$',  # standalone page numbers
     r'^[\s≈]+$',     # drawing border/frame characters
 ]
@@ -52,14 +61,16 @@ def is_drawing(filename: str) -> bool:
             return True
     return False
 
-def strip_boilerplate(text: str) -> str:
+def strip_boilerplate(text: str, patterns: list = None) -> str:
     """Remove repeated headers, footers, and page numbers."""
+    if patterns is None:
+        patterns = DEFAULT_BOILERPLATE_PATTERNS
     lines = text.split("\n")
     cleaned = []
     for line in lines:
         stripped = line.strip()
         is_boilerplate = False
-        for pattern in BOILERPLATE_PATTERNS:
+        for pattern in patterns:
             if re.match(pattern, stripped, re.IGNORECASE):
                 is_boilerplate = True
                 break
@@ -548,6 +559,48 @@ def chunk_tabular(pages: list[dict], max_chunk_size: int = 1000,
     return chunks
 
 
+# --- Merge Small Chunks ---
+# Ref: Whitepaper Phase 2 task #45
+# "202 small chunks (avg 126 chars) = bad search quality"
+
+def merge_small_chunks(chunks: list, min_size: int = 200) -> list:
+    """
+    Merge adjacent chunks smaller than min_size characters.
+
+    Small chunks produce poor embedding quality — the embedding model
+    doesn't have enough context to generate meaningful vectors. Merging
+    adjacent small chunks preserves document order while improving
+    search relevance.
+    """
+    if not chunks or len(chunks) <= 1:
+        return chunks
+
+    merged = [dict(chunks[0])]  # copy first chunk
+
+    for chunk in chunks[1:]:
+        if len(merged[-1]["text"]) < min_size:
+            # Merge into previous chunk — update heading to indicate merged content
+            merged[-1]["text"] += "\n" + chunk["text"]
+            merged[-1]["pages"] = sorted(
+                set(merged[-1].get("pages", []) + chunk.get("pages", []))
+            )
+            next_heading = chunk.get("heading", "")
+            if next_heading and next_heading != merged[-1].get("heading", ""):
+                merged[-1]["heading"] = merged[-1].get("heading", "") + " + " + next_heading
+        else:
+            merged.append(dict(chunk))
+
+    # Check if last chunk is too small — merge backward
+    if len(merged) > 1 and len(merged[-1]["text"]) < min_size:
+        merged[-2]["text"] += "\n" + merged[-1]["text"]
+        merged[-2]["pages"] = sorted(
+            set(merged[-2].get("pages", []) + merged[-1].get("pages", []))
+        )
+        merged.pop()
+
+    return merged
+
+
 # --- Text Quality Check ---
 
 def is_garbage_text(text: str) -> bool:
@@ -595,10 +648,19 @@ def is_garbage_text(text: str) -> bool:
 # --- ChromaDB Storage ---
 
 def store_in_chromadb(chunks: list[dict], source_file: str,
-                      doc_type: str, collection_name: str = "fidic_documents",
-                      vector_store_path: str = None):
+                      doc_type: str, vector_store_path: str = None,
+                      tenant_id: str = None, sensitivity_level: int = 0,
+                      ingestion_meta: dict = None):
     """
-    Store chunks in ChromaDB with metadata.
+    Store chunks in ChromaDB with v1.1 metadata fields.
+
+    Collection naming (ADR #12):
+      - tenant_{id}_level_{n}: multi-tenant mode
+      - fidic_documents: legacy single-collection mode (local dev, no tenant_id)
+
+    ingestion_meta fields (v1.1):
+      book_type, document_type, edition_year, design_part,
+      copyright_consent_ref, data_subject_ids
     """
     import chromadb
 
@@ -607,10 +669,20 @@ def store_in_chromadb(chunks: list[dict], source_file: str,
             os.path.dirname(__file__), "..", "..", "vector_store"
         )
 
+    if ingestion_meta is None:
+        ingestion_meta = {}
+
     os.makedirs(vector_store_path, exist_ok=True)
 
     client = chromadb.PersistentClient(path=vector_store_path)
     embedding_fn = get_embedding_function()
+
+    # Collection naming (ADR #12)
+    if tenant_id:
+        collection_name = f"tenant_{tenant_id}_level_{sensitivity_level}"
+    else:
+        collection_name = "fidic_documents"
+
     collection = client.get_or_create_collection(
         name=collection_name,
         metadata={"description": "FIDIC contract and engineering documents"},
@@ -630,14 +702,25 @@ def store_in_chromadb(chunks: list[dict], source_file: str,
 
         ids.append(chunk_id)
         documents.append(chunk["text"])
-        metadatas.append({
+
+        meta = {
             "source": filename,
             "chunk_index": i,
             "total_chunks": len(chunks),
             "doc_type": doc_type,
             "heading": chunk.get("heading", ""),
             "pages": json.dumps(chunk.get("pages", [])),
-        })
+            # v1.1 metadata fields (ADR #12)
+            "book_type": ingestion_meta.get("book_type", ""),
+            "document_type": ingestion_meta.get("document_type", ""),
+            "edition_year": ingestion_meta.get("edition_year", ""),
+            "design_part": ingestion_meta.get("design_part", ""),
+            "copyright_consent_ref": ingestion_meta.get("copyright_consent_ref", ""),
+            "sensitivity_level": sensitivity_level,
+            # PII tracking — data_subject_ids from chunk-level PII detection
+            "data_subject_ids": json.dumps(chunk.get("data_subject_ids", [])),
+        }
+        metadatas.append(meta)
 
     # Upsert in batches of 100
     batch_size = 100
@@ -661,11 +744,30 @@ KNOWN_TYPE_C = {
     "Okonch. Dоg._ESO_SPP_28.02.2025.pdf",  # Scanned OCR garbage — needs vision pipeline
 }
 
-def ingest_file(filepath: str, vector_store_path: str = None, dry_run: bool = False) -> dict:
+def ingest_file(filepath: str, vector_store_path: str = None,
+                dry_run: bool = False, tenant_id: str = None,
+                sensitivity_level: int = 0, ingestion_meta: dict = None,
+                boilerplate_patterns: list = None,
+                consent_checker=None, pii_store=None) -> dict:
     """
     Ingest a single file into the vector store.
+
+    Args:
+        filepath: Path to document file.
+        vector_store_path: ChromaDB storage path.
+        dry_run: If True, classify and chunk without storing.
+        tenant_id: Tenant ID for collection scoping.
+        sensitivity_level: 0-6 per whitepaper Section 4.4.
+        ingestion_meta: v1.1 metadata dict (book_type, document_type, etc.)
+        boilerplate_patterns: Custom patterns to strip (per-tenant).
+        consent_checker: Callable(specialty) -> bool for design doc consent.
+        pii_store: PII mapping store instance (LocalPiiStore or DynamoPiiStore).
+
     Returns status dict with results.
     """
+    if ingestion_meta is None:
+        ingestion_meta = {}
+
     filename = os.path.basename(filepath)
     ext = os.path.splitext(filepath)[1].lower()
 
@@ -680,7 +782,7 @@ def ingest_file(filepath: str, vector_store_path: str = None, dry_run: bool = Fa
     if ext not in SUPPORTED_EXTENSIONS:
         return {"file": filename, "status": "skipped", "reason": f"unsupported: {ext}"}
 
-    print(f"  Processing: {filename}")
+    logger.info("Processing: %s", filename)
 
     # Explicitly known scanned/garbage files — block before extraction
     if filename in KNOWN_TYPE_C:
@@ -689,6 +791,24 @@ def ingest_file(filepath: str, vector_store_path: str = None, dry_run: bool = Fa
             "status": "skipped_type_c",
             "reason": "known scanned document — needs vision extraction",
         }
+
+    # ---- Document type routing (v1.1) ----
+    # If document_type=DESIGN, check copyright consent before processing
+    doc_document_type = ingestion_meta.get("document_type", "")
+    if doc_document_type == "DESIGN":
+        design_part = ingestion_meta.get("design_part", "")
+        if consent_checker and design_part:
+            has_consent = consent_checker(design_part)
+            if not has_consent:
+                logger.warning("DESIGN consent missing for specialty '%s', file '%s'. "
+                               "Document stays in S3 but will NOT be chunked/embedded.",
+                               design_part, filename)
+                return {
+                    "file": filename,
+                    "status": "rejected_no_consent",
+                    "reason": f"Copyright consent missing for design specialty '{design_part}'. "
+                              f"Upload consent PDF via admin API before re-ingesting.",
+                }
 
     # Step 1: Extract text
     try:
@@ -714,14 +834,18 @@ def ingest_file(filepath: str, vector_store_path: str = None, dry_run: bool = Fa
     if not pages:
         return {"file": filename, "status": "skipped", "reason": "no text extracted"}
 
+    # Step 1b: Strip boilerplate (with tenant-specific patterns if provided)
+    if ext == ".pdf":
+        for p in pages:
+            p["text"] = strip_boilerplate(p["text"], boilerplate_patterns)
+
     # Step 2: Combine text and check quality
     full_text = "\n".join(p["text"] for p in pages)
 
     # Step 2b: Drawing detection — check BEFORE garbage detector
     drawing = is_drawing(filename)
 
-    # Garbage detector only runs on PDFs — spreadsheets, DOCX, MD, TXT
-    # have reliable text extraction by definition and should never be blocked
+    # Garbage detector only runs on PDFs
     if not drawing and ext == ".pdf" and is_garbage_text(full_text):
         return {
             "file": filename,
@@ -741,12 +865,45 @@ def ingest_file(filepath: str, vector_store_path: str = None, dry_run: bool = Fa
     if not chunks:
         return {"file": filename, "status": "skipped", "reason": "no chunks produced"}
 
+    # Step 3b: Merge small chunks (whitepaper #45)
+    chunks = merge_small_chunks(chunks, min_size=200)
+
+    # Step 3c: PII detection + pseudonymization (compliance #19, #42)
+    pii_mappings_all = []
+    try:
+        from .pii import detect_pii, pseudonymize, detect_language
+
+        for chunk in chunks:
+            lang = detect_language(chunk["text"])
+            entities = detect_pii(chunk["text"], lang=lang)
+            if entities:
+                cleaned_text, mappings = pseudonymize(chunk["text"], entities)
+                chunk["text"] = cleaned_text
+                chunk["data_subject_ids"] = [m["uuid"] for m in mappings if m["label"] == "PERSON"]
+                pii_mappings_all.extend(mappings)
+            else:
+                chunk["data_subject_ids"] = []
+    except Exception as e:
+        logger.warning("PII detection failed for %s: %s. Proceeding without pseudonymization.", filename, e)
+        for chunk in chunks:
+            chunk["data_subject_ids"] = []
+
+    # Step 3d: Save PII mappings
+    if pii_mappings_all and pii_store and not dry_run:
+        try:
+            pii_store.save_mappings(filename, pii_mappings_all)
+        except Exception as e:
+            logger.warning("Failed to save PII mappings for %s: %s", filename, e)
+
     # Step 4: Store in ChromaDB (skip in dry run)
     if not dry_run:
         try:
             count = store_in_chromadb(
                 chunks, filepath, doc_type,
-                vector_store_path=vector_store_path
+                vector_store_path=vector_store_path,
+                tenant_id=tenant_id,
+                sensitivity_level=sensitivity_level,
+                ingestion_meta=ingestion_meta,
             )
         except Exception as e:
             return {"file": filename, "status": "error", "reason": f"storage failed: {e}"}
@@ -762,17 +919,21 @@ def ingest_file(filepath: str, vector_store_path: str = None, dry_run: bool = Fa
         "status": "ingested",
         "text_sample": chunks[0]["text"][:200] if chunks else "",
         "doc_type": doc_type,
+        "document_type": doc_document_type,
         "pages": len(pages),
         "chunks": count,
         "avg_chunk_size": int(avg_size),
         "min_chunk_size": min(chunk_sizes),
         "max_chunk_size": max(chunk_sizes),
+        "pii_entities_found": len(pii_mappings_all),
     }
 
 
-def ingest_directory(dirpath: str, vector_store_path: str = None, dry_run: bool = False) -> list[dict]:
+def ingest_directory(dirpath: str, vector_store_path: str = None,
+                     dry_run: bool = False, **kwargs) -> list[dict]:
     """
     Ingest all supported files from a directory (recursive).
+    Passes **kwargs through to ingest_file (tenant_id, sensitivity_level, etc.)
     """
     results = []
 
@@ -782,7 +943,8 @@ def ingest_directory(dirpath: str, vector_store_path: str = None, dry_run: bool 
 
         for fname in sorted(files):
             filepath = os.path.join(root, fname)
-            result = ingest_file(filepath, vector_store_path=vector_store_path, dry_run=dry_run)
+            result = ingest_file(filepath, vector_store_path=vector_store_path,
+                                 dry_run=dry_run, **kwargs)
             results.append(result)
 
     return results

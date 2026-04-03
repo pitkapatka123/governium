@@ -106,7 +106,7 @@ def test_audit_record_has_hash():
     """Audit must include content hash for tamper detection."""
     record = build_audit_record("Test content")
     assert "content_hash" in record
-    assert len(record["content_hash"]) == 16  # truncated SHA-256
+    assert len(record["content_hash"]) == 64  # full SHA-256 (Phase 2, compliance #83)
 
 
 def test_audit_record_has_model():
@@ -140,3 +140,73 @@ def test_audit_content_length():
     """Audit records content length without storing full text."""
     record = build_audit_record("12345")
     assert record["content_length"] == 5
+
+
+# === Phase 2: Extended audit record fields ===
+
+def test_audit_record_session_id():
+    """Audit record must include session_id for traceability."""
+    record = build_audit_record("Test", session_id="sess-123")
+    assert record["session_id"] == "sess-123"
+
+
+def test_audit_record_session_id_default():
+    """Audit record session_id defaults to empty string."""
+    record = build_audit_record("Test")
+    assert record["session_id"] == ""
+
+
+def test_audit_record_prompt_version():
+    """Audit record must include prompt_version for reproducibility."""
+    record = build_audit_record("Test", prompt_version="2026-03-01-v1")
+    assert record["prompt_version"] == "2026-03-01-v1"
+
+
+def test_audit_record_prompt_version_default():
+    """Audit record prompt_version defaults to empty string."""
+    record = build_audit_record("Test")
+    assert record["prompt_version"] == ""
+
+
+def test_audit_record_tier():
+    """Audit record must include confidence tier."""
+    record = build_audit_record("Test", tier="TIER 1")
+    assert record["tier"] == "TIER 1"
+
+
+def test_audit_record_tier_default():
+    """Audit record tier defaults to empty string."""
+    record = build_audit_record("Test")
+    assert record["tier"] == ""
+
+
+def test_audit_record_tools_called():
+    """Audit record must include list of tools called."""
+    record = build_audit_record("Test", tools_called=["search_contract", "calculate_deadline"])
+    assert record["tools_called"] == ["search_contract", "calculate_deadline"]
+
+
+def test_audit_record_tools_called_default():
+    """Audit record tools_called defaults to empty list."""
+    record = build_audit_record("Test")
+    assert record["tools_called"] == []
+
+
+def test_audit_record_all_fields_together():
+    """Audit record must include all Phase 2 fields when provided."""
+    record = build_audit_record(
+        "Response text",
+        session_id="s-42",
+        prompt_version="v2",
+        tier="TIER 2",
+        tools_called=["search_contract"],
+    )
+    assert record["session_id"] == "s-42"
+    assert record["prompt_version"] == "v2"
+    assert record["tier"] == "TIER 2"
+    assert record["tools_called"] == ["search_contract"]
+    # Original fields still present
+    assert "content_hash" in record
+    assert "model" in record
+    assert "generated_at" in record
+    assert record["content_length"] == len("Response text")

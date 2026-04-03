@@ -1,0 +1,345 @@
+"""
+Tests for fidic_agent/data/pii.py — PII detection & pseudonymization.
+
+Run from project root:
+    python -m pytest tests/test_pii.py -v
+
+What these tests verify:
+    - detect_pii finds PERSON entities (spaCy NER, skips if unavailable)
+    - detect_pii finds UNIK (10-digit) patterns
+    - detect_pii finds phone numbers (BG format)
+    - detect_pii finds email addresses
+    - detect_pii deduplicates overlapping entities
+    - pseudonymize replaces entities with UUID placeholders
+    - pseudonymize returns correct mapping
+    - pseudonymize with empty entities returns text unchanged
+    - detect_language returns "bg" for Cyrillic text, "en" for Latin
+    - LocalPiiStore save/get roundtrip
+    - LocalPiiStore get_subject_ids returns PERSON UUIDs only
+"""
+
+import json
+import os
+
+import pytest
+
+from fidic_agent.data.pii import (
+    detect_pii,
+    pseudonymize,
+    detect_language,
+    LocalPiiStore,
+    _UNIK_RE,
+    _PHONE_RE,
+    _EMAIL_RE,
+    _models,
+)
+
+
+# =============================================================
+# detect_pii — spaCy NER (graceful skip if unavailable)
+# =============================================================
+
+
+class TestDetectPiiSpacy:
+    """Tests for spaCy-based PERSON entity detection."""
+
+    @staticmethod
+    def _spacy_available():
+        """Check if spaCy + en_core_web_sm is installed."""
+        try:
+            import spacy
+            spacy.load("en_core_web_sm")
+            return True
+        except (ImportError, OSError):
+            return False
+
+    @pytest.mark.skipif(
+        not _spacy_available.__func__(),
+        reason="spaCy en_core_web_sm not installed",
+    )
+    def test_detect_person_entities(self):
+        """spaCy NER should detect personal names as PERSON entities.
+        Contract: GDPR Art.4 — personal names are PII and must be detected
+        before pseudonymization."""
+        text = "The engineer John Smith reviewed the claim on Monday."
+        entities = detect_pii(text, lang="en")
+        person_ents = [e for e in entities if e["label"] == "PERSON"]
+        assert len(person_ents) >= 1
+        # At least one entity should contain "John Smith" or parts thereof
+        person_texts = " ".join(e["text"] for e in person_ents)
+        assert "John" in person_texts or "Smith" in person_texts
+
+
+# =============================================================
+# detect_pii — regex patterns (UNIK, PHONE, EMAIL)
+# =============================================================
+
+
+class TestDetectPiiRegex:
+    """Tests for regex-based PII entity detection (always available)."""
+
+    def test_detect_unik_10_digit(self, monkeypatch):
+        """UNIK regex should find 10-digit Bulgarian personal ID numbers.
+        Contract: Bulgarian УНИК numbers are PII per GDPR and must be
+        detected regardless of spaCy availability."""
+        # Disable spaCy to test regex in isolation
+        monkeypatch.setattr("fidic_agent.data.pii._get_model", lambda lang="en": None)
+        text = "Лицето с УНИК 9201158432 е подписало договора."
+        entities = detect_pii(text, lang="bg")
+        unik_ents = [e for e in entities if e["label"] == "UNIK"]
+        assert len(unik_ents) == 1
+        assert unik_ents[0]["text"] == "9201158432"
+
+    def test_detect_phone_bg_format(self, monkeypatch):
+        """Phone regex should detect Bulgarian phone numbers (+359 or 0-prefix).
+        Contract: phone numbers are PII per GDPR. Bulgarian format starts
+        with +359 or 0 followed by operator digits."""
+        monkeypatch.setattr("fidic_agent.data.pii._get_model", lambda lang="en": None)
+        text = "Телефон за контакт: +359 888 123 456 и 0888 765 432."
+        entities = detect_pii(text, lang="bg")
+        phone_ents = [e for e in entities if e["label"] == "PHONE"]
+        assert len(phone_ents) == 2
+
+    def test_detect_email_addresses(self, monkeypatch):
+        """Email regex should detect standard email addresses.
+        Contract: email addresses are PII per GDPR Art.4."""
+        monkeypatch.setattr("fidic_agent.data.pii._get_model", lambda lang="en": None)
+        text = "Send the notice to engineer@governium.bg and pm@fidic-project.com."
+        entities = detect_pii(text, lang="en")
+        email_ents = [e for e in entities if e["label"] == "EMAIL"]
+        assert len(email_ents) == 2
+        emails = {e["text"] for e in email_ents}
+        assert "engineer@governium.bg" in emails
+        assert "pm@fidic-project.com" in emails
+
+    def test_deduplicates_overlapping_entities(self, monkeypatch):
+        """Overlapping entities should be deduplicated, keeping the longest.
+        Contract: when regex and spaCy both detect the same span, we keep
+        only the longest match to avoid double-pseudonymization."""
+        monkeypatch.setattr("fidic_agent.data.pii._get_model", lambda lang="en": None)
+        # Construct text where a 10-digit number inside a phone number could
+        # match both UNIK and PHONE patterns. The phone pattern should span
+        # wider if the prefix is included.
+        text = "Call +359 8881234567 for info."
+        entities = detect_pii(text, lang="en")
+        # The phone match should subsume any UNIK match at the same position
+        # because dedup keeps the entity that starts first and is longest.
+        starts = [e["start"] for e in entities]
+        # No duplicate start positions
+        assert len(starts) == len(set(starts))
+
+
+# =============================================================
+# pseudonymize
+# =============================================================
+
+
+class TestPseudonymize:
+    """Tests for entity replacement with UUID placeholders."""
+
+    def test_replaces_entities_with_placeholders(self):
+        """pseudonymize should replace entity text with [LABEL_uuid] placeholders.
+        Contract: pseudonymized text must not contain original PII."""
+        text = "Contact John Doe at john@example.com for details."
+        entities = [
+            {"text": "John Doe", "label": "PERSON", "start": 8, "end": 16},
+            {"text": "john@example.com", "label": "EMAIL", "start": 20, "end": 36},
+        ]
+        cleaned, mapping = pseudonymize(text, entities)
+        assert "John Doe" not in cleaned
+        assert "john@example.com" not in cleaned
+        assert "[PERSON_" in cleaned
+        assert "[EMAIL_" in cleaned
+
+    def test_returns_correct_mapping(self):
+        """pseudonymize mapping should link UUIDs to original text and labels.
+        Contract: mapping enables GDPR Art.17 erasure — we must be able
+        to trace back from UUID to original PII value."""
+        text = "Engineer: Ivan Petrov"
+        entities = [
+            {"text": "Ivan Petrov", "label": "PERSON", "start": 10, "end": 21},
+        ]
+        cleaned, mapping = pseudonymize(text, entities)
+        assert len(mapping) == 1
+        assert mapping[0]["original"] == "Ivan Petrov"
+        assert mapping[0]["label"] == "PERSON"
+        assert len(mapping[0]["uuid"]) == 8  # Short UUID
+
+    def test_empty_entities_returns_unchanged(self):
+        """pseudonymize with no entities should return text unchanged.
+        Contract: if no PII is detected, text passes through unmodified."""
+        text = "This text contains no PII at all."
+        cleaned, mapping = pseudonymize(text, [])
+        assert cleaned == text
+        assert mapping == []
+
+
+# =============================================================
+# detect_language
+# =============================================================
+
+
+class TestDetectLanguage:
+    """Tests for Cyrillic/Latin language heuristic."""
+
+    def test_returns_bg_for_cyrillic(self):
+        """Text with >30% Cyrillic characters should be detected as Bulgarian.
+        Contract: language detection drives spaCy model selection —
+        Bulgarian text needs bg_core_news_sm for accurate NER."""
+        text = "Инженерът прегледа документацията за подклауза 8.5."
+        assert detect_language(text) == "bg"
+
+    def test_returns_en_for_latin(self):
+        """Text with <30% Cyrillic characters should be detected as English.
+        Contract: English text uses en_core_web_sm for NER."""
+        text = "The engineer reviewed the documentation for Sub-Clause 8.5."
+        assert detect_language(text) == "en"
+
+    def test_empty_text_returns_en(self):
+        """Empty text should default to English.
+        Contract: empty input is an edge case — English is the safe default."""
+        assert detect_language("") == "en"
+
+
+# =============================================================
+# LocalPiiStore
+# =============================================================
+
+
+class TestLocalPiiStore:
+    """Tests for JSON file-backed PII mapping storage."""
+
+    def test_save_and_get_roundtrip(self, tmp_path):
+        """PII mappings saved to disk must be loadable and identical.
+        Contract: pseudonymization mappings must survive persistence for
+        GDPR Art.17 erasure operations."""
+        store = LocalPiiStore(base_path=str(tmp_path))
+        mappings = [
+            {"uuid": "abc12345", "original": "John Doe", "label": "PERSON"},
+            {"uuid": "def67890", "original": "john@example.com", "label": "EMAIL"},
+        ]
+        store.save_mappings("test_doc.pdf", mappings)
+        loaded = store.get_mappings("test_doc.pdf")
+        assert len(loaded) == 2
+        assert loaded[0]["uuid"] == "abc12345"
+        assert loaded[0]["original"] == "John Doe"
+        assert loaded[1]["label"] == "EMAIL"
+
+    def test_get_nonexistent_returns_empty(self, tmp_path):
+        """Loading mappings for a file that was never saved returns empty list.
+        Contract: no mappings is a valid state — file had no PII."""
+        store = LocalPiiStore(base_path=str(tmp_path))
+        loaded = store.get_mappings("nonexistent.pdf")
+        assert loaded == []
+
+    def test_get_subject_ids_returns_person_uuids_only(self, tmp_path):
+        """get_subject_ids should return UUIDs for PERSON entities only.
+        Contract: GDPR data subject tracking applies to natural persons,
+        not email addresses or phone numbers. Only PERSON-labeled entities
+        represent data subjects."""
+        store = LocalPiiStore(base_path=str(tmp_path))
+        mappings = [
+            {"uuid": "person01", "original": "Ivan Petrov", "label": "PERSON"},
+            {"uuid": "email01", "original": "ivan@example.com", "label": "EMAIL"},
+            {"uuid": "person02", "original": "Maria Ivanova", "label": "PERSON"},
+            {"uuid": "phone01", "original": "+359 888 123 456", "label": "PHONE"},
+        ]
+        store.save_mappings("mixed_doc.pdf", mappings)
+        subject_ids = store.get_subject_ids("mixed_doc.pdf")
+        assert set(subject_ids) == {"person01", "person02"}
+        assert "email01" not in subject_ids
+        assert "phone01" not in subject_ids
+
+
+# =============================================================
+# LocalPiiStore — GDPR Art.17 erasure methods
+# =============================================================
+
+
+class TestLocalPiiStoreErasure:
+    """Tests for PII erasure methods (GDPR Art.17 compliance)."""
+
+    def test_delete_by_subject_ids_removes_matching_uuids(self, tmp_path):
+        """delete_by_subject_ids removes mappings matching given UUIDs across files.
+        Contract (GDPR Art.17): data subjects can request deletion of their PII."""
+        store = LocalPiiStore(base_path=str(tmp_path))
+        store.save_mappings("doc1.pdf", [
+            {"uuid": "person01", "original": "Ivan Petrov", "label": "PERSON"},
+            {"uuid": "email01", "original": "ivan@example.com", "label": "EMAIL"},
+        ])
+        store.save_mappings("doc2.pdf", [
+            {"uuid": "person01", "original": "Ivan Petrov", "label": "PERSON"},
+            {"uuid": "person02", "original": "Maria Ivanova", "label": "PERSON"},
+        ])
+
+        deleted = store.delete_by_subject_ids(["person01"])
+
+        assert deleted == 2  # One from each file
+        # doc1 should still have email01
+        remaining1 = store.get_mappings("doc1.pdf")
+        assert len(remaining1) == 1
+        assert remaining1[0]["uuid"] == "email01"
+        # doc2 should still have person02
+        remaining2 = store.get_mappings("doc2.pdf")
+        assert len(remaining2) == 1
+        assert remaining2[0]["uuid"] == "person02"
+
+    def test_delete_by_subject_ids_removes_empty_files(self, tmp_path):
+        """When all mappings are deleted from a file, the file itself is removed.
+        Contract: empty PII mapping files are garbage — clean up."""
+        store = LocalPiiStore(base_path=str(tmp_path))
+        store.save_mappings("single.pdf", [
+            {"uuid": "person01", "original": "Ivan Petrov", "label": "PERSON"},
+        ])
+        import os
+        filepath = os.path.join(str(tmp_path), "pii_single.pdf.json")
+        assert os.path.exists(filepath)
+
+        deleted = store.delete_by_subject_ids(["person01"])
+
+        assert deleted == 1
+        assert not os.path.exists(filepath)
+
+    def test_delete_by_subject_ids_returns_count(self, tmp_path):
+        """Returns the total count of deleted mappings across all files."""
+        store = LocalPiiStore(base_path=str(tmp_path))
+        store.save_mappings("doc1.pdf", [
+            {"uuid": "p1", "original": "A", "label": "PERSON"},
+            {"uuid": "p2", "original": "B", "label": "PERSON"},
+        ])
+        store.save_mappings("doc2.pdf", [
+            {"uuid": "p1", "original": "A", "label": "PERSON"},
+        ])
+
+        deleted = store.delete_by_subject_ids(["p1", "p2"])
+        assert deleted == 3
+
+    def test_delete_by_subject_ids_no_matches_returns_zero(self, tmp_path):
+        """No matching UUIDs returns 0 without errors."""
+        store = LocalPiiStore(base_path=str(tmp_path))
+        store.save_mappings("doc.pdf", [
+            {"uuid": "p1", "original": "A", "label": "PERSON"},
+        ])
+        deleted = store.delete_by_subject_ids(["nonexistent"])
+        assert deleted == 0
+
+    def test_delete_file_mappings_deletes_file(self, tmp_path):
+        """delete_file_mappings removes the file and returns True."""
+        store = LocalPiiStore(base_path=str(tmp_path))
+        store.save_mappings("target.pdf", [
+            {"uuid": "p1", "original": "A", "label": "PERSON"},
+        ])
+        import os
+        filepath = os.path.join(str(tmp_path), "pii_target.pdf.json")
+        assert os.path.exists(filepath)
+
+        result = store.delete_file_mappings("target.pdf")
+
+        assert result is True
+        assert not os.path.exists(filepath)
+
+    def test_delete_file_mappings_nonexistent_returns_false(self, tmp_path):
+        """delete_file_mappings for a nonexistent file returns False."""
+        store = LocalPiiStore(base_path=str(tmp_path))
+        result = store.delete_file_mappings("nonexistent.pdf")
+        assert result is False

@@ -1,5 +1,8 @@
 import json
+import logging
 from datetime import datetime, timedelta
+
+logger = logging.getLogger(__name__)
 
 URGENCY_THRESHOLDS = {"CRITICAL": 3, "HIGH": 7, "MEDIUM": 14}
 
@@ -44,6 +47,9 @@ def calculate_deadline(event_date_str: str, clause: str, data_source) -> str:
         urgency = "MEDIUM"
     else:
         urgency = "LOW"
+
+    logger.info("Deadline calculated: clause=%s, days=%s, due=%s, remaining=%d, urgency=%s",
+                clause, deadline_days, due_date.isoformat(), days_remaining, urgency)
 
     return json.dumps({
         "clause": clause, "deadline_type": lookup["description"],

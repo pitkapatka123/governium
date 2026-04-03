@@ -35,7 +35,7 @@ def _reload_config(**env_overrides):
     # Remove config keys so defaults take effect unless overridden
     for key in ["RUNTIME", "ENVIRONMENT", "DYNAMODB_TABLE", "S3_BUCKET",
                 "SQS_QUEUE_URL", "EFS_MOUNT_PATH", "COGNITO_USER_POOL_ID",
-                "COGNITO_CLIENT_ID", "LOG_LEVEL"]:
+                "COGNITO_CLIENT_ID", "LOG_LEVEL", "PII_TABLE"]:
         clean_env.pop(key, None)
     clean_env.update(env_overrides)
 
@@ -340,3 +340,79 @@ class TestUtilityFunctions:
         result = today_bg()
         assert len(result) == 10
         assert result[2] == "." and result[5] == "."
+
+
+# =============================================================
+# PII table constant (Phase 2, compliance #19)
+# =============================================================
+
+class TestPIITable:
+    """Tests for PII_TABLE constant — separate DynamoDB table for PII mappings."""
+
+    @pytest.mark.parametrize("env", ["dev", "staging", "prod"])
+    def test_pii_table_interpolation(self, env):
+        """PII table follows governium-{env}-pii-mappings pattern.
+        Contract (compliance #19): PII mappings are isolated in a separate
+        table for least-privilege access — only the PII module needs it."""
+        cfg = _reload_config(ENVIRONMENT=env)
+        assert cfg.PII_TABLE == f"governium-{env}-pii-mappings"
+
+    def test_pii_table_default_is_dev(self):
+        """PII table defaults to dev environment."""
+        cfg = _reload_config()
+        assert cfg.PII_TABLE == "governium-dev-pii-mappings"
+
+    def test_pii_table_env_override(self):
+        """PII_TABLE can be overridden by env var (for Lambda mode).
+        Contract: Terraform may set PII_TABLE as a Lambda env var."""
+        cfg = _reload_config(PII_TABLE="custom-pii-table")
+        assert cfg.PII_TABLE == "custom-pii-table"
+
+
+# =============================================================
+# Default tenant ID (Phase 2)
+# =============================================================
+
+class TestDefaultTenantID:
+    """Tests for DEFAULT_TENANT_ID constant."""
+
+    def test_default_tenant_id_value(self):
+        """DEFAULT_TENANT_ID must be 'default'.
+        Contract: local development and single-tenant mode use this
+        as the implicit tenant identifier."""
+        cfg = _reload_config()
+        assert cfg.DEFAULT_TENANT_ID == "default"
+
+    def test_default_tenant_id_is_string(self):
+        """DEFAULT_TENANT_ID must be a string (not None or int)."""
+        cfg = _reload_config()
+        assert isinstance(cfg.DEFAULT_TENANT_ID, str)
+
+
+# =============================================================
+# Empty API key guard — local mode (C-07)
+# =============================================================
+
+class TestEmptyApiKeyGuard:
+    """Tests for empty ANTHROPIC_API_KEY raising RuntimeError in local mode."""
+
+    def test_empty_api_key_raises_runtime_error(self):
+        """Empty ANTHROPIC_API_KEY in local mode raises RuntimeError.
+        Contract (C-07): an empty key would cause cryptic Anthropic API
+        errors. Fail early with a clear message instead."""
+        cfg = _reload_config(RUNTIME="local")
+        cfg._cached_api_key = None
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}, clear=False):
+            # Ensure the env var is set but empty
+            os.environ["ANTHROPIC_API_KEY"] = ""
+            with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY not set"):
+                cfg.get_api_key()
+
+    def test_missing_api_key_raises_runtime_error(self):
+        """Missing ANTHROPIC_API_KEY env var in local mode raises RuntimeError."""
+        cfg = _reload_config(RUNTIME="local")
+        cfg._cached_api_key = None
+        env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+        with patch.dict(os.environ, env, clear=True):
+            with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY not set"):
+                cfg.get_api_key()

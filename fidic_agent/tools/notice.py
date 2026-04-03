@@ -1,11 +1,25 @@
 import json
+import logging
 from datetime import datetime
+
+logger = logging.getLogger(__name__)
 
 
 def generate_notice(classification_json: str) -> str:
+    """
+    Generate bilingual FIDIC notice from classification data.
+
+    All project-specific details (project name, contractor, location) come
+    from the classification_json — populated by the model from search results.
+    If any field is missing, a placeholder is used (multi-tenant safe).
+
+    Ref: ADR #6 — zero hardcoded FIDIC content.
+    Ref: Whitepaper Phase 5 — parameterize system prompt / notice templates.
+    """
     try:
         data = json.loads(classification_json) if isinstance(classification_json, str) else classification_json
-    except (json.JSONDecodeError, TypeError):
+    except (json.JSONDecodeError, TypeError) as e:
+        logger.error("Invalid classification JSON for notice generation: %s", e)
         return json.dumps({"error": "Invalid classification data."})
 
     clause = data.get("clause", "N/A")
@@ -19,11 +33,24 @@ def generate_notice(classification_json: str) -> str:
     primary_action_bg = data.get("primary_action_bg", "")
     responsible_level = data.get("responsible_level", "")
     deadline_urgency = data.get("deadline_urgency", data.get("urgency", ""))
+
+    # Project details — from classification_json (model fills from search results)
+    project_name = data.get("project_name", "[Project Name per Contract Data]")
+    project_name_bg = data.get("project_name_bg", "[Наименование на проекта съгласно Договорните данни]")
+    contractor_name = data.get("contractor_name", "[Contractor Name per Contract Data]")
+    contractor_name_bg = data.get("contractor_name_bg", "[Наименование на Изпълнителя съгласно Договорните данни]")
+    location = data.get("location", "[Location per Contract Data]")
+    location_bg = data.get("location_bg", "[Местоположение съгласно Договорните данни]")
+    contract_desc = data.get("contract_description", "[Contract Description per Contract Data]")
+    contract_desc_bg = data.get("contract_description_bg", "[Описание на договора съгласно Договорните данни]")
+    contract_type = data.get("contract_type", "FIDIC Conditions of Contract")
+    contract_type_bg = data.get("contract_type_bg", "Условия на договора по ФИДИК")
+
     today = datetime.now().date().isoformat()
     today_bg = datetime.now().date().strftime("%d.%m.%Y")
-    ref_number = f"FEC-POP/NOTICE/{clause.replace('.', '-')}/{today}"
+    ref_number = f"NOTICE/{clause.replace('.', '-')}/{today}"
 
-    # FIX: Handle None due_date (clauses without fixed deadlines like 11.1)
+    # Handle None due_date (clauses without fixed deadlines like 11.1)
     if due_date and due_date != "TO BE DETERMINED":
         try:
             due_date_bg = datetime.strptime(due_date, "%Y-%m-%d").strftime("%d.%m.%Y")
@@ -44,14 +71,12 @@ def generate_notice(classification_json: str) -> str:
         copies_to, copies_to_bg = "Commissioning Manager", "Ръководител пуск и наладка"
 
     notice_en = f"""=====================================================
-FORMAL NOTICE UNDER FIDIC SILVER BOOK (EPC/TURNKEY)
-Second Edition 2017
+FORMAL NOTICE UNDER {contract_type.upper()}
 =====================================================
 
-Project:    FEC Popovich — Solar Power Plant 17.082 MWp
-Contract:   EPC/Turnkey Contract for Design, Build and
-            Commissioning of Photovoltaic Power Plant
-Location:   s. Popovich, Byala Municipality, Varna, Bulgaria
+Project:    {project_name}
+Contract:   {contract_desc}
+Location:   {location}
 
 Date:       {today}
 Reference:  {ref_number}
@@ -61,18 +86,17 @@ TO:         Employer's Representative
             [Name and Address per Contract Data]
 
 FROM:       Contractor
-            [Contractor Name per Contract Data]
-            SOLAR PARK POPOVICH AD
+            {contractor_name}
 
 SUBJECT:    {notice_type}
-            Sub-clause {clause} — FIDIC Silver Book 2017
+            Sub-clause {clause} — {contract_type}
 -----------------------------------------------------
 
 Dear Sir/Madam,
 
 We hereby give notice pursuant to Sub-clause {clause} of the
-Conditions of Contract (FIDIC Silver Book, EPC/Turnkey,
-Second Edition 2017) in relation to the following matter:
+Conditions of Contract ({contract_type}) in relation to the
+following matter:
 
 EVENT DESCRIPTION:
 {summary}
@@ -101,7 +125,7 @@ _______________________________
 [Authorized Signatory]
 [Name and Title]
 For and on behalf of the Contractor
-SOLAR PARK POPOVICH AD
+{contractor_name}
 
 _______________________________
 [Contract Manager / PMO Lead]
@@ -114,16 +138,12 @@ Copies to:
 ====================================================="""
 
     notice_bg = f"""=====================================================
-ОФИЦИАЛНО УВЕДОМЛЕНИЕ ПО ФИДИК СРЕБЪРНА КНИГА
-(EPC/ПРОЕКТИРАНЕ-СТРОИТЕЛСТВО)
-Второ издание 2017
+ОФИЦИАЛНО УВЕДОМЛЕНИЕ ПО {contract_type_bg.upper()}
 =====================================================
 
-Проект:       ФЕЦ Попович — Соларна електроцентрала 17,082 MWp
-Договор:      EPC/Turnkey договор за проектиране, строителство
-              и въвеждане в експлоатация на фотоволтаична
-              електроцентрала
-Местоположение: с. Попович, общ. Бяла, обл. Варна, България
+Проект:       {project_name_bg}
+Договор:      {contract_desc_bg}
+Местоположение: {location_bg}
 
 Дата:         {today_bg}
 Референция:   {ref_number}
@@ -133,18 +153,17 @@ Copies to:
               [Име и адрес съгласно Договорните данни]
 
 ОТ:           Изпълнител
-              [Наименование на Изпълнителя съгласно Договорните данни]
-              СОЛАРЕН ПАРК ПОПОВИЧ АД
+              {contractor_name_bg}
 
 ОТНОСНО:      {notice_type_bg}
-              Подклауза {clause} — ФИДИК Сребърна книга 2017
+              Подклауза {clause} — {contract_type_bg}
 -----------------------------------------------------
 
 Уважаеми господине/госпожо,
 
 С настоящото уведомяваме на основание подклауза {clause}
-от Условията на договора (ФИДИК Сребърна книга, EPC/Turnkey,
-Второ издание 2017) относно следния въпрос:
+от Условията на договора ({contract_type_bg}) относно следния
+въпрос:
 
 ОПИСАНИЕ НА СЪБИТИЕТО:
 {summary_bg if summary_bg else summary}
@@ -173,7 +192,7 @@ _______________________________
 [Упълномощен подписващ]
 [Име и длъжност]
 От името на Изпълнителя
-СОЛАРЕН ПАРК ПОПОВИЧ АД
+{contractor_name_bg}
 
 _______________________________
 [Договорен мениджър / Ръководител ПМО]
@@ -184,6 +203,9 @@ _______________________________
 - Договорно досие
 - {copies_to_bg}
 ====================================================="""
+
+    logger.info("Generated notice %s for clause %s, due_date=%s, urgency=%s",
+                ref_number, clause, due_date, deadline_urgency)
 
     return json.dumps({
         "notice_en": notice_en.strip(),

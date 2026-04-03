@@ -1,8 +1,10 @@
 import json
-import anthropic
-from ..config import CLASSIFIER_MODEL, get_api_key
+import logging
+from ..config import CLASSIFIER_MODEL, get_anthropic_client
 
-CLASSIFICATION_PROMPT = """You are a FIDIC event classifier for a solar plant construction project (FEC Popovich, 100 MWp, Bulgaria).
+logger = logging.getLogger(__name__)
+
+_CLASSIFICATION_BASE = """You are a FIDIC event classifier for a construction project.{context}
 
 Given an event description AND relevant contract excerpts found in the project documents, classify the event into one or more event types.
 
@@ -23,17 +25,18 @@ Respond with ONLY a JSON object:
 {"event_types": ["type1"], "reasoning": "one sentence including any contract-specific thresholds found"}
 No markdown, no code fences."""
 
-# Module-level client — reuses connection pool
-_client = None
-
 def _get_client():
-    global _client
-    if _client is None:
-        _client = anthropic.Anthropic(api_key=get_api_key())
-    return _client
+    """Return shared Anthropic client from config module."""
+    return get_anthropic_client()
 
 
-def determine_procedure(event_description: str, event_date: str, data_source) -> str:
+def _build_classification_prompt(project_context: str = "") -> str:
+    ctx = f"\nProject context: {project_context}" if project_context else ""
+    return _CLASSIFICATION_BASE.format(context=ctx)
+
+
+def determine_procedure(event_description: str, event_date: str, data_source,
+                        project_context: str = "") -> str:
     # Step 0: Search contracts for relevant context BEFORE classifying
     contract_context = ""
     try:
@@ -48,8 +51,12 @@ def determine_procedure(event_description: str, event_date: str, data_source) ->
                     excerpts.append(f"[{source}]: {text}")
             if excerpts:
                 contract_context = "\n\n".join(excerpts[:3])
-    except Exception:
+    except Exception as e:
+        logger.warning("Contract search failed during event classification: %s", e)
         contract_context = ""
+
+    logger.info("Classifying event: %.100s | date: %s | search_results: %d excerpts",
+                event_description, event_date, len(contract_context.split("\n\n")) if contract_context else 0)
 
     # Step 1: Claude classifies with contract context
     classifier_input = event_description
@@ -65,7 +72,7 @@ RELEVANT CONTRACT EXCERPTS:
         response = client.messages.create(
             model=CLASSIFIER_MODEL,
             max_tokens=300,
-            system=CLASSIFICATION_PROMPT,
+            system=_build_classification_prompt(project_context),
             messages=[{"role": "user", "content": classifier_input}]
         )
         raw = response.content[0].text
@@ -74,12 +81,15 @@ RELEVANT CONTRACT EXCERPTS:
         event_types = result.get("event_types", [])
         reasoning = result.get("reasoning", "")
     except Exception as e:
+        logger.error("Event classification failed: %s", e, exc_info=True)
         return json.dumps({
             "event_type": "classification_failed",
             "triggers": [],
-            "message": f"Classification failed: {str(e)}",
+            "message": "Classification failed",
             "event_date": event_date
         })
+
+    logger.info("Classification result: event_types=%s, reasoning=%.100s", event_types, reasoning)
 
     if not event_types:
         return json.dumps({

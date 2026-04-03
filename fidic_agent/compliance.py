@@ -37,21 +37,31 @@ def decorate_output(content: str) -> dict:
     }
 
 
-def build_audit_record(content: str) -> dict:
+def build_audit_record(content: str, session_id: str = "",
+                       prompt_version: str = "", tier: str = "",
+                       tools_called: list = None) -> dict:
     """
     Create a standalone audit log entry for persistence.
     Stored per-session so the trail survives conversation resets.
+
+    Ref: Whitepaper Phase 2 task #8 — full SHA-256, session_id,
+    model_version, prompt_version, tier, tools_called.
     """
     return {
         "model": MAIN_MODEL,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "standard": STANDARD,
         "content_length": len(content),
-        "content_hash": _hash_content(content)
+        "content_hash": _hash_content(content),
+        "session_id": session_id,
+        "prompt_version": prompt_version,
+        "tier": tier,
+        "tools_called": tools_called or [],
     }
 
 
 def _hash_content(text: str) -> str:
-    """SHA-256 of the response for tamper detection without storing full text twice."""
+    """Full SHA-256 of the response for tamper detection.
+    Ref: Compliance #83 — full 64-char digest, no truncation."""
     import hashlib
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()

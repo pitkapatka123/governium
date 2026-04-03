@@ -1,9 +1,9 @@
+import re
 import json
 import time
 import logging
-import anthropic
-from .config import MAIN_MODEL, get_api_key
-from .prompts.system_prompt import build_system_prompt
+from .config import MAIN_MODEL, get_anthropic_client
+from .prompts.system_prompt import build_system_prompt, PROMPT_VERSION
 from .tools.deadline import calculate_deadline
 from .tools.notice import generate_notice
 from .tools.orchestrator import determine_procedure
@@ -15,6 +15,7 @@ MAX_HISTORY = 10
 MAX_SEARCHES = 4
 TOOL_RETRIES = 2
 RETRY_DELAY = 1.0
+API_TIMEOUT = 120.0  # seconds — Anthropic API call timeout (H-03)
 
 # ============================================================
 # Zero-search hard block — keyword lists
@@ -66,14 +67,9 @@ _ZERO_SEARCH_ERROR = (
     "Please rephrase your question."
 )
 
-# Module-level client — reuses connection pool across requests (important on Lambda)
-_client = None
-
 def _get_client():
-    global _client
-    if _client is None:
-        _client = anthropic.Anthropic(api_key=get_api_key())
-    return _client
+    """Return shared Anthropic client from config module."""
+    return get_anthropic_client()
 
 
 TOOL_DEFINITIONS = [
@@ -126,9 +122,39 @@ TOOL_DEFINITIONS = [
 ]
 
 
-def execute_tool(tool_name: str, tool_input: dict, data_source) -> str:
+def _validate_tool_input(tool_name: str, tool_input: dict) -> str:
+    """
+    Validate LLM-generated tool inputs against expected schemas.
+    Returns error message string if invalid, None if valid.
+    Ref: Audit H-01 — tool input JSON not validated.
+    """
+    schemas = {
+        "determine_procedure": ["event_description", "event_date"],
+        "calculate_deadline": ["event_date", "clause"],
+        "generate_notice": ["classification"],
+        "search_contract": ["query"],
+    }
+    required = schemas.get(tool_name)
+    if required is None:
+        return f"Unknown tool: {tool_name}"
+    missing = [k for k in required if k not in tool_input]
+    if missing:
+        return f"Missing required fields for {tool_name}: {missing}"
+    return None
+
+
+def execute_tool(tool_name: str, tool_input: dict, data_source,
+                 project_context: str = "") -> str:
+    # Validate input schema before execution
+    validation_error = _validate_tool_input(tool_name, tool_input)
+    if validation_error:
+        return json.dumps({"error": validation_error})
+
     if tool_name == "determine_procedure":
-        return determine_procedure(tool_input["event_description"], tool_input["event_date"], data_source)
+        return determine_procedure(
+            tool_input["event_description"], tool_input["event_date"],
+            data_source, project_context=project_context,
+        )
     elif tool_name == "calculate_deadline":
         return calculate_deadline(tool_input["event_date"], tool_input["clause"], data_source)
     elif tool_name == "generate_notice":
@@ -139,11 +165,11 @@ def execute_tool(tool_name: str, tool_input: dict, data_source) -> str:
             return json.dumps({"results": [], "confidence": "NONE", "message": "Empty query."})
         results = data_source.search(query, top_k=5)
         if not results:
-            return json.dumps({"results": [], "confidence": "NONE", "message": "No documents found. Using general FIDIC knowledge."})
+            return json.dumps({"results": [], "confidence": "NONE", "message": "No documents found."})
 
         # LLM re-ranking + contradiction detection
         from .data.reranker import rerank_results
-        reranked = rerank_results(query, results)
+        reranked = rerank_results(query, results, project_context=project_context)
         verified_results = reranked["results"]
         contradictions = reranked["contradictions"]
 
@@ -162,18 +188,23 @@ def execute_tool(tool_name: str, tool_input: dict, data_source) -> str:
         return json.dumps({"error": f"Unknown tool: {tool_name}"})
 
 
-def execute_tool_with_retry(tool_name: str, tool_input: dict, data_source) -> str:
-    """Execute tool with retries. On final failure, return error with fallback instruction."""
+def execute_tool_with_retry(tool_name: str, tool_input: dict, data_source,
+                           project_context: str = "") -> str:
+    """Execute tool with retries. On final failure, return safe error (no internal details)."""
     for attempt in range(TOOL_RETRIES + 1):
         try:
-            return execute_tool(tool_name, tool_input, data_source)
+            return execute_tool(tool_name, tool_input, data_source,
+                                project_context=project_context)
         except Exception as e:
+            # Log full error internally but never expose internals to the model (H-02)
+            logger.error("Tool '%s' attempt %d/%d failed: %s",
+                         tool_name, attempt + 1, TOOL_RETRIES + 1, e, exc_info=True)
             if attempt < TOOL_RETRIES:
                 time.sleep(RETRY_DELAY)
                 continue
             return json.dumps({
-                "error": f"Tool '{tool_name}' failed after {TOOL_RETRIES + 1} attempts: {str(e)}",
-                "fallback": "Use your FIDIC Silver Book knowledge to answer. Mark confidence as LOW."
+                "error": f"Tool '{tool_name}' is temporarily unavailable.",
+                "fallback": "Tool failed. Inform the user the search is unavailable. Do NOT answer from your own knowledge."
             })
 
 
@@ -357,7 +388,34 @@ def _get_tools_for_call(messages):
     return TOOL_DEFINITIONS
 
 
-def _run_tool_loop(response, messages, client, system_prompt, data_source, tool_loop_count):
+_TIER_RE = re.compile(r"TIER\s*[:\-—]?\s*([1-4])", re.IGNORECASE)
+
+
+def _extract_tools_called(messages: list) -> list:
+    """Extract list of tool names invoked during this conversation turn."""
+    tools = []
+    for msg in messages:
+        if msg["role"] != "assistant":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if hasattr(block, "name"):
+                tools.append(block.name)
+    return tools
+
+
+def _extract_tier(response_text: str) -> str:
+    """Extract confidence tier (TIER 1-4) from response text via regex."""
+    match = _TIER_RE.search(response_text)
+    if match:
+        return f"TIER {match.group(1)}"
+    return ""
+
+
+def _run_tool_loop(response, messages, client, system_prompt, data_source,
+                   tool_loop_count, project_context=""):
     """Run the standard tool execution loop. Returns (final_response, updated_tool_loop_count)."""
     while response.stop_reason == "tool_use" and tool_loop_count < MAX_TOOL_LOOP:
         tool_loop_count += 1
@@ -365,7 +423,8 @@ def _run_tool_loop(response, messages, client, system_prompt, data_source, tool_
         tool_results = []
 
         for tb in tool_blocks:
-            result = execute_tool_with_retry(tb.name, tb.input, data_source)
+            result = execute_tool_with_retry(tb.name, tb.input, data_source,
+                                             project_context=project_context)
             tool_results.append({
                 "type": "tool_result",
                 "tool_use_id": tb.id,
@@ -384,6 +443,7 @@ def _run_tool_loop(response, messages, client, system_prompt, data_source, tool_
         response = client.messages.create(
             model=MAIN_MODEL,
             max_tokens=4096,
+            timeout=API_TIMEOUT,
             system=system_prompt,
             tools=tools,
             messages=messages
@@ -395,7 +455,8 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
     """
     Stateless message handler.
     Takes user message + conversation history + data source.
-    Returns (response_text, updated_messages).
+    Returns (response_text, updated_messages, metadata) where metadata
+    contains tier, tools_called, and prompt_version for audit records.
     Does NOT mutate the input list — works on a copy.
     """
     # --- Empty message guard ---
@@ -405,6 +466,7 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
         return (
             "Моля, въведете въпрос или съобщение. / Please enter a question or message.",
             list(messages),
+            {"tier": "", "tools_called": [], "prompt_version": PROMPT_VERSION},
         )
 
     client = _get_client()
@@ -437,6 +499,7 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
     response = client.messages.create(
         model=MAIN_MODEL,
         max_tokens=4096,
+        timeout=API_TIMEOUT,
         system=system_prompt,
         tools=_get_tools_for_call(messages),
         messages=messages
@@ -444,7 +507,8 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
 
     tool_loop_count = 0
     response, tool_loop_count = _run_tool_loop(
-        response, messages, client, system_prompt, data_source, tool_loop_count
+        response, messages, client, system_prompt, data_source, tool_loop_count,
+        project_context=contract_context,
     )
 
     # ENFORCEMENT: If agent didn't use EVENT workflow and searched < 4 times,
@@ -469,13 +533,15 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
         response = client.messages.create(
             model=MAIN_MODEL,
             max_tokens=4096,
+            timeout=API_TIMEOUT,
             system=system_prompt,
             tools=_get_tools_for_call(messages),
             messages=messages
         )
 
         response, tool_loop_count = _run_tool_loop(
-            response, messages, client, system_prompt, data_source, tool_loop_count
+            response, messages, client, system_prompt, data_source, tool_loop_count,
+            project_context=contract_context,
         )
 
     search_count = _count_search_calls(messages)
@@ -485,7 +551,9 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
         from .data.reranker import check_cross_contradictions
         search_rounds = _collect_search_results(messages)
         if len(search_rounds) >= 2:
-            cross_report = check_cross_contradictions(search_rounds)
+            cross_report = check_cross_contradictions(
+                search_rounds, project_context=contract_context,
+            )
             contradictions = cross_report.get("contradictions", [])
             scope_warning = cross_report.get("scope_warning", False)
 
@@ -510,14 +578,21 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
                 response = client.messages.create(
                     model=MAIN_MODEL,
                     max_tokens=4096,
+                    timeout=API_TIMEOUT,
                     system=system_prompt,
                     tools=_get_tools_for_call(messages),
                     messages=messages
                 )
-                print(f"[DEBUG] Cross-check: {len(contradictions)} contradictions, scope_warning={scope_warning}")
+
+                # Process any tool calls in the revised response
+                response, tool_loop_count = _run_tool_loop(
+                    response, messages, client, system_prompt, data_source,
+                    tool_loop_count, project_context=contract_context,
+                )
+                logger.debug("Cross-check: %d contradictions, scope_warning=%s", len(contradictions), scope_warning)
 
     search_count = _count_search_calls(messages)
-    print(f"[DEBUG] search_contract called {search_count} times | event_workflow: {is_event}")
+    logger.info("search_contract called %d times | event_workflow: %s", search_count, is_event)
 
     # ============================================================
     # ZERO-SEARCH HARD BLOCK
@@ -541,8 +616,13 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
         )
         response_text = _ZERO_SEARCH_ERROR
         response_text = _stamp_disclaimer(response_text)
-        messages.append({"role": "assistant", "content": response_text})
-        return response_text, messages
+        messages.append({"role": "assistant", "content": [{"type": "text", "text": response_text}]})
+        metadata = {
+            "tier": "BLOCKED",
+            "tools_called": _extract_tools_called(messages),
+            "prompt_version": PROMPT_VERSION,
+        }
+        return response_text, messages, metadata
 
     text_block = next((b for b in response.content if b.type == "text"), None)
     response_text = text_block.text if text_block else "[No response]"
@@ -552,4 +632,9 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
 
     messages.append({"role": "assistant", "content": response.content})
 
-    return response_text, messages
+    metadata = {
+        "tier": _extract_tier(response_text),
+        "tools_called": _extract_tools_called(messages),
+        "prompt_version": PROMPT_VERSION,
+    }
+    return response_text, messages, metadata

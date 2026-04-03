@@ -22,6 +22,8 @@ from fidic_agent.agent import (
     _is_greeting,
     _sanitize_messages,
     _get_tools_for_call,
+    _extract_tools_called,
+    _extract_tier,
     _ZERO_SEARCH_ERROR,
     MAX_SEARCHES,
     TOOL_DEFINITIONS,
@@ -52,7 +54,7 @@ class TestZeroSearchBlock:
         mock_client.messages.create.return_value = mock_response
         mock_get_client.return_value = mock_client
 
-        response_text, _ = handle_message(
+        response_text, _, metadata = handle_message(
             "What is the deadline for Sub-Clause 20.2.1?",
             [],
             MagicMock(),  # data_source
@@ -60,6 +62,7 @@ class TestZeroSearchBlock:
 
         assert _ZERO_SEARCH_ERROR in response_text
         assert "Sub-Clause 20.2.1 requires" not in response_text
+        assert isinstance(metadata, dict)
 
     @patch("fidic_agent.agent._get_client")
     def test_greeting_allowed_without_searches(self, mock_get_client):
@@ -73,10 +76,11 @@ class TestZeroSearchBlock:
         mock_client.messages.create.return_value = mock_response
         mock_get_client.return_value = mock_client
 
-        response_text, _ = handle_message("Здравей!", [], MagicMock())
+        response_text, _, metadata = handle_message("Здравей!", [], MagicMock())
 
         assert _ZERO_SEARCH_ERROR not in response_text
         assert "Здравей" in response_text
+        assert isinstance(metadata, dict)
 
     @patch("fidic_agent.agent._get_client")
     def test_short_query_with_keyword_is_blocked(self, mock_get_client):
@@ -89,7 +93,7 @@ class TestZeroSearchBlock:
         mock_client.messages.create.return_value = mock_response
         mock_get_client.return_value = mock_client
 
-        response_text, _ = handle_message("What is clause 20.1?", [], MagicMock())
+        response_text, _, metadata = handle_message("What is clause 20.1?", [], MagicMock())
 
         assert _ZERO_SEARCH_ERROR in response_text
 
@@ -104,7 +108,7 @@ class TestZeroSearchBlock:
         mock_client.messages.create.return_value = mock_response
         mock_get_client.return_value = mock_client
 
-        response_text, _ = handle_message("Какъв е срокът за претенция?", [], MagicMock())
+        response_text, _, metadata = handle_message("Какъв е срокът за претенция?", [], MagicMock())
 
         assert _ZERO_SEARCH_ERROR in response_text
 
@@ -159,17 +163,18 @@ class TestEmptyMessageGuard:
     def test_empty_string_returns_early(self):
         """Empty string must return prompt without calling the API.
         Contract: Anthropic API rejects empty user messages with 400."""
-        response_text, messages = handle_message("", [], MagicMock())
+        response_text, messages, metadata = handle_message("", [], MagicMock())
         assert "Моля, въведете" in response_text
+        assert isinstance(metadata, dict)
 
     def test_whitespace_only_returns_early(self):
         """Whitespace-only input must return prompt without calling the API."""
-        response_text, messages = handle_message("   \n\t  ", [], MagicMock())
+        response_text, messages, metadata = handle_message("   \n\t  ", [], MagicMock())
         assert "Моля, въведете" in response_text
 
     def test_none_returns_early(self):
         """None input must return prompt without calling the API."""
-        response_text, messages = handle_message(None, [], MagicMock())
+        response_text, messages, metadata = handle_message(None, [], MagicMock())
         assert "Моля, въведете" in response_text
 
 
@@ -341,3 +346,180 @@ class TestSearchCap:
         messages = [{"role": "user", "content": "hello"}]
         tools = _get_tools_for_call(messages)
         assert len(tools) == len(TOOL_DEFINITIONS)
+
+
+# =============================================================
+# Tool fallback message (Phase 2)
+# =============================================================
+
+class TestToolFallbackMessage:
+    """Tests for execute_tool_with_retry fallback message wording."""
+
+    @patch("fidic_agent.agent.execute_tool", side_effect=Exception("boom"))
+    def test_fallback_does_not_suggest_training_knowledge(self, mock_exec):
+        """Fallback must NOT suggest using FIDIC training knowledge.
+        Contract (Phase 2, ADR #6): the old fallback said 'Use your FIDIC
+        Silver Book knowledge'. The new fallback instructs the model to
+        inform the user the search is unavailable and NOT answer from its
+        own knowledge."""
+        from fidic_agent.agent import execute_tool_with_retry
+        result = execute_tool_with_retry("search_contract", {"query": "clause 8"}, MagicMock())
+        parsed = json.loads(result)
+        assert "Do NOT answer from your own knowledge" in parsed["fallback"]
+        assert "FIDIC Silver Book" not in parsed["fallback"]
+
+    @patch("fidic_agent.agent.execute_tool", side_effect=Exception("timeout"))
+    def test_fallback_tells_user_search_unavailable(self, mock_exec):
+        """Fallback must tell the model to inform user the search is unavailable."""
+        from fidic_agent.agent import execute_tool_with_retry
+        result = execute_tool_with_retry("search_contract", {"query": "test"}, MagicMock())
+        parsed = json.loads(result)
+        assert "unavailable" in parsed["fallback"].lower()
+
+
+# =============================================================
+# _extract_tools_called (Phase 2)
+# =============================================================
+
+class TestExtractToolsCalled:
+    """Tests for _extract_tools_called — extracts tool names from message history."""
+
+    def test_extracts_tool_names_from_assistant_messages(self):
+        """Tool names from assistant content blocks with .name attr are extracted."""
+        block1 = MagicMock()
+        block1.name = "search_contract"
+        block1.type = "tool_use"
+        block2 = MagicMock()
+        block2.name = "calculate_deadline"
+        block2.type = "tool_use"
+        messages = [
+            {"role": "user", "content": "test"},
+            {"role": "assistant", "content": [block1]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "1", "content": "{}"}]},
+            {"role": "assistant", "content": [block2]},
+        ]
+        result = _extract_tools_called(messages)
+        assert result == ["search_contract", "calculate_deadline"]
+
+    def test_returns_empty_list_when_no_tools(self):
+        """If no tool_use blocks exist, returns empty list."""
+        messages = [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "Hi there!"},
+        ]
+        result = _extract_tools_called(messages)
+        assert result == []
+
+    def test_ignores_user_messages(self):
+        """Only assistant messages are inspected for tool names."""
+        block = MagicMock()
+        block.name = "search_contract"
+        messages = [
+            {"role": "user", "content": [block]},  # should be ignored
+        ]
+        result = _extract_tools_called(messages)
+        assert result == []
+
+
+# =============================================================
+# _extract_tier (Phase 2)
+# =============================================================
+
+class TestExtractTier:
+    """Tests for _extract_tier — regex extraction of confidence tier."""
+
+    def test_extracts_tier_1(self):
+        assert _extract_tier("TIER: 1 — High confidence") == "TIER 1"
+
+    def test_extracts_tier_2(self):
+        assert _extract_tier("Some text TIER 2 more text") == "TIER 2"
+
+    def test_extracts_tier_3(self):
+        assert _extract_tier("TIER-3") == "TIER 3"
+
+    def test_extracts_tier_4(self):
+        assert _extract_tier("Confidence: TIER 4") == "TIER 4"
+
+    def test_returns_empty_when_no_tier(self):
+        """Response without a TIER marker returns empty string."""
+        assert _extract_tier("No tier information here.") == ""
+
+    def test_case_insensitive(self):
+        """Tier extraction is case-insensitive."""
+        assert _extract_tier("tier: 2") == "TIER 2"
+        assert _extract_tier("Tier 1") == "TIER 1"
+
+
+# =============================================================
+# Metadata in 3-tuple return (Phase 2)
+# =============================================================
+
+class TestHandleMessageMetadata:
+    """Tests for the metadata dict in handle_message's 3-tuple return."""
+
+    def test_empty_message_returns_metadata_with_prompt_version(self):
+        """Empty input returns metadata with prompt_version."""
+        _, _, metadata = handle_message("", [], MagicMock())
+        assert "prompt_version" in metadata
+        assert isinstance(metadata["prompt_version"], str)
+        assert len(metadata["prompt_version"]) > 0
+
+    def test_empty_message_metadata_has_all_keys(self):
+        """Metadata from empty message guard has tier, tools_called, prompt_version."""
+        _, _, metadata = handle_message("", [], MagicMock())
+        assert "tier" in metadata
+        assert "tools_called" in metadata
+        assert "prompt_version" in metadata
+        assert metadata["tools_called"] == []
+
+    @patch("fidic_agent.agent._get_client")
+    def test_blocked_response_metadata_has_blocked_tier(self, mock_get_client):
+        """Zero-search blocked responses set tier to 'BLOCKED'."""
+        mock_client = MagicMock()
+        mock_response = MagicMock()
+        mock_response.stop_reason = "end_turn"
+        mock_response.content = [MagicMock(type="text", text="Clause 20 covers...")]
+        mock_client.messages.create.return_value = mock_response
+        mock_get_client.return_value = mock_client
+
+        _, _, metadata = handle_message("What is clause 20?", [], MagicMock())
+        assert metadata["tier"] == "BLOCKED"
+
+
+# =============================================================
+# Tool input validation (H-01)
+# =============================================================
+
+class TestValidateToolInput:
+    """Tests for _validate_tool_input — LLM-generated tool input validation."""
+
+    def test_valid_inputs_return_none(self):
+        """Valid inputs for all known tools return None (no error)."""
+        from fidic_agent.agent import _validate_tool_input
+        assert _validate_tool_input("calculate_deadline", {"event_date": "2026-01-01", "clause": "20.2.1"}) is None
+        assert _validate_tool_input("determine_procedure", {"event_description": "Rain", "event_date": "2026-01-01"}) is None
+        assert _validate_tool_input("generate_notice", {"classification": "{}"}) is None
+        assert _validate_tool_input("search_contract", {"query": "clause 8"}) is None
+
+    def test_missing_fields_return_error_string(self):
+        """Missing required fields return an error message string."""
+        from fidic_agent.agent import _validate_tool_input
+        result = _validate_tool_input("calculate_deadline", {"event_date": "2026-01-01"})
+        assert result is not None
+        assert "Missing required fields" in result
+        assert "clause" in result
+
+    def test_missing_all_fields_returns_error(self):
+        """Empty input dict returns error listing all missing fields."""
+        from fidic_agent.agent import _validate_tool_input
+        result = _validate_tool_input("determine_procedure", {})
+        assert result is not None
+        assert "event_description" in result
+        assert "event_date" in result
+
+    def test_unknown_tool_returns_error(self):
+        """Unknown tool name returns an error string."""
+        from fidic_agent.agent import _validate_tool_input
+        result = _validate_tool_input("nonexistent_tool", {"foo": "bar"})
+        assert result is not None
+        assert "Unknown tool" in result

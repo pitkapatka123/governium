@@ -1,0 +1,6 @@
+# Governium Lambda Authorizer — minimal dependencies
+# Separate from main requirements.txt because this Lambda is zip-deployed.
+# PF-02: Exact pins matching requirements.txt for consistency.
+# Upgrades handled by CI/CD dependency update workflow.
+PyJWT[crypto]==2.10.1
+cryptography==44.0.3

@@ -204,3 +204,108 @@ class DynamoStore:
             "PK": f"TENANT#{tenant_id}",
             "SK": f"SESSION#{session_id}",
         })
+
+    # ============================================================
+    # Tenant configuration — RBAC, book context, onboarding
+    # Ref: ADR #13 (config-driven RBAC), Whitepaper Section 10.4
+    # ============================================================
+
+    def get_tenant_config(self, tenant_id, config_key):
+        """
+        Read a tenant configuration item.
+
+        PK=TENANT#{tenant_id}, SK=CONFIG#{config_key}
+
+        Config keys:
+          - rbac: RBAC permission matrix (ADR #13)
+          - book_context: multi-book system prompt context (Section 10.4)
+
+        Returns the config data dict, or None if not found.
+        """
+        try:
+            response = self.table.get_item(Key={
+                "PK": f"TENANT#{tenant_id}",
+                "SK": f"CONFIG#{config_key}",
+            })
+            item = response.get("Item")
+            if item is None:
+                return None
+            # Config data is stored as a JSON string in 'data' field
+            data = item.get("data")
+            if isinstance(data, str):
+                return json.loads(data)
+            return data
+        except Exception as e:
+            logger.warning(
+                "Failed to read config %s for tenant %s: %s",
+                config_key, tenant_id, e,
+            )
+            return None
+
+    def save_tenant_config(self, tenant_id, config_key, config_data):
+        """
+        Write a tenant configuration item.
+
+        Used during onboarding and by admin API. No TTL — config
+        persists until explicitly updated or tenant is deleted.
+        """
+        now = datetime.now(timezone.utc)
+        self.table.put_item(Item={
+            "PK": f"TENANT#{tenant_id}",
+            "SK": f"CONFIG#{config_key}",
+            "data": json.dumps(config_data, ensure_ascii=False),
+            "updated": now.isoformat(),
+        })
+
+    # ============================================================
+    # Design document copyright consent — ЗАПСП Чл.18
+    # Ref: Whitepaper Section 20, Phase 7 full workflow
+    # Phase 2: manual consent records via admin API
+    # ============================================================
+
+    def get_design_consent(self, tenant_id, specialty):
+        """
+        Check if copyright consent exists for a design specialty.
+
+        PK=TENANT#{tenant_id}, SK=CONSENT#design_{specialty}
+        Specialties: arch, struct, mep, fire, vik, el, ovk
+
+        Returns consent record dict or None.
+        """
+        try:
+            response = self.table.get_item(Key={
+                "PK": f"TENANT#{tenant_id}",
+                "SK": f"CONSENT#design_{specialty}",
+            })
+            item = response.get("Item")
+            return item if item else None
+        except Exception as e:
+            logger.warning(
+                "Failed to read consent for tenant %s specialty %s: %s",
+                tenant_id, specialty, e,
+            )
+            return None
+
+    def save_design_consent(self, tenant_id, specialty, consent_data):
+        """
+        Create/update a design copyright consent record.
+
+        consent_data fields (per Whitepaper Section 9.6):
+          - consenting_party: name of copyright holder
+          - specialty: arch|struct|mep|fire|vik|el|ovk
+          - consent_date: ISO date
+          - consent_reference: S3 path to signed PDF
+          - consent_verified: boolean
+          - verified_by: admin who verified
+          - expiry_date: ISO date (consent expiry)
+        """
+        now = datetime.now(timezone.utc)
+        item = {
+            "PK": f"TENANT#{tenant_id}",
+            "SK": f"CONSENT#design_{specialty}",
+            "tenant_id": tenant_id,
+            "specialty": specialty,
+            "updated": now.isoformat(),
+            **consent_data,
+        }
+        self.table.put_item(Item=item)

@@ -1,16 +1,29 @@
+import re
 import json
-import anthropic
-from ..config import CLASSIFIER_MODEL, get_api_key
+import logging
+from ..config import CLASSIFIER_MODEL, get_anthropic_client
 
-_client = None
+logger = logging.getLogger(__name__)
+
 
 def _get_client():
-    global _client
-    if _client is None:
-        _client = anthropic.Anthropic(api_key=get_api_key())
-    return _client
+    """Return shared Anthropic client from config module."""
+    return get_anthropic_client()
 
-RERANK_PROMPT = """You are a search result evaluator for a construction project (FEC Popovich, 100 MWp solar plant, Bulgaria).
+
+# ---- Input sanitization (C-06: prompt injection prevention) ----
+# Strip characters that could be used to inject instructions into LLM prompts.
+_SANITIZE_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')  # control chars
+_MAX_QUERY_LEN = 2000
+
+
+def _sanitize_input(text: str, max_len: int = _MAX_QUERY_LEN) -> str:
+    """Strip control characters and truncate to prevent prompt injection."""
+    text = _SANITIZE_RE.sub('', text)
+    return text[:max_len]
+
+
+_RERANK_BASE = """You are a search result evaluator for a construction project.{context}
 
 Given a user query and a list of document chunks, do two things:
 
@@ -32,14 +45,22 @@ Respond with ONLY a JSON object, no markdown, no code fences:
 }"""
 
 
-def rerank_results(query: str, results: list) -> dict:
+def _build_rerank_prompt(project_context: str = "") -> str:
+    ctx = f"\nProject context: {project_context}" if project_context else ""
+    return _RERANK_BASE.format(context=ctx)
+
+
+def rerank_results(query: str, results: list, project_context: str = "") -> dict:
     """
     Re-rank search results using LLM verification.
     Filters out irrelevant chunks. Flags contradictions.
-    On failure, returns original results unmodified.
+    On failure, returns COPIES of original results (never mutates caller's data).
     """
     if not results:
-        return {"results": results, "contradictions": []}
+        return {"results": [], "contradictions": []}
+
+    # Sanitize query to prevent prompt injection (C-06)
+    safe_query = _sanitize_input(query)
 
     chunks_text = []
     for i, r in enumerate(results):
@@ -52,10 +73,11 @@ def rerank_results(query: str, results: list) -> dict:
         response = client.messages.create(
             model=CLASSIFIER_MODEL,
             max_tokens=500,
-            system=RERANK_PROMPT,
+            timeout=30.0,
+            system=_build_rerank_prompt(project_context),
             messages=[{
                 "role": "user",
-                "content": f"QUERY: {query}\n\nCHUNKS:\n" + "\n\n".join(chunks_text)
+                "content": f"QUERY: {safe_query}\n\nCHUNKS:\n" + "\n\n".join(chunks_text)
             }]
         )
         raw = response.content[0].text.strip()
@@ -65,7 +87,7 @@ def rerank_results(query: str, results: list) -> dict:
         scores = evaluation.get("scores", [])
         contradictions = evaluation.get("contradictions", [])
 
-        # Keep RELEVANT and PARTIAL, drop IRRELEVANT
+        # Keep RELEVANT and PARTIAL, drop IRRELEVANT (always copy, never mutate)
         filtered = []
         for score in scores:
             idx = score.get("index", -1)
@@ -76,42 +98,50 @@ def rerank_results(query: str, results: list) -> dict:
                 result["llm_reason"] = score.get("reason", "")
                 filtered.append(result)
 
-        # If everything was filtered out, return originals with warning
+        # If everything was filtered out, return copies with UNVERIFIED (C-05: never mutate originals)
         if not filtered:
-            for r in results:
+            fallback = [r.copy() for r in results]
+            for r in fallback:
                 r["llm_relevance"] = "UNVERIFIED"
-            return {"results": results, "contradictions": contradictions}
+            return {"results": fallback, "contradictions": contradictions}
 
         return {"results": filtered, "contradictions": contradictions}
 
     except Exception as e:
-        # Fail open — return original results if re-ranking fails
-        print(f"[Reranker] Failed: {e}")
-        for r in results:
+        # Fail open — return copies of original results if re-ranking fails
+        logger.warning("Reranker failed: %s", e)
+        fallback = [r.copy() for r in results]
+        for r in fallback:
             r["llm_relevance"] = "UNVERIFIED"
-        return {"results": results, "contradictions": []}
+        return {"results": fallback, "contradictions": []}
 
-CROSS_CHECK_PROMPT = """You are a contradiction detector for a construction project (FEC Popovich, 100 MWp solar plant, Bulgaria).
+_CROSS_CHECK_BASE = """You are a contradiction detector for a construction project.{context}
 
 You are given search results from MULTIPLE different searches on the same user question.
 Your ONLY job: find contradictions ACROSS the searches — cases where two chunks give
 conflicting information about the same parameter, fact, or requirement.
 
 Pay special attention to SCOPE conflicts:
-- One chunk says a value for UPI XIII (17.082 MWp) while another says a value for full project (100 MWp) WITHOUT specifying scope
+- One chunk says a value for one scope while another says a different value for a broader/narrower scope
 - One chunk gives a different deadline, price, or threshold than another for the same obligation
 
 Respond with ONLY a JSON object, no markdown, no code fences:
-{
+{{
   "contradictions": [
-    {"search_a": 1, "search_b": 3, "description": "Search 1 chunk says O&M is 136,656 EUR (UPI XIII scope) but Search 3 chunk says 800,000 EUR (full project). Different scopes — user must specify which."}
+    {{"search_a": 1, "search_b": 3, "description": "description of contradiction"}}
   ],
-  "scope_warning": true or false (set true if any result mixes UPI-level and project-level data without explicit scope)
-}
-If no contradictions found: {"contradictions": [], "scope_warning": false}"""
+  "scope_warning": true or false (set true if any result mixes different scope levels without explicit scope)
+}}
+If no contradictions found: {{"contradictions": [], "scope_warning": false}}"""
 
 
-def check_cross_contradictions(search_results_by_round: list) -> dict:
+def _build_cross_check_prompt(project_context: str = "") -> str:
+    ctx = f"\nProject context: {project_context}" if project_context else ""
+    return _CROSS_CHECK_BASE.format(context=ctx)
+
+
+def check_cross_contradictions(search_results_by_round: list,
+                               project_context: str = "") -> dict:
     """
     Check for contradictions across multiple search rounds.
     Input: list of (query, results) tuples from each search call.
@@ -122,7 +152,8 @@ def check_cross_contradictions(search_results_by_round: list) -> dict:
 
     summary_parts = []
     for i, (query, results) in enumerate(search_results_by_round):
-        summary_parts.append(f"--- SEARCH {i+1} (query: {query}) ---")
+        safe_query = _sanitize_input(query, max_len=500)
+        summary_parts.append(f"--- SEARCH {i+1} (query: {safe_query}) ---")
         for r in results[:3]:  # Top 3 per search to control token count
             source = r.get("source", "unknown")
             text = r.get("text", "")[:400]
@@ -134,7 +165,8 @@ def check_cross_contradictions(search_results_by_round: list) -> dict:
         response = client.messages.create(
             model=CLASSIFIER_MODEL,
             max_tokens=400,
-            system=CROSS_CHECK_PROMPT,
+            timeout=30.0,
+            system=_build_cross_check_prompt(project_context),
             messages=[{
                 "role": "user",
                 "content": "\n".join(summary_parts)
@@ -145,5 +177,5 @@ def check_cross_contradictions(search_results_by_round: list) -> dict:
         return json.loads(raw)
 
     except Exception as e:
-        print(f"[Reranker] Cross-check failed: {e}")
+        logger.warning("Cross-check failed: %s", e)
         return {"contradictions": [], "scope_warning": False}
