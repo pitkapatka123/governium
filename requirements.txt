@@ -35,5 +35,7 @@ python-dotenv==1.2.2
 PyYAML==6.0.3
 
 # --- Auth (Lambda Authorizer) ---
-PyJWT[crypto]==2.10.1
-cryptography==44.0.3  # PF-03: explicit pin matching requirements-auth.txt
+# Snyk: SNYK-PYTHON-PYJWT-15518059 (Improper Signature Verification) fixed in 2.12.0
+PyJWT[crypto]==2.12.1
+# Snyk: SNYK-PYTHON-CRYPTOGRAPHY-15263096 (Insufficient Data Auth) fixed in 46.0.5
+cryptography==46.0.6

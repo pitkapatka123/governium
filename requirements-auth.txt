@@ -2,5 +2,7 @@
 # Separate from main requirements.txt because this Lambda is zip-deployed.
 # PF-02: Exact pins matching requirements.txt for consistency.
 # Upgrades handled by CI/CD dependency update workflow.
-PyJWT[crypto]==2.10.1
-cryptography==44.0.3
+# Snyk: SNYK-PYTHON-PYJWT-15518059 fixed in 2.12.0
+PyJWT[crypto]==2.12.1
+# Snyk: SNYK-PYTHON-CRYPTOGRAPHY-15263096 fixed in 46.0.5
+cryptography==46.0.6
