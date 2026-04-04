@@ -35,72 +35,44 @@ def _build_classification_prompt(project_context: str = "") -> str:
     return _CLASSIFICATION_BASE.format(context=ctx)
 
 
-def determine_procedure(event_description: str, event_date: str, data_source,
-                        project_context: str = "") -> str:
-    # Step 0: Search contracts for relevant context BEFORE classifying
-    contract_context = ""
+def _search_contract_context(event_description, data_source):
+    """Search contracts for relevant context excerpts (HIGH/MEDIUM confidence)."""
     try:
         search_results = data_source.search(event_description, top_k=3)
-        if search_results:
-            excerpts = []
-            for r in search_results:
-                conf = r.get("confidence", "NONE")
-                if conf in ("HIGH", "MEDIUM"):
-                    source = r.get("source", "unknown")
-                    text = r.get("text", "")[:500]  # cap per excerpt
-                    excerpts.append(f"[{source}]: {text}")
-            if excerpts:
-                contract_context = "\n\n".join(excerpts[:3])
+        if not search_results:
+            return ""
+        excerpts = []
+        for r in search_results:
+            conf = r.get("confidence", "NONE")
+            if conf in ("HIGH", "MEDIUM"):
+                source = r.get("source", "unknown")
+                text = r.get("text", "")[:500]
+                excerpts.append(f"[{source}]: {text}")
+        return "\n\n".join(excerpts[:3]) if excerpts else ""
     except Exception as e:
         logger.warning("Contract search failed during event classification: %s", e)
-        contract_context = ""
+        return ""
 
-    logger.info("Classifying event: %.100s | date: %s | search_results: %d excerpts",
-                event_description, event_date, len(contract_context.split("\n\n")) if contract_context else 0)
 
-    # Step 1: Claude classifies with contract context
-    classifier_input = event_description
-    if contract_context:
-        classifier_input = f"""EVENT DESCRIPTION:
-{event_description}
+def _classify_event(classifier_input, project_context):
+    """Call Claude to classify an event. Returns (event_types, reasoning).
+    Raises on API or parsing failure."""
+    client = _get_client()
+    response = client.messages.create(
+        model=CLASSIFIER_MODEL,
+        max_tokens=300,
+        system=_build_classification_prompt(project_context),
+        messages=[{"role": "user", "content": classifier_input}]
+    )
+    raw = response.content[0].text
+    raw = raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    result = json.loads(raw)
+    return result.get("event_types", []), result.get("reasoning", "")
 
-RELEVANT CONTRACT EXCERPTS:
-{contract_context}"""
 
-    try:
-        client = _get_client()
-        response = client.messages.create(
-            model=CLASSIFIER_MODEL,
-            max_tokens=300,
-            system=_build_classification_prompt(project_context),
-            messages=[{"role": "user", "content": classifier_input}]
-        )
-        raw = response.content[0].text
-        raw = raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-        result = json.loads(raw)
-        event_types = result.get("event_types", [])
-        reasoning = result.get("reasoning", "")
-    except Exception as e:
-        logger.error("Event classification failed: %s", e, exc_info=True)
-        return json.dumps({
-            "event_type": "classification_failed",
-            "triggers": [],
-            "message": "Classification failed",
-            "event_date": event_date
-        })
-
-    logger.info("Classification result: event_types=%s, reasoning=%.100s", event_types, reasoning)
-
-    if not event_types:
-        return json.dumps({
-            "event_type": "unclassified",
-            "triggers": [],
-            "reasoning": reasoning,
-            "message": "Event does not match any standard FIDIC procedural chain.",
-            "event_date": event_date
-        })
-
-    # Step 2: Map event types to procedural chains via data source
+def _map_events_to_chains(event_types, data_source):
+    """Map event types to procedural chains.
+    Returns (matched_events, trigger_clauses, assess_clauses)."""
     matched_events = []
     for event_type in event_types:
         chain = data_source.get_chain(event_type)
@@ -126,6 +98,51 @@ RELEVANT CONTRACT EXCERPTS:
         for clause in event.get("assess_also", []):
             if clause not in all_clauses and clause not in assess_clauses:
                 assess_clauses.append(clause)
+
+    return matched_events, all_clauses, assess_clauses
+
+
+def determine_procedure(event_description: str, event_date: str, data_source,
+                        project_context: str = "") -> str:
+    # Step 0: Search contracts for relevant context BEFORE classifying
+    contract_context = _search_contract_context(event_description, data_source)
+
+    logger.info("Classifying event: %.100s | date: %s | search_results: %d excerpts",
+                event_description, event_date, len(contract_context.split("\n\n")) if contract_context else 0)
+
+    # Step 1: Build classifier input and classify
+    classifier_input = event_description
+    if contract_context:
+        classifier_input = f"""EVENT DESCRIPTION:
+{event_description}
+
+RELEVANT CONTRACT EXCERPTS:
+{contract_context}"""
+
+    try:
+        event_types, reasoning = _classify_event(classifier_input, project_context)
+    except Exception as e:
+        logger.error("Event classification failed: %s", e, exc_info=True)
+        return json.dumps({
+            "event_type": "classification_failed",
+            "triggers": [],
+            "message": "Classification failed",
+            "event_date": event_date
+        })
+
+    logger.info("Classification result: event_types=%s, reasoning=%.100s", event_types, reasoning)
+
+    if not event_types:
+        return json.dumps({
+            "event_type": "unclassified",
+            "triggers": [],
+            "reasoning": reasoning,
+            "message": "Event does not match any standard FIDIC procedural chain.",
+            "event_date": event_date
+        })
+
+    # Step 2: Map event types to procedural chains
+    matched_events, all_clauses, assess_clauses = _map_events_to_chains(event_types, data_source)
 
     return json.dumps({
         "matched_events": matched_events,

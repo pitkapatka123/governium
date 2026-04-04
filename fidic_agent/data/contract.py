@@ -39,10 +39,6 @@ class ContractSource(DataSource):
         self.book_type_filter = book_type_filter
 
         if allowed_levels is None:
-            # Default to public-only access. Callers must explicitly pass
-            # allowed_levels from RBAC config for higher sensitivity.
-            # Local dev (no tenant_id) uses legacy single-collection mode
-            # which bypasses level scoping entirely.
             allowed_levels = [0]
 
         if vector_store_path is None:
@@ -57,35 +53,38 @@ class ContractSource(DataSource):
             import chromadb
             client = chromadb.PersistentClient(path=vector_store_path)
             embedding_fn = get_embedding_function()
-
             if tenant_id:
-                # Multi-tenant mode: open tenant_{id}_level_{n} collections
-                for level in allowed_levels:
-                    col_name = f"tenant_{tenant_id}_level_{level}"
-                    try:
-                        col = client.get_collection(col_name, embedding_function=embedding_fn)
-                        if col.count() > 0:
-                            self.collections.append(col)
-                    except ValueError:
-                        # Collection doesn't exist yet — normal for new tenants
-                        pass
-                    except Exception as e:
-                        logger.error("Unexpected error loading collection %s: %s", col_name, e, exc_info=True)
-                total = sum(c.count() for c in self.collections)
-                logger.info("Loaded %d tenant collections (%d chunks) for tenant %s",
-                            len(self.collections), total, tenant_id)
+                self._load_tenant_collections(client, embedding_fn, tenant_id, allowed_levels)
             else:
-                # Legacy single-collection mode (local dev backward compat)
-                try:
-                    col = client.get_collection("fidic_documents", embedding_function=embedding_fn)
-                    if col.count() > 0:
-                        self.collections.append(col)
-                    logger.info("Loaded legacy vector store: %d chunks", col.count())
-                except Exception as e:
-                    logger.info("No legacy vector store found: %s", e)
-
+                self._load_legacy_collection(client, embedding_fn)
         except Exception as e:
             logger.warning("Failed to initialize vector store: %s", e)
+
+    def _load_tenant_collections(self, client, embedding_fn, tenant_id, allowed_levels):
+        """Load tenant-scoped collections for each allowed sensitivity level."""
+        for level in allowed_levels:
+            col_name = f"tenant_{tenant_id}_level_{level}"
+            try:
+                col = client.get_collection(col_name, embedding_function=embedding_fn)
+                if col.count() > 0:
+                    self.collections.append(col)
+            except ValueError:
+                pass  # Collection doesn't exist yet — normal for new tenants
+            except Exception as e:
+                logger.error("Unexpected error loading collection %s: %s", col_name, e, exc_info=True)
+        total = sum(c.count() for c in self.collections)
+        logger.info("Loaded %d tenant collections (%d chunks) for tenant %s",
+                    len(self.collections), total, tenant_id)
+
+    def _load_legacy_collection(self, client, embedding_fn):
+        """Load single-collection mode for local dev backward compat."""
+        try:
+            col = client.get_collection("fidic_documents", embedding_function=embedding_fn)
+            if col.count() > 0:
+                self.collections.append(col)
+            logger.info("Loaded legacy vector store: %d chunks", col.count())
+        except Exception as e:
+            logger.info("No legacy vector store found: %s", e)
 
     def search(self, query: str, top_k: int = 5) -> list:
         """

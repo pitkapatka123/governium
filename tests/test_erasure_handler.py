@@ -39,8 +39,8 @@ class TestErasureRBAC:
     @patch("fidic_agent.handler._get_chromadb_client")
     @patch("fidic_agent.handler.DynamoPiiStore")
     @patch("fidic_agent.handler.DynamoStore")
-    @patch("fidic_agent.handler.boto3")
-    def test_admin_allowed(self, mock_boto3, mock_dynamo_cls, mock_pii_cls, mock_chroma):
+    @patch("fidic_agent.handler._s3_client")
+    def test_admin_allowed(self, mock_s3, mock_dynamo_cls, mock_pii_cls, mock_chroma):
         """Admin role can perform erasure."""
         from fidic_agent.handler import erasure_handler
 
@@ -58,8 +58,8 @@ class TestErasureRBAC:
     @patch("fidic_agent.handler._get_chromadb_client")
     @patch("fidic_agent.handler.DynamoPiiStore")
     @patch("fidic_agent.handler.DynamoStore")
-    @patch("fidic_agent.handler.boto3")
-    def test_tech_lead_allowed(self, mock_boto3, mock_dynamo_cls, mock_pii_cls, mock_chroma):
+    @patch("fidic_agent.handler._s3_client")
+    def test_tech_lead_allowed(self, mock_s3, mock_dynamo_cls, mock_pii_cls, mock_chroma):
         """Tech lead role can perform erasure."""
         from fidic_agent.handler import erasure_handler
 
@@ -146,8 +146,8 @@ class TestErasureCrossStore:
     @patch("fidic_agent.handler._get_chromadb_client")
     @patch("fidic_agent.handler.DynamoPiiStore")
     @patch("fidic_agent.handler.DynamoStore")
-    @patch("fidic_agent.handler.boto3")
-    def test_happy_path_deletes_across_stores(self, mock_boto3, mock_dynamo_cls,
+    @patch("fidic_agent.handler._s3_client")
+    def test_happy_path_deletes_across_stores(self, mock_s3, mock_dynamo_cls,
                                                 mock_pii_cls, mock_get_chroma):
         """Successful erasure deletes PII, chunks, S3, and creates audit record."""
         from fidic_agent.handler import erasure_handler
@@ -182,10 +182,6 @@ class TestErasureCrossStore:
         mock_chroma_client.get_collection.return_value = mock_collection
         mock_get_chroma.return_value = mock_chroma_client
 
-        # Setup S3 mock
-        mock_s3 = MagicMock()
-        mock_boto3.client.return_value = mock_s3
-
         event = _make_erasure_event()
         result = erasure_handler(event, None)
 
@@ -205,8 +201,8 @@ class TestErasureCrossStore:
     @patch("fidic_agent.handler._get_chromadb_client")
     @patch("fidic_agent.handler.DynamoPiiStore")
     @patch("fidic_agent.handler.DynamoStore")
-    @patch("fidic_agent.handler.boto3")
-    def test_partial_failure_returns_200_with_errors(self, mock_boto3, mock_dynamo_cls,
+    @patch("fidic_agent.handler._s3_client")
+    def test_partial_failure_returns_200_with_errors(self, mock_s3, mock_dynamo_cls,
                                                       mock_pii_cls, mock_get_chroma):
         """If S3 fails but PII succeeds, return 200 with errors list."""
         from fidic_agent.handler import erasure_handler
@@ -232,9 +228,7 @@ class TestErasureCrossStore:
         mock_get_chroma.return_value = mock_chroma_client
 
         # S3 fails
-        mock_s3 = MagicMock()
         mock_s3.delete_object.side_effect = Exception("S3 access denied")
-        mock_boto3.client.return_value = mock_s3
 
         event = _make_erasure_event()
         result = erasure_handler(event, None)
@@ -248,8 +242,8 @@ class TestErasureCrossStore:
     @patch("fidic_agent.handler._get_chromadb_client")
     @patch("fidic_agent.handler.DynamoPiiStore")
     @patch("fidic_agent.handler.DynamoStore")
-    @patch("fidic_agent.handler.boto3")
-    def test_all_steps_fail_returns_500(self, mock_boto3, mock_dynamo_cls,
+    @patch("fidic_agent.handler._s3_client")
+    def test_all_steps_fail_returns_500(self, mock_s3, mock_dynamo_cls,
                                          mock_pii_cls, mock_get_chroma):
         """If all deletion steps fail and nothing was deleted, return 500."""
         from fidic_agent.handler import erasure_handler
@@ -261,7 +255,7 @@ class TestErasureCrossStore:
 
         mock_dynamo_cls.return_value = MagicMock()
         mock_get_chroma.side_effect = Exception("EFS unavailable")
-        mock_boto3.client.side_effect = Exception("S3 unavailable")
+        mock_s3.delete_object.side_effect = Exception("S3 unavailable")
 
         event = _make_erasure_event()
         result = erasure_handler(event, None)

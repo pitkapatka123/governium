@@ -126,14 +126,13 @@ class TestIngestionHandler:
     @patch("fidic_agent.handler.DynamoPiiStore")
     @patch("fidic_agent.handler.DynamoStore")
     @patch("fidic_agent.handler.ingest_file")
-    @patch("fidic_agent.handler.boto3")
-    def test_happy_path(self, mock_boto3, mock_ingest, mock_dynamo_cls, mock_pii_cls,
+    @patch("fidic_agent.handler._s3_client")
+    def test_happy_path(self, mock_s3, mock_ingest, mock_dynamo_cls, mock_pii_cls,
                         mock_validate, mock_scan):
         """Full successful ingestion: parse event → download → ingest → cleanup."""
         from fidic_agent.handler import ingestion_handler
 
-        mock_s3 = _mock_s3_client()
-        mock_boto3.client.return_value = mock_s3
+        mock_s3.head_object.return_value = _mock_s3_client().head_object.return_value
         mock_ingest.return_value = {"file": "doc.pdf", "status": "ingested", "chunks": 10}
 
         event = _make_sqs_event(key="tenant_abc/contracts/doc.pdf")
@@ -158,13 +157,13 @@ class TestIngestionHandler:
     @patch("fidic_agent.handler.DynamoPiiStore")
     @patch("fidic_agent.handler.DynamoStore")
     @patch("fidic_agent.handler.ingest_file")
-    @patch("fidic_agent.handler.boto3")
-    def test_extracts_tenant_from_s3_key(self, mock_boto3, mock_ingest, mock_dynamo_cls, mock_pii_cls,
+    @patch("fidic_agent.handler._s3_client")
+    def test_extracts_tenant_from_s3_key(self, mock_s3, mock_ingest, mock_dynamo_cls, mock_pii_cls,
                                           mock_validate, mock_scan):
         """Tenant ID is the first path segment of the S3 key."""
         from fidic_agent.handler import ingestion_handler
 
-        mock_boto3.client.return_value = _mock_s3_client()
+        mock_s3.head_object.return_value = _mock_s3_client().head_object.return_value
         mock_ingest.return_value = {"file": "x.pdf", "status": "ingested"}
 
         event = _make_sqs_event(key="tenant_123/level_0/subdir/x.pdf")
@@ -174,8 +173,8 @@ class TestIngestionHandler:
         call_kwargs = mock_ingest.call_args
         assert call_kwargs.kwargs.get("tenant_id") == "tenant_123"
 
-    @patch("fidic_agent.handler.boto3")
-    def test_validates_tenant_id(self, mock_boto3):
+    @patch("fidic_agent.handler._s3_client")
+    def test_validates_tenant_id(self, mock_s3):
         """Path traversal in S3 key tenant prefix is rejected."""
         from fidic_agent.handler import ingestion_handler
 
@@ -190,14 +189,13 @@ class TestIngestionHandler:
     @patch("fidic_agent.handler.DynamoPiiStore")
     @patch("fidic_agent.handler.DynamoStore")
     @patch("fidic_agent.handler.ingest_file")
-    @patch("fidic_agent.handler.boto3")
-    def test_reads_s3_metadata(self, mock_boto3, mock_ingest, mock_dynamo_cls, mock_pii_cls,
+    @patch("fidic_agent.handler._s3_client")
+    def test_reads_s3_metadata(self, mock_s3, mock_ingest, mock_dynamo_cls, mock_pii_cls,
                                 mock_validate, mock_scan):
         """S3 object metadata flows into ingestion_meta dict."""
         from fidic_agent.handler import ingestion_handler
 
-        mock_s3 = _mock_s3_client()
-        mock_boto3.client.return_value = mock_s3
+        mock_s3.head_object.return_value = _mock_s3_client().head_object.return_value
         mock_ingest.return_value = {"file": "doc.pdf", "status": "ingested"}
 
         event = _make_sqs_event()
@@ -215,16 +213,16 @@ class TestIngestionHandler:
     @patch("fidic_agent.handler.DynamoPiiStore")
     @patch("fidic_agent.handler.DynamoStore")
     @patch("fidic_agent.handler.ingest_file")
-    @patch("fidic_agent.handler.boto3")
+    @patch("fidic_agent.handler._s3_client")
     @patch("fidic_agent.handler.os.path.exists", return_value=True)
     @patch("fidic_agent.handler.os.remove")
     def test_cleans_up_tmp_on_success(self, mock_remove, mock_exists,
-                                       mock_boto3, mock_ingest, mock_dynamo_cls, mock_pii_cls,
+                                       mock_s3, mock_ingest, mock_dynamo_cls, mock_pii_cls,
                                        mock_validate, mock_scan):
         """Temp file is deleted after successful ingestion."""
         from fidic_agent.handler import ingestion_handler
 
-        mock_boto3.client.return_value = _mock_s3_client()
+        mock_s3.head_object.return_value = _mock_s3_client().head_object.return_value
         mock_ingest.return_value = {"file": "doc.pdf", "status": "ingested"}
 
         event = _make_sqs_event()
@@ -239,16 +237,16 @@ class TestIngestionHandler:
     @patch("fidic_agent.handler.DynamoPiiStore")
     @patch("fidic_agent.handler.DynamoStore")
     @patch("fidic_agent.handler.ingest_file", side_effect=RuntimeError("parse error"))
-    @patch("fidic_agent.handler.boto3")
+    @patch("fidic_agent.handler._s3_client")
     @patch("fidic_agent.handler.os.path.exists", return_value=True)
     @patch("fidic_agent.handler.os.remove")
     def test_cleans_up_tmp_on_failure(self, mock_remove, mock_exists,
-                                       mock_boto3, mock_ingest, mock_dynamo_cls, mock_pii_cls,
+                                       mock_s3, mock_ingest, mock_dynamo_cls, mock_pii_cls,
                                        mock_validate, mock_scan):
         """Temp file is deleted even when ingest_file raises."""
         from fidic_agent.handler import ingestion_handler
 
-        mock_boto3.client.return_value = _mock_s3_client()
+        mock_s3.head_object.return_value = _mock_s3_client().head_object.return_value
 
         event = _make_sqs_event()
         result = ingestion_handler(event, None)
@@ -278,11 +276,10 @@ class TestConsentChecker:
 
             with patch("fidic_agent.handler.DynamoPiiStore"), \
                  patch("fidic_agent.handler.ingest_file") as mock_ingest, \
-                 patch("fidic_agent.handler.boto3") as mock_boto3, \
+                 patch("fidic_agent.handler._s3_client") as mock_s3, \
                  patch("fidic_agent.handler.validate_upload", return_value=_MockValidationOK), \
                  patch("fidic_agent.handler.scan_for_malware", return_value=_MockScanOK):
 
-                mock_s3 = _mock_s3_client()
                 mock_s3.head_object.return_value = {
                     "Metadata": {
                         "book_type": "silver",
@@ -291,7 +288,6 @@ class TestConsentChecker:
                         "sensitivity_level": "0",
                     }
                 }
-                mock_boto3.client.return_value = mock_s3
 
                 mock_ingest.return_value = {
                     "file": "design.pdf",
@@ -320,11 +316,11 @@ class TestConsentChecker:
 
             with patch("fidic_agent.handler.DynamoPiiStore"), \
                  patch("fidic_agent.handler.ingest_file") as mock_ingest, \
-                 patch("fidic_agent.handler.boto3") as mock_boto3, \
+                 patch("fidic_agent.handler._s3_client") as mock_s3, \
                  patch("fidic_agent.handler.validate_upload", return_value=_MockValidationOK), \
                  patch("fidic_agent.handler.scan_for_malware", return_value=_MockScanOK):
 
-                mock_boto3.client.return_value = _mock_s3_client()
+                mock_s3.head_object.return_value = _mock_s3_client().head_object.return_value
                 mock_ingest.return_value = {"file": "d.pdf", "status": "ingested"}
 
                 event = _make_sqs_event()
@@ -346,11 +342,11 @@ class TestConsentChecker:
 
             with patch("fidic_agent.handler.DynamoPiiStore"), \
                  patch("fidic_agent.handler.ingest_file") as mock_ingest, \
-                 patch("fidic_agent.handler.boto3") as mock_boto3, \
+                 patch("fidic_agent.handler._s3_client") as mock_s3, \
                  patch("fidic_agent.handler.validate_upload", return_value=_MockValidationOK), \
                  patch("fidic_agent.handler.scan_for_malware", return_value=_MockScanOK):
 
-                mock_boto3.client.return_value = _mock_s3_client()
+                mock_s3.head_object.return_value = _mock_s3_client().head_object.return_value
                 mock_ingest.return_value = {"file": "d.pdf", "status": "ingested"}
 
                 event = _make_sqs_event()

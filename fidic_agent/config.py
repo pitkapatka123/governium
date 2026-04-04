@@ -64,6 +64,8 @@ AWS_REGION = "eu-central-1"
 # In local mode, defaults point to the dev environment.
 DYNAMODB_TABLE = os.environ.get("DYNAMODB_TABLE", f"governium-{ENVIRONMENT}-tenant-data")
 S3_BUCKET = os.environ.get("S3_BUCKET", f"governium-{ENVIRONMENT}-documents-538661800137")
+# S3 bucket owner account ID for ExpectedBucketOwner verification (Sonar S7608).
+S3_BUCKET_OWNER = os.environ.get("S3_BUCKET_OWNER", "538661800137")
 SQS_QUEUE_URL = os.environ.get("SQS_QUEUE_URL")  # Lambda env var only — local mode doesn't use SQS
 COGNITO_USER_POOL_ID = os.environ.get("COGNITO_USER_POOL_ID")  # Lambda env var only
 COGNITO_CLIENT_ID = os.environ.get("COGNITO_CLIENT_ID")  # Lambda env var only
@@ -88,6 +90,10 @@ EFS_MOUNT_PATH = os.environ.get(
 
 # ---- Logging ----
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO")
+
+# ---- S3 client config (Sonar S7618: explicit timeouts for Lambda) ----
+from botocore.config import Config as BotoConfig
+S3_CLIENT_CONFIG = BotoConfig(connect_timeout=5, read_timeout=30, retries={"max_attempts": 2})
 
 
 # ============================================================

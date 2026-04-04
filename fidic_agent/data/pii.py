@@ -227,7 +227,7 @@ class LocalPiiStore:
     def get_subject_ids(self, source_file):
         """Get unique data subject IDs (UUIDs) for GDPR tracking."""
         mappings = self.get_mappings(source_file)
-        return list(set(m["uuid"] for m in mappings if m.get("label") == "PERSON"))
+        return list({m["uuid"] for m in mappings if m.get("label") == "PERSON"})
 
     def delete_by_subject_ids(self, subject_uuids: list) -> int:
         """
@@ -275,7 +275,8 @@ class DynamoPiiStore:
     def __init__(self, table_name, dynamodb_resource=None):
         if dynamodb_resource is None:
             import boto3
-            dynamodb_resource = boto3.resource("dynamodb", region_name="eu-central-1")
+            from ..config import AWS_REGION
+            dynamodb_resource = boto3.resource("dynamodb", region_name=AWS_REGION)
         self.table = dynamodb_resource.Table(table_name)
 
     def save_mappings(self, source_file, mappings, tenant_id=""):
@@ -309,7 +310,7 @@ class DynamoPiiStore:
     def get_subject_ids(self, source_file, tenant_id=""):
         """Get unique data subject IDs for GDPR tracking."""
         mappings = self.get_mappings(source_file, tenant_id)
-        return list(set(m["uuid"] for m in mappings if m.get("label") == "PERSON"))
+        return list({m["uuid"] for m in mappings if m.get("label") == "PERSON"})
 
     def delete_by_subject_ids(self, tenant_id, subject_uuids: list) -> int:
         """

@@ -8,8 +8,8 @@ from datetime import date
 import boto3
 
 from fidic_agent.config import (
-    RUNTIME, DYNAMODB_TABLE, S3_BUCKET, PII_TABLE, EFS_MOUNT_PATH, AWS_REGION,
-    today_iso,
+    RUNTIME, DYNAMODB_TABLE, S3_BUCKET, S3_BUCKET_OWNER, PII_TABLE,
+    EFS_MOUNT_PATH, AWS_REGION, S3_CLIENT_CONFIG, today_iso,
 )
 # NOTE: This import creates a dependency chain: handler → upload_validator → ingest.
 # If ingest.py fails to import (e.g., missing chromadb/sentence-transformers),
@@ -41,6 +41,10 @@ _VALID_BOOK_TYPES = frozenset({"red", "yellow", "silver", "gold", "mdb", "white"
 _ERASURE_ROLES = frozenset({"admin", "tech_lead"})
 # Whitepaper Section 4.4: sensitivity levels 0-6 (M-01)
 MAX_SENSITIVITY_LEVEL = 7  # range(MAX_SENSITIVITY_LEVEL) → 0..6
+
+# Module-level S3 client (Sonar S6243: reuse across Lambda invocations,
+# S7618: explicit timeouts to prevent hanging)
+_s3_client = boto3.client("s3", region_name=AWS_REGION, config=S3_CLIENT_CONFIG)
 
 
 class TenantScopedPiiStore:
@@ -274,6 +278,146 @@ def _get_chromadb_client(path):
     return chromadb.PersistentClient(path=path)
 
 
+def _check_design_consent(dynamo_store, tenant_id, specialty):
+    """Check if design copyright consent is valid for a specialty.
+    Returns True if consent is verified and not expired, False otherwise.
+    Extracted from ingestion_handler to reduce cognitive complexity."""
+    consent = dynamo_store.get_design_consent(tenant_id, specialty)
+    if not consent or not consent.get("consent_verified"):
+        return False
+    expiry = consent.get("expiry_date", "")
+    if not expiry:
+        return True  # No expiry set = perpetual consent
+    try:
+        date_str = expiry.split("T")[0] if "T" in expiry else expiry
+        expiry_date = date.fromisoformat(date_str)
+        return expiry_date >= date.fromisoformat(today_iso())
+    except (ValueError, TypeError):
+        logger.warning("Malformed expiry_date (first 20 chars: %s), treating as expired",
+                       str(expiry)[:20])
+        return False
+
+
+# ============================================================
+# Erasure helpers — extracted from erasure_handler (Sonar S3776: CC=64)
+# ============================================================
+
+
+def _erasure_parse_mappings(mappings_raw):
+    """Parse PII mappings from DynamoDB item. Handles str, list, or other.
+    Returns parsed list, or None if unparseable."""
+    if isinstance(mappings_raw, list):
+        return mappings_raw
+    if isinstance(mappings_raw, str):
+        try:
+            return json.loads(mappings_raw)
+        except (json.JSONDecodeError, TypeError):
+            return None
+    return None
+
+
+def _erasure_find_affected_files(pii_store, tenant_id, subject_id):
+    """Step A: Find source files containing PII for a subject.
+    Returns (files_affected, errors)."""
+    from boto3.dynamodb.conditions import Key
+    files_affected = []
+    errors = []
+
+    query_kwargs = {
+        "KeyConditionExpression": (
+            Key("PK").eq(f"TENANT#{tenant_id}")
+            & Key("SK").begins_with("PII#")
+        ),
+    }
+    max_pages = 100
+    page_count = 0
+    try:
+        while True:
+            page_count += 1
+            if page_count > max_pages:
+                logger.error("Erasure PII scan exceeded %d pages, breaking", max_pages)
+                errors.append(f"PII scan incomplete: exceeded {max_pages} page limit")
+                break
+            response = pii_store.table.query(**query_kwargs)
+            for item in response.get("Items", []):
+                mappings = _erasure_parse_mappings(item.get("mappings", "[]"))
+                if mappings is None:
+                    logger.warning("Skipping item with unparseable mappings: SK=%s",
+                                   item.get("SK", "unknown"))
+                    continue
+                for m in mappings:
+                    if m.get("uuid") == subject_id:
+                        source = item.get("source", "")
+                        if source and source not in files_affected and _SAFE_FILENAME_RE.match(source):
+                            files_affected.append(source)
+                        elif source and not _SAFE_FILENAME_RE.match(source):
+                            logger.warning("Skipping unsafe source filename in PII mapping: %r", source[:100])
+            last_key = response.get("LastEvaluatedKey")
+            if not last_key:
+                break
+            query_kwargs["ExclusiveStartKey"] = last_key
+    except Exception as e:
+        logger.error("Erasure step A (find files) failed: %s", e, exc_info=True)
+        errors.append(f"PII file scan: {e}")
+
+    return files_affected, errors
+
+
+def _erasure_delete_chromadb_chunks(tenant_id, subject_id):
+    """Step B: Delete ChromaDB chunks containing this subject.
+    Returns (chunks_deleted, errors)."""
+    chunks_deleted = 0
+    errors = []
+    try:
+        chroma_client = _get_chromadb_client(EFS_MOUNT_PATH)
+        for level in range(MAX_SENSITIVITY_LEVEL):
+            collection_name = f"tenant_{tenant_id}_level_{level}"
+            try:
+                collection = chroma_client.get_collection(name=collection_name)
+            except Exception:
+                continue
+            try:
+                all_data = collection.get(include=["metadatas"])
+                ids_to_delete = []
+                for i, meta in enumerate(all_data.get("metadatas", [])):
+                    dsids_raw = meta.get("data_subject_ids", "[]")
+                    try:
+                        dsids = json.loads(dsids_raw) if isinstance(dsids_raw, str) else dsids_raw
+                    except (json.JSONDecodeError, TypeError):
+                        dsids = []
+                    if subject_id in dsids:
+                        ids_to_delete.append(all_data["ids"][i])
+                if ids_to_delete:
+                    collection.delete(ids=ids_to_delete)
+                    chunks_deleted += len(ids_to_delete)
+            except Exception as e:
+                logger.error("Erasure ChromaDB collection %s error: %s", collection_name, e)
+                errors.append(f"ChromaDB {collection_name}: {e}")
+    except Exception as e:
+        logger.error("Erasure step B (ChromaDB) failed: %s", e, exc_info=True)
+        errors.append(f"ChromaDB initialization: {e}")
+    return chunks_deleted, errors
+
+
+def _erasure_delete_s3_objects(tenant_id, files_affected):
+    """Step C: Delete S3 source documents.
+    Returns (s3_deleted, errors)."""
+    s3_deleted = 0
+    errors = []
+    for source_file in files_affected:
+        try:
+            _s3_client.delete_object(
+                Bucket=S3_BUCKET,
+                Key=f"{tenant_id}/{source_file}",
+                ExpectedBucketOwner=S3_BUCKET_OWNER,
+            )
+            s3_deleted += 1
+        except Exception as e:
+            logger.warning("S3 delete failed for %s/%s: %s", tenant_id, source_file, e)
+            errors.append(f"S3 delete {source_file}: {e}")
+    return s3_deleted, errors
+
+
 # ============================================================
 # SQS-triggered ingestion handler
 # Ref: Whitepaper Section 4.1 ingestion flow, Phase 2 task list
@@ -336,9 +480,10 @@ def ingestion_handler(event, context):
         os.close(tmp_fd)  # Close fd — download_file opens it by name
 
         # ---- Download file from S3 ----
-        # M-08: Use region from config, not hardcoded
-        s3_client = boto3.client("s3", region_name=AWS_REGION)
-        s3_client.download_file(bucket_name, object_key, tmp_path)
+        _s3_client.download_file(
+            bucket_name, object_key, tmp_path,
+            ExtraArgs={"ExpectedBucketOwner": S3_BUCKET_OWNER},
+        )
 
         # ---- Validate upload before ingestion (Phase 3 #75) ----
         # M-07: validate_upload imported at module level now
@@ -363,7 +508,10 @@ def ingestion_handler(event, context):
             }
 
         # ---- Read ingestion metadata from S3 object metadata ----
-        head = s3_client.head_object(Bucket=bucket_name, Key=object_key)
+        head = _s3_client.head_object(
+            Bucket=bucket_name, Key=object_key,
+            ExpectedBucketOwner=S3_BUCKET_OWNER,
+        )
         s3_meta = head.get("Metadata", {})
 
         book_type = s3_meta.get("book_type", "")
@@ -388,28 +536,8 @@ def ingestion_handler(event, context):
         }
 
         # ---- Build consent checker (ЗАПСП Чл.18, Whitepaper Section 20) ----
-        # WARNING: This closure captures tenant_id by reference. Safe with
-        # reserved_concurrency=1 and SQS batch_size=1 (one file per invocation).
-        # If batch processing is added later, the closure must be rebuilt per
-        # record to avoid using a stale tenant_id from the first SQS record.
         dynamo_store = DynamoStore(DYNAMODB_TABLE)
-
-        def consent_checker(specialty):
-            consent = dynamo_store.get_design_consent(tenant_id, specialty)
-            if not consent or not consent.get("consent_verified"):
-                return False
-            expiry = consent.get("expiry_date", "")
-            if not expiry:
-                return True  # No expiry set = perpetual consent
-            # M-02: proper date parsing. PF-06: strip time component if present.
-            try:
-                date_str = expiry.split("T")[0] if "T" in expiry else expiry
-                expiry_date = date.fromisoformat(date_str)
-                return expiry_date >= date.fromisoformat(today_iso())
-            except (ValueError, TypeError):
-                logger.warning("Malformed expiry_date (first 20 chars: %s), treating as expired",
-                               str(expiry)[:20])
-                return False
+        consent_checker = lambda specialty: _check_design_consent(dynamo_store, tenant_id, specialty)
 
         # ---- Build tenant-scoped PII store ----
         pii_store = TenantScopedPiiStore(DynamoPiiStore(PII_TABLE), tenant_id)
@@ -498,121 +626,26 @@ def erasure_handler(event, context):
         return {"statusCode": 403, "body": json.dumps({"error": "Insufficient permissions for erasure"})}
 
     # ---- Cross-store erasure ----
+    # H-04: Delete data FIRST (ChromaDB, S3), then mappings LAST.
+    # If data deletion fails, PII mappings still exist and erasure can be retried.
     errors = []
-    mappings_deleted = 0
-    chunks_deleted = 0
-    files_affected = []
-    s3_deleted = 0
-
     dynamo_store = DynamoStore(DYNAMODB_TABLE)
     pii_store = DynamoPiiStore(PII_TABLE)
 
     # Step A: Find affected source files from PII mappings
-    # C-02: paginate DynamoDB query to handle tenants with many PII records
-    try:
-        from boto3.dynamodb.conditions import Key
-
-        query_kwargs = {
-            "KeyConditionExpression": (
-                Key("PK").eq(f"TENANT#{tenant_id}")
-                & Key("SK").begins_with("PII#")
-            ),
-        }
-        # PF-05: iteration limit to prevent infinite loops on DynamoDB edge cases
-        max_pages = 100
-        page_count = 0
-        while True:
-            page_count += 1
-            if page_count > max_pages:
-                logger.error("Erasure PII scan exceeded %d pages, breaking", max_pages)
-                errors.append(f"PII scan incomplete: exceeded {max_pages} page limit")
-                break
-            response = pii_store.table.query(**query_kwargs)
-            for item in response.get("Items", []):
-                # PF-09: handle both JSON string and native list for mappings
-                mappings_raw = item.get("mappings", "[]")
-                if isinstance(mappings_raw, list):
-                    mappings = mappings_raw
-                elif isinstance(mappings_raw, str):
-                    try:
-                        mappings = json.loads(mappings_raw)
-                    except (json.JSONDecodeError, TypeError):
-                        logger.warning("Skipping item with unparseable mappings: SK=%s",
-                                       item.get("SK", "unknown"))
-                        continue
-                else:
-                    logger.warning("Unexpected mappings type %s, skipping", type(mappings_raw).__name__)
-                    continue
-                for m in mappings:
-                    if m.get("uuid") == subject_id:
-                        source = item.get("source", "")
-                        # C-01: validate source_file to prevent path traversal in S3 key
-                        if source and source not in files_affected and _SAFE_FILENAME_RE.match(source):
-                            files_affected.append(source)
-                        elif source and not _SAFE_FILENAME_RE.match(source):
-                            logger.warning("Skipping unsafe source filename in PII mapping: %r", source[:100])
-            # Pagination: continue if there are more pages
-            last_key = response.get("LastEvaluatedKey")
-            if not last_key:
-                break
-            query_kwargs["ExclusiveStartKey"] = last_key
-    except Exception as e:
-        logger.error("Erasure step A (find files) failed: %s", e, exc_info=True)
-        errors.append(f"PII file scan: {e}")
-
-    # H-04: Delete data FIRST (ChromaDB, S3), then mappings LAST.
-    # If data deletion fails, PII mappings still exist and erasure can be retried.
-    # Deleting mappings first would lose the lookup path to the actual data.
+    files_affected, step_a_errors = _erasure_find_affected_files(pii_store, tenant_id, subject_id)
+    errors.extend(step_a_errors)
 
     # Step B: Delete ChromaDB chunks containing this subject
-    try:
-        chroma_client = _get_chromadb_client(EFS_MOUNT_PATH)
-        # M-01: use constant for sensitivity level range
-        for level in range(MAX_SENSITIVITY_LEVEL):
-            collection_name = f"tenant_{tenant_id}_level_{level}"
-            try:
-                collection = chroma_client.get_collection(name=collection_name)
-            except Exception:
-                continue  # Collection doesn't exist for this level
-
-            try:
-                all_data = collection.get(include=["metadatas"])
-                ids_to_delete = []
-                for i, meta in enumerate(all_data.get("metadatas", [])):
-                    dsids_raw = meta.get("data_subject_ids", "[]")
-                    try:
-                        dsids = json.loads(dsids_raw) if isinstance(dsids_raw, str) else dsids_raw
-                    except (json.JSONDecodeError, TypeError):
-                        dsids = []
-                    if subject_id in dsids:
-                        ids_to_delete.append(all_data["ids"][i])
-
-                if ids_to_delete:
-                    collection.delete(ids=ids_to_delete)
-                    chunks_deleted += len(ids_to_delete)
-            except Exception as e:
-                logger.error("Erasure ChromaDB collection %s error: %s", collection_name, e)
-                errors.append(f"ChromaDB {collection_name}: {e}")
-    except Exception as e:
-        logger.error("Erasure step B (ChromaDB) failed: %s", e, exc_info=True)
-        errors.append(f"ChromaDB initialization: {e}")
+    chunks_deleted, step_b_errors = _erasure_delete_chromadb_chunks(tenant_id, subject_id)
+    errors.extend(step_b_errors)
 
     # Step C: Delete S3 source documents
-    try:
-        # M-08: use region from config
-        s3_client = boto3.client("s3", region_name=AWS_REGION)
-        for source_file in files_affected:
-            try:
-                s3_client.delete_object(Bucket=S3_BUCKET, Key=f"{tenant_id}/{source_file}")
-                s3_deleted += 1
-            except Exception as e:
-                logger.warning("S3 delete failed for %s/%s: %s", tenant_id, source_file, e)
-                errors.append(f"S3 delete {source_file}: {e}")
-    except Exception as e:
-        logger.error("Erasure step C (S3) failed: %s", e, exc_info=True)
-        errors.append(f"S3 initialization: {e}")
+    s3_deleted, step_c_errors = _erasure_delete_s3_objects(tenant_id, files_affected)
+    errors.extend(step_c_errors)
 
     # Step D: Delete PII mappings LAST (H-04: preserve lookup path until data is gone)
+    mappings_deleted = 0
     try:
         mappings_deleted = pii_store.delete_by_subject_ids(tenant_id, [subject_id])
     except Exception as e:
@@ -635,7 +668,6 @@ def erasure_handler(event, context):
         errors.append(f"Audit record: {e}")
 
     # ---- Return result ----
-    # If ALL steps failed and nothing was deleted, return 500
     if errors and mappings_deleted == 0 and chunks_deleted == 0 and s3_deleted == 0:
         return {
             "statusCode": 500,

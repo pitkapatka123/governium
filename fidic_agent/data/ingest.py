@@ -744,6 +744,115 @@ KNOWN_TYPE_C = {
     "Okonch. Dоg._ESO_SPP_28.02.2025.pdf",  # Scanned OCR garbage — needs vision pipeline
 }
 
+def _should_skip_file(filename, ext):
+    """Check if file should be skipped before processing.
+    Returns a skip result dict, or None if the file should be processed."""
+    for prefix in SKIP_PREFIXES:
+        if filename.startswith(prefix):
+            return {"file": filename, "status": "skipped", "reason": "temp file"}
+    if filename in SKIP_FILES:
+        return {"file": filename, "status": "skipped", "reason": "non-project file"}
+    if ext not in SUPPORTED_EXTENSIONS:
+        return {"file": filename, "status": "skipped", "reason": f"unsupported: {ext}"}
+    if filename in KNOWN_TYPE_C:
+        return {"file": filename, "status": "skipped_type_c",
+                "reason": "known scanned document — needs vision extraction"}
+    return None
+
+
+def _check_design_consent(ingestion_meta, consent_checker, filename):
+    """Check copyright consent for DESIGN documents.
+    Returns a rejection result dict, or None if consent is OK or not needed."""
+    doc_type = ingestion_meta.get("document_type", "")
+    if doc_type != "DESIGN":
+        return None
+    design_part = ingestion_meta.get("design_part", "")
+    if not consent_checker or not design_part:
+        return None
+    if consent_checker(design_part):
+        return None
+    logger.warning("DESIGN consent missing for specialty '%s', file '%s'. "
+                   "Document stays in S3 but will NOT be chunked/embedded.",
+                   design_part, filename)
+    return {
+        "file": filename,
+        "status": "rejected_no_consent",
+        "reason": f"Copyright consent missing for design specialty '{design_part}'. "
+                  f"Upload consent PDF via admin API before re-ingesting.",
+    }
+
+
+def _extract_text(filepath, ext):
+    """Extract text from a document file. Returns list of page dicts.
+    Raises on extraction failure. Returns None if no extractor available."""
+    if ext == ".pdf":
+        return extract_pdf_text(filepath)
+    if ext == ".docx":
+        return extract_docx_text(filepath)
+    if ext == ".xlsx":
+        return extract_xlsx_text(filepath)
+    if ext == ".xls":
+        return extract_xls_text(filepath)
+    if ext == ".doc":
+        return extract_doc_text(filepath)
+    if ext in (".md", ".txt"):
+        with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        return [{"page": 1, "text": text}] if text.strip() else []
+    return None
+
+
+def _detect_and_chunk(pages, filename, ext, boilerplate_patterns):
+    """Strip boilerplate, detect doc type, and chunk pages.
+    Returns (doc_type, chunks) or (doc_type, None) if no chunks produced."""
+    if ext == ".pdf":
+        for p in pages:
+            p["text"] = strip_boilerplate(p["text"], boilerplate_patterns)
+
+    full_text = "\n".join(p["text"] for p in pages)
+    drawing = is_drawing(filename)
+
+    if not drawing and ext == ".pdf" and is_garbage_text(full_text):
+        return "garbage", None
+
+    doc_type = "drawing" if drawing else detect_document_type(full_text)
+    chunks = chunk_tabular(pages) if doc_type == "tabular" else chunk_prose(pages)
+    if not chunks:
+        return doc_type, None
+
+    chunks = merge_small_chunks(chunks, min_size=200)
+    return doc_type, chunks
+
+
+def _process_pii(chunks, filename, pii_store, dry_run):
+    """Run PII detection + pseudonymization on chunks. Returns mapping count."""
+    pii_mappings_all = []
+    try:
+        from .pii import detect_pii, pseudonymize, detect_language
+        for chunk in chunks:
+            lang = detect_language(chunk["text"])
+            entities = detect_pii(chunk["text"], lang=lang)
+            if entities:
+                cleaned_text, mappings = pseudonymize(chunk["text"], entities)
+                chunk["text"] = cleaned_text
+                chunk["data_subject_ids"] = [m["uuid"] for m in mappings if m["label"] == "PERSON"]
+                pii_mappings_all.extend(mappings)
+            else:
+                chunk["data_subject_ids"] = []
+    except Exception as e:
+        logger.warning("PII detection failed for %s: %s. Proceeding without pseudonymization.", filename, e)
+        for chunk in chunks:
+            chunk["data_subject_ids"] = []
+
+    if pii_mappings_all and pii_store and not dry_run:
+        try:
+            pii_store.save_mappings(filename, pii_mappings_all)
+        except Exception as e:
+            logger.warning("Failed to save PII mappings for %s: %s", filename, e)
+
+    return len(pii_mappings_all)
+
+
 def ingest_file(filepath: str, vector_store_path: str = None,
                 dry_run: bool = False, tenant_id: str = None,
                 sensitivity_level: int = 0, ingestion_meta: dict = None,
@@ -771,131 +880,43 @@ def ingest_file(filepath: str, vector_store_path: str = None,
     filename = os.path.basename(filepath)
     ext = os.path.splitext(filepath)[1].lower()
 
-    # Skip temp files
-    for prefix in SKIP_PREFIXES:
-        if filename.startswith(prefix):
-            return {"file": filename, "status": "skipped", "reason": "temp file"}
-
-    if filename in SKIP_FILES:
-        return {"file": filename, "status": "skipped", "reason": "non-project file"}
-
-    if ext not in SUPPORTED_EXTENSIONS:
-        return {"file": filename, "status": "skipped", "reason": f"unsupported: {ext}"}
+    skip = _should_skip_file(filename, ext)
+    if skip:
+        return skip
 
     logger.info("Processing: %s", filename)
 
-    # Explicitly known scanned/garbage files — block before extraction
-    if filename in KNOWN_TYPE_C:
-        return {
-            "file": filename,
-            "status": "skipped_type_c",
-            "reason": "known scanned document — needs vision extraction",
-        }
-
-    # ---- Document type routing (v1.1) ----
-    # If document_type=DESIGN, check copyright consent before processing
-    doc_document_type = ingestion_meta.get("document_type", "")
-    if doc_document_type == "DESIGN":
-        design_part = ingestion_meta.get("design_part", "")
-        if consent_checker and design_part:
-            has_consent = consent_checker(design_part)
-            if not has_consent:
-                logger.warning("DESIGN consent missing for specialty '%s', file '%s'. "
-                               "Document stays in S3 but will NOT be chunked/embedded.",
-                               design_part, filename)
-                return {
-                    "file": filename,
-                    "status": "rejected_no_consent",
-                    "reason": f"Copyright consent missing for design specialty '{design_part}'. "
-                              f"Upload consent PDF via admin API before re-ingesting.",
-                }
+    consent_reject = _check_design_consent(ingestion_meta, consent_checker, filename)
+    if consent_reject:
+        return consent_reject
 
     # Step 1: Extract text
     try:
-        if ext == ".pdf":
-            pages = extract_pdf_text(filepath)
-        elif ext == ".docx":
-            pages = extract_docx_text(filepath)
-        elif ext == ".xlsx":
-            pages = extract_xlsx_text(filepath)
-        elif ext == ".xls":
-            pages = extract_xls_text(filepath)
-        elif ext == ".doc":
-            pages = extract_doc_text(filepath)
-        elif ext in (".md", ".txt"):
-            with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-                text = f.read()
-            pages = [{"page": 1, "text": text}] if text.strip() else []
-        else:
-            return {"file": filename, "status": "skipped", "reason": "no extractor"}
+        pages = _extract_text(filepath, ext)
     except Exception as e:
         return {"file": filename, "status": "error", "reason": f"extraction failed: {e}"}
 
+    if pages is None:
+        return {"file": filename, "status": "skipped", "reason": "no extractor"}
     if not pages:
         return {"file": filename, "status": "skipped", "reason": "no text extracted"}
 
-    # Step 1b: Strip boilerplate (with tenant-specific patterns if provided)
-    if ext == ".pdf":
-        for p in pages:
-            p["text"] = strip_boilerplate(p["text"], boilerplate_patterns)
+    # Step 2: Detect type and chunk
+    doc_type, chunks = _detect_and_chunk(pages, filename, ext, boilerplate_patterns)
 
-    # Step 2: Combine text and check quality
-    full_text = "\n".join(p["text"] for p in pages)
-
-    # Step 2b: Drawing detection — check BEFORE garbage detector
-    drawing = is_drawing(filename)
-
-    # Garbage detector only runs on PDFs
-    if not drawing and ext == ".pdf" and is_garbage_text(full_text):
-        return {
-            "file": filename,
-            "status": "skipped_type_c",
-            "reason": "garbage text — needs vision extraction",
-            "text_sample": full_text[:200]
-        }
-
-    # Step 3: Detect type and chunk
-    doc_type = "drawing" if drawing else detect_document_type(full_text)
-
-    if doc_type == "tabular":
-        chunks = chunk_tabular(pages)
-    else:
-        chunks = chunk_prose(pages)
-
+    if doc_type == "garbage":
+        full_text = "\n".join(p["text"] for p in pages)
+        return {"file": filename, "status": "skipped_type_c",
+                "reason": "garbage text — needs vision extraction",
+                "text_sample": full_text[:200]}
     if not chunks:
         return {"file": filename, "status": "skipped", "reason": "no chunks produced"}
 
-    # Step 3b: Merge small chunks (whitepaper #45)
-    chunks = merge_small_chunks(chunks, min_size=200)
-
-    # Step 3c: PII detection + pseudonymization (compliance #19, #42)
-    pii_mappings_all = []
-    try:
-        from .pii import detect_pii, pseudonymize, detect_language
-
-        for chunk in chunks:
-            lang = detect_language(chunk["text"])
-            entities = detect_pii(chunk["text"], lang=lang)
-            if entities:
-                cleaned_text, mappings = pseudonymize(chunk["text"], entities)
-                chunk["text"] = cleaned_text
-                chunk["data_subject_ids"] = [m["uuid"] for m in mappings if m["label"] == "PERSON"]
-                pii_mappings_all.extend(mappings)
-            else:
-                chunk["data_subject_ids"] = []
-    except Exception as e:
-        logger.warning("PII detection failed for %s: %s. Proceeding without pseudonymization.", filename, e)
-        for chunk in chunks:
-            chunk["data_subject_ids"] = []
-
-    # Step 3d: Save PII mappings
-    if pii_mappings_all and pii_store and not dry_run:
-        try:
-            pii_store.save_mappings(filename, pii_mappings_all)
-        except Exception as e:
-            logger.warning("Failed to save PII mappings for %s: %s", filename, e)
+    # Step 3: PII detection + pseudonymization
+    pii_count = _process_pii(chunks, filename, pii_store, dry_run)
 
     # Step 4: Store in ChromaDB (skip in dry run)
+    doc_document_type = ingestion_meta.get("document_type", "")
     if not dry_run:
         try:
             count = store_in_chromadb(
@@ -925,7 +946,7 @@ def ingest_file(filepath: str, vector_store_path: str = None,
         "avg_chunk_size": int(avg_size),
         "min_chunk_size": min(chunk_sizes),
         "max_chunk_size": max(chunk_sizes),
-        "pii_entities_found": len(pii_mappings_all),
+        "pii_entities_found": pii_count,
     }
 
 

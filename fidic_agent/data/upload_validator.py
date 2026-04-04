@@ -52,6 +52,77 @@ _SAFE_FILENAME_RE = re.compile(
 _MAX_ZIP_ENTRIES = 10000
 
 
+def _check_magic_bytes(filepath, ext, file_size):
+    """Verify file content matches claimed extension via magic bytes.
+    Returns ValidationResult on failure, None on success."""
+    if ext in _TEXT_EXTENSIONS:
+        return None
+    expected_magic = _MAGIC_BYTES.get(ext)
+    if not expected_magic:
+        return None
+    try:
+        with open(filepath, "rb") as f:
+            header = f.read(8)
+    except OSError as e:
+        return ValidationResult(False, f"Cannot read file header: {e}", file_size, "")
+
+    if header.startswith(expected_magic):
+        return None
+
+    if header.startswith(b"%PDF"):
+        detected_mime = "application/pdf"
+    elif header.startswith(b"PK\x03\x04"):
+        detected_mime = "application/zip"
+    elif header.startswith(b"\xd0\xcf\x11\xe0"):
+        detected_mime = "application/x-ole2"
+    else:
+        detected_mime = "unknown"
+
+    return ValidationResult(
+        False,
+        f"File content does not match extension {ext} (detected: {detected_mime})",
+        file_size, detected_mime,
+    )
+
+
+def _check_zip_bomb(filepath, ext, file_size):
+    """Detect ZIP bombs in .docx/.xlsx files.
+    Returns ValidationResult on failure, None on success."""
+    if ext not in (".docx", ".xlsx"):
+        return None
+    try:
+        if not zipfile.is_zipfile(filepath):
+            return ValidationResult(
+                False,
+                f"File claims to be {ext} but is not a valid ZIP archive",
+                file_size, "invalid-zip",
+            )
+        with zipfile.ZipFile(filepath, "r") as zf:
+            entries = zf.infolist()
+            if len(entries) > _MAX_ZIP_ENTRIES:
+                return ValidationResult(
+                    False,
+                    f"ZIP archive contains too many entries ({len(entries)} > {_MAX_ZIP_ENTRIES})",
+                    file_size, "zip-bomb",
+                )
+            total_uncompressed = sum(info.file_size for info in entries)
+            max_uncompressed = _MAX_ZIP_UNCOMPRESSED_MB * 1024 * 1024
+            if total_uncompressed > max_uncompressed:
+                return ValidationResult(
+                    False,
+                    f"Compressed file exceeds decompression limit (potential zip bomb): "
+                    f"{total_uncompressed / (1024*1024):.0f}MB uncompressed",
+                    file_size, "zip-bomb",
+                )
+    except zipfile.BadZipFile:
+        return ValidationResult(
+            False,
+            f"File claims to be {ext} but is a corrupted ZIP archive",
+            file_size, "bad-zip",
+        )
+    return None
+
+
 def validate_upload(filepath, max_size_mb=50):
     """
     Validate an uploaded file before ingestion.
@@ -76,7 +147,6 @@ def validate_upload(filepath, max_size_mb=50):
             f"File exceeds maximum size of {max_size_mb}MB ({actual_mb:.1f}MB)",
             file_size, "",
         )
-
     if file_size == 0:
         return ValidationResult(False, "File is empty (0 bytes)", 0, "")
 
@@ -85,67 +155,14 @@ def validate_upload(filepath, max_size_mb=50):
         return ValidationResult(False, f"Unsupported file extension: {ext}", file_size, "")
 
     # ---- 3. Magic bytes ----
-    detected_mime = ""
-    if ext not in _TEXT_EXTENSIONS:
-        expected_magic = _MAGIC_BYTES.get(ext)
-        if expected_magic:
-            try:
-                with open(filepath, "rb") as f:
-                    header = f.read(8)
-            except OSError as e:
-                return ValidationResult(False, f"Cannot read file header: {e}", file_size, "")
-
-            if not header.startswith(expected_magic):
-                # Identify what it actually looks like
-                if header.startswith(b"%PDF"):
-                    detected_mime = "application/pdf"
-                elif header.startswith(b"PK\x03\x04"):
-                    detected_mime = "application/zip"
-                elif header.startswith(b"\xd0\xcf\x11\xe0"):
-                    detected_mime = "application/x-ole2"
-                else:
-                    detected_mime = "unknown"
-
-                return ValidationResult(
-                    False,
-                    f"File content does not match extension {ext} (detected: {detected_mime})",
-                    file_size, detected_mime,
-                )
+    magic_result = _check_magic_bytes(filepath, ext, file_size)
+    if magic_result:
+        return magic_result
 
     # ---- 4. ZIP bomb detection (for .docx, .xlsx) ----
-    if ext in (".docx", ".xlsx"):
-        try:
-            if not zipfile.is_zipfile(filepath):
-                return ValidationResult(
-                    False,
-                    f"File claims to be {ext} but is not a valid ZIP archive",
-                    file_size, "invalid-zip",
-                )
-
-            with zipfile.ZipFile(filepath, "r") as zf:
-                entries = zf.infolist()
-                # L-03: reject ZIPs with excessive entry count (enumeration DoS)
-                if len(entries) > _MAX_ZIP_ENTRIES:
-                    return ValidationResult(
-                        False,
-                        f"ZIP archive contains too many entries ({len(entries)} > {_MAX_ZIP_ENTRIES})",
-                        file_size, "zip-bomb",
-                    )
-                total_uncompressed = sum(info.file_size for info in entries)
-                max_uncompressed = _MAX_ZIP_UNCOMPRESSED_MB * 1024 * 1024
-                if total_uncompressed > max_uncompressed:
-                    return ValidationResult(
-                        False,
-                        f"Compressed file exceeds decompression limit (potential zip bomb): "
-                        f"{total_uncompressed / (1024*1024):.0f}MB uncompressed",
-                        file_size, "zip-bomb",
-                    )
-        except zipfile.BadZipFile:
-            return ValidationResult(
-                False,
-                f"File claims to be {ext} but is a corrupted ZIP archive",
-                file_size, "bad-zip",
-            )
+    zip_result = _check_zip_bomb(filepath, ext, file_size)
+    if zip_result:
+        return zip_result
 
     # ---- 5. Filename sanitization (M-05: strict allowlist) ----
     if not _SAFE_FILENAME_RE.match(filename):

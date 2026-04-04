@@ -122,7 +122,7 @@ TOOL_DEFINITIONS = [
 ]
 
 
-def _validate_tool_input(tool_name: str, tool_input: dict) -> str:
+def _validate_tool_input(tool_name: str, tool_input: dict) -> str | None:
     """
     Validate LLM-generated tool inputs against expected schemas.
     Returns error message string if invalid, None if valid.
