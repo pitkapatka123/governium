@@ -476,7 +476,7 @@ def ingestion_handler(event, context):
         filename = os.path.basename(object_key)
 
         # H-08: Use unique temp path to avoid collisions on concurrent invocations
-        tmp_fd, tmp_path = tempfile.mkstemp(suffix=f"_{filename}", dir="/tmp")
+        tmp_fd, tmp_path = tempfile.mkstemp(suffix=f"_{filename}")
         os.close(tmp_fd)  # Close fd — download_file opens it by name
 
         # ---- Download file from S3 ----

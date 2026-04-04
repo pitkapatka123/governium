@@ -388,7 +388,7 @@ def _get_tools_for_call(messages):
     return TOOL_DEFINITIONS
 
 
-_TIER_RE = re.compile(r"TIER\s*[:\-—]?\s*([1-4])", re.IGNORECASE)
+_TIER_RE = re.compile(r"TIER[\s:\-—]{0,20}([1-4])", re.IGNORECASE)
 
 
 def _extract_tools_called(messages: list) -> list:

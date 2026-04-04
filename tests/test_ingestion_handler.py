@@ -146,7 +146,7 @@ class TestIngestionHandler:
         mock_s3.download_file.assert_called_once()
         dl_args = mock_s3.download_file.call_args[0]
         assert dl_args[1] == "tenant_abc/contracts/doc.pdf"
-        assert dl_args[2].startswith("/tmp/") and dl_args[2].endswith("_doc.pdf")
+        assert dl_args[2].endswith("_doc.pdf")
         # Verify ingest_file was called with correct tenant_id
         mock_ingest.assert_called_once()
         call_kwargs = mock_ingest.call_args
@@ -230,7 +230,7 @@ class TestIngestionHandler:
         # H-08: tmp path is now unique via tempfile.mkstemp, just verify cleanup happened
         mock_remove.assert_called_once()
         cleaned_path = mock_remove.call_args[0][0]
-        assert cleaned_path.startswith("/tmp/") and "_doc.pdf" in cleaned_path
+        assert "_doc.pdf" in cleaned_path
 
     @patch("fidic_agent.handler.scan_for_malware", return_value=_MockScanOK)
     @patch("fidic_agent.handler.validate_upload", return_value=_MockValidationOK)
@@ -253,7 +253,7 @@ class TestIngestionHandler:
         assert result["statusCode"] == 500
         mock_remove.assert_called_once()
         cleaned_path = mock_remove.call_args[0][0]
-        assert cleaned_path.startswith("/tmp/")
+        assert "_doc.pdf" in cleaned_path
 
 
 class TestConsentChecker:
