@@ -1,10 +1,10 @@
 """
 FIDIC regression wall.
 
-Scans the entire tracked source tree for any occurrence of the word FIDIC
-(case-insensitive) and fails the build if one is found. This is the automated
-guard against accidentally reintroducing FIDIC branding, copy, or hardcoded
-content into the product.
+Scans the entire source tree under ``claude_architect_lab/`` for any
+occurrence of the word FIDIC / ФИДИК and fails the build if one is found.
+This is the automated guard against accidentally reintroducing FIDIC
+branding, copy, or hardcoded content into the product.
 
 RULES:
   - User-typed runtime queries are irrelevant to this test — they are not in
@@ -17,6 +17,15 @@ RULES:
     layer and uses the user's own query as the search term. No FIDIC string
     needs to appear in any file in this repo.
 
+SCOPE LIMITATION:
+  This wall scans ONLY the ``claude_architect_lab/`` subtree. The sibling
+  ``infrastructure/governium-infra/`` Terraform tree is NOT covered. That
+  tree still contains ``fidic_agent`` references in ``modules/ecr/main.tf``
+  and ``modules/ecr/outputs.tf`` that will be cleaned up in Phase B of the
+  de-FIDIC rebrand (package rename + Terraform resource rename). When the
+  infra tree becomes a git repo and is wired into CI, the wall's REPO_ROOT
+  must be lifted or a sibling wall must be added in that repo.
+
 EXCLUDED PATHS:
   - this test file itself
   - tarballs/ (historical snapshots, out of scope for legal review)
@@ -24,30 +33,41 @@ EXCLUDED PATHS:
   - vector_store/, local_data/, dist/, build/
   - any .pyc, .pyo, .so, binary artifacts
 
+DETECTION APPROACH:
+  We match the literal Latin token FIDIC and the Cyrillic token ФИДИК as
+  plain case-insensitive substrings. When a hit is found we look at the
+  surrounding characters to decide whether it is a brand/content leak or
+  a legitimate internal reference to the ``fidic_agent`` Python package
+  (which is Phase-B territory and must not trip this wall prematurely).
+
+  NOTE: we explicitly do NOT use regex word boundaries (``\\b``) or
+  negative lookarounds against ``\\w``. Those approaches fail on source-
+  level escape sequences like ``"\\nFIDIC..."`` because the character
+  before ``F`` in the source bytes is the literal letter ``n``, which is
+  a word character. A previous version of this wall had that bug and
+  silently let ``fidic_agent/handler.py:196`` leak a FIDIC banner through
+  all of Phase A.
+
 If this test fails, the offending line is printed. Either remove the string
 or, if the reference is legitimately required (extremely rare), add the file
 to the ALLOWLIST below with a justification comment.
 """
 import os
-import re
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-# Match FIDIC / F.I.D.I.C. in Latin script, and the Bulgarian transliteration
-# ФИДИК in Cyrillic. Both must be caught — "фидик" would be just as risky as
-# "FIDIC" in a Bulgarian document or comment. Case-insensitive.
-# \b does not work reliably across the Latin/Cyrillic boundary in Python's
-# default re, so we use a single alternation with explicit lookarounds that
-# reject alphanumeric or underscore on either side.
-_NONWORD = r"(?:^|(?<=[^\w]))"
-_NONWORD_END = r"(?:$|(?=[^\w]))"
-_FIDIC_RE = re.compile(
-    _NONWORD
-    + r"(?:F[\.\-_ ]?I[\.\-_ ]?D[\.\-_ ]?I[\.\-_ ]?C|Ф[\.\-_ ]?И[\.\-_ ]?Д[\.\-_ ]?И[\.\-_ ]?К)"
-    + _NONWORD_END,
-    re.IGNORECASE,
-)
+# Latin and Cyrillic brand tokens. We keep these as literal strings (not a
+# regex) so the detection logic is dead-simple and has no edge cases around
+# escape sequences, word boundaries, or Unicode category confusion.
+_LATIN_TOKEN = "fidic"
+_CYRILLIC_TOKEN = "фидик"
+
+# Internal Python package name that legitimately contains the Latin token.
+# Any match that is part of this exact identifier is ignored — the package
+# rename is handled by Phase B, not Phase A. There is no Cyrillic
+# equivalent.
+_PACKAGE_NAME = "fidic_agent"
 
 _EXCLUDED_DIRS = {
     ".git",
@@ -90,7 +110,39 @@ _ALLOWLIST: dict[str, str] = {
     "tests/test_notice.py": (
         "asserts absence of FIDIC default in generate_notice() output"
     ),
+    # agent.py contains "fidic" / "фидик" strings inside _KEYWORDS_EN /
+    # _KEYWORDS_BG. These are INTERNAL detection keywords used by the
+    # zero-search hard block (_is_greeting guard). Removing them would
+    # weaken the DEC-019 defense-in-depth — a user typing just "fidic"
+    # would otherwise be classified as a greeting and bypass the block.
+    # The keywords never appear in any user-facing output.
+    "fidic_agent/agent.py": (
+        "internal detection keywords used by the zero-search hard block; "
+        "removing them would weaken DEC-019 defense-in-depth"
+    ),
+    # Defensive negative assertion: asserts the agent fallback message
+    # does NOT contain "Silver Book" or similar. The test literal is the
+    # forbidden-string fixture itself.
+    "tests/test_agent_guards.py": (
+        "defensive assertion that brand/book names never appear in "
+        "fallback messages; the literal is the test fixture"
+    ),
 }
+
+
+def _is_package_reference(line: str, start: int) -> bool:
+    """
+    Return True if a FIDIC match at position ``start`` in ``line`` is part
+    of the ``fidic_agent`` Python package identifier (e.g. an import line
+    or a path string). Package references are intentionally allowed in
+    Phase A and will be fixed by the Phase B package rename.
+
+    We check the character slice [start : start + len(_PACKAGE_NAME)] on
+    the lowered line and compare to _PACKAGE_NAME. If it matches, this
+    occurrence is the package name and is skipped.
+    """
+    segment = line.lower()[start : start + len(_PACKAGE_NAME)]
+    return segment == _PACKAGE_NAME
 
 
 def _iter_files():
@@ -108,8 +160,37 @@ def _iter_files():
             yield path
 
 
+def _scan_line(line: str) -> bool:
+    """
+    Return True if ``line`` contains a non-package FIDIC or ФИДИК hit.
+
+    Approach: lowercase the line, scan for the Latin token at every
+    occurrence, and for each occurrence check whether it is part of the
+    ``fidic_agent`` package identifier (skip) or a brand/content leak
+    (hit). Then independently scan for the Cyrillic token — there is no
+    Cyrillic package to exempt.
+    """
+    lower = line.lower()
+
+    # Latin: walk every occurrence and check whether it is the package name
+    start = 0
+    while True:
+        idx = lower.find(_LATIN_TOKEN, start)
+        if idx == -1:
+            break
+        if not _is_package_reference(lower, idx):
+            return True
+        start = idx + 1  # continue past this occurrence
+
+    # Cyrillic: any occurrence is a hit (no Cyrillic package to exempt)
+    if _CYRILLIC_TOKEN in lower:
+        return True
+
+    return False
+
+
 def _scan_file(path: Path) -> list[tuple[int, str]]:
-    """Return a list of (line_number, line_text) for every FIDIC hit in the file."""
+    """Return a list of (line_number, line_text) for every hit in the file."""
     try:
         with path.open("r", encoding="utf-8", errors="strict") as f:
             lines = f.readlines()
@@ -118,7 +199,7 @@ def _scan_file(path: Path) -> list[tuple[int, str]]:
         return []
     hits = []
     for i, line in enumerate(lines, start=1):
-        if _FIDIC_RE.search(line):
+        if _scan_line(line):
             hits.append((i, line.rstrip()))
     return hits
 

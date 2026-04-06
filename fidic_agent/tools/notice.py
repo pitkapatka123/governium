@@ -45,10 +45,9 @@ def generate_notice(classification_json: str) -> str:
     location_bg = data.get("location_bg", "[Местоположение съгласно Договорните данни]")
     contract_desc = data.get("contract_description", "[Contract Description per Contract Data]")
     contract_desc_bg = data.get("contract_description_bg", "[Описание на договора съгласно Договорните данни]")
-    # Contract standard (e.g. "Red Book 1999", "MDB 2010", or whatever the
-    # ingested contract identifies itself as). Must come from the model's
-    # classification output, which must in turn come from search_contract
-    # results. No brand-specific default here.
+    # Contract standard — whatever the ingested contract identifies itself
+    # as. Must come from the model's classification output, which must in
+    # turn come from search_contract results. No brand-specific default.
     contract_type = data.get("contract_type", "[Contract Standard per Contract Data]")
     contract_type_bg = data.get("contract_type_bg", "[Договорен стандарт съгласно Договорните данни]")
 

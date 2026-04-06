@@ -441,8 +441,8 @@ class TestTenantConfig:
         config_data = {
             "contract_context": "Sample 2017 EPC contract",
             "books": [
-                {"type": "silver", "name": "Silver Book"},
-                {"type": "yellow", "name": "Yellow Book"},
+                {"type": "primary", "name": "Primary Book"},
+                {"type": "secondary", "name": "Secondary Book"},
             ],
             "settings": {"language": "bg", "currency": "BGN"},
         }
@@ -451,7 +451,7 @@ class TestTenantConfig:
 
         assert loaded["contract_context"] == "Sample 2017 EPC contract"
         assert len(loaded["books"]) == 2
-        assert loaded["books"][0]["type"] == "silver"
+        assert loaded["books"][0]["type"] == "primary"
         assert loaded["settings"]["language"] == "bg"
 
 

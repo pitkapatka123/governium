@@ -77,7 +77,7 @@ class TestBookTypeAdversarial:
     def test_book_type_not_in_whitelist_rejected(self):
         """Arbitrary strings not in the valid set are rejected."""
         from fidic_agent.handler import _validate_book_type
-        for bad in ("blue", "GREEN", "fidic_silver", "../red", "red; DROP TABLE"):
+        for bad in ("blue", "GREEN", "unknown_silver", "../red", "red; DROP TABLE"):
             with pytest.raises(ValueError):
                 _validate_book_type(bad)
 

@@ -49,8 +49,8 @@ def full_classification():
         "location_bg": "Козлодуй, България",
         "contract_description": "EPC Contract for 50MW Solar Installation",
         "contract_description_bg": "EPC Договор за 50MW соларна инсталация",
-        "contract_type": "Silver Book 2017",
-        "contract_type_bg": "Сребърна книга 2017",
+        "contract_type": "Custom EPC Contract 2017",
+        "contract_type_bg": "Персонализиран EPC договор 2017",
     }
 
 

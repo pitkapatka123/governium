@@ -193,7 +193,7 @@ def run_local():
     sys.stdin = io.TextIOWrapper(sys.stdin.buffer, encoding='utf-8', errors='replace')
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
 
-    print("\nFIDIC Contract Analyst — Lambda-Ready Architecture")
+    print("\nGovernium Contract Agent — Lambda-Ready Architecture")
     print(f"Runtime: {RUNTIME}")
 
     data_source = ContractSource()

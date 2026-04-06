@@ -153,6 +153,28 @@ class TestGreetingDetection:
         assert _is_greeting("Clause 20.1") is False
         assert _is_greeting("Подклауза") is False
 
+    def test_fidic_alone_is_not_greeting(self):
+        """Single-word 'fidic' must be classified as NON-greeting so the
+        zero-search hard block fires.
+
+        Contract (DEC-019 defense-in-depth): the zero-search block is the
+        code-level wall that prevents the model from answering contract
+        questions without grounding in the client's ingested documents.
+        If a bare 'fidic' query slipped past the greeting filter, the
+        block would not fire and the model could respond conversationally
+        from its training knowledge — exactly what DEC-019 forbids.
+
+        'fidic' and 'фидик' are therefore kept in the internal keyword
+        lists (_KEYWORDS_EN / _KEYWORDS_BG) despite the broader de-FIDIC
+        content strip. See fidic_agent/agent.py comment above
+        _KEYWORDS_EN for the full rationale and the wall allowlist
+        entry."""
+        assert _is_greeting("fidic") is False
+        assert _is_greeting("FIDIC") is False
+        assert _is_greeting("Fidic") is False
+        assert _is_greeting("фидик") is False
+        assert _is_greeting("ФИДИК") is False
+
 
 # =============================================================
 # Empty message guard

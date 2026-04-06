@@ -15,7 +15,6 @@ What these tests verify:
     - ContractSource.get_chain returns None (no hardcoded fallback)
 """
 
-import json
 import os
 
 import pytest

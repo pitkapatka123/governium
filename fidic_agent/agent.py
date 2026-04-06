@@ -37,11 +37,20 @@ API_TIMEOUT = 120.0  # seconds — Anthropic API call timeout (H-03)
 # Keywords that indicate a substantive query requiring contract search.
 # If ANY of these appear in the user message (case-insensitive), the
 # zero-search block applies — no greeting exemption.
+#
+# NOTE on "fidic" / "фидик": these are INTERNAL detection keywords, not
+# brand claims. They never appear in any user-facing output. Their only
+# job is to force the zero-search hard block to fire when a user types
+# just "fidic" or "фидик" alone (length < 50, no other legal keyword).
+# Without them, a bare single-word "fidic" query would be classified
+# as a greeting and bypass the block, letting the model respond
+# conversationally from training knowledge. This file is listed in the
+# FIDIC regression wall's _ALLOWLIST with the exact same justification.
 _KEYWORDS_EN = frozenset([
     "claim", "notice", "clause", "sub-clause", "deadline", "extension",
     "time", "cost", "delay", "variation", "payment", "dispute",
     "termination", "force majeure", "employer", "contractor", "engineer",
-    "contract", "right", "obligation", "entitlement", "damages",
+    "fidic", "contract", "right", "obligation", "entitlement", "damages",
     "penalty", "liquidated", "indemnity", "warranty", "defect", "retention",
     "bond", "guarantee", "insurance", "subcontract", "design", "drawing",
     "specification", "eot", "dab", "daab",
@@ -51,7 +60,7 @@ _KEYWORDS_BG = frozenset([
     "претенция", "уведомление", "клауза", "подклауза", "срок",
     "удължаване", "време", "разход", "забавяне", "вариация", "плащане",
     "спор", "прекратяване", "форсмажор", "работодател", "изпълнител",
-    "инженер", "договор", "право", "задължение", "щети",
+    "инженер", "фидик", "договор", "право", "задължение", "щети",
     "неустойка", "гаранция", "дефект", "застраховка", "подизпълнител",
     "проект", "чертеж", "спецификация",
 ])
@@ -76,7 +85,16 @@ def _get_client():
 TOOL_DEFINITIONS = [
     {
         "name": "determine_procedure",
-        "description": "Analyze an event and determine which procedural chains from the client's ingested contract apply. Use ONLY for EVENT type queries — when something happened that requires contractual action (not for information questions).",
+        "description": (
+            "Classify a construction-contract event into one or more event types "
+            "(e.g. exceptional_event, variation_order, payment_overdue). Returns a "
+            "classification handoff with event_types, reasoning, and an instruction "
+            "telling you what to search for next. This tool does NOT return "
+            "procedural chains, trigger clauses, or deadlines — those must come "
+            "from search_contract over the client's ingested contract. Use ONLY "
+            "for EVENT-type queries (something happened that requires contractual "
+            "action), not for information questions."
+        ),
         "input_schema": {
             "type": "object",
             "properties": {
