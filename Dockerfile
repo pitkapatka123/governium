@@ -1,6 +1,6 @@
 # ============================================================
-# Governium FIDIC Agent — Lambda Container Image
-# Ref: Whitepaper Phase 2 — Containerize fidic_agent for Lambda
+# Governium Contract Agent — Lambda Container Image
+# Ref: Whitepaper Phase 2 — Containerize the contract agent for Lambda
 #
 # REPRODUCIBILITY (Audit C-08):
 #   - Base image pinned to specific Python 3.12 tag

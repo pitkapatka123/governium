@@ -1,14 +1,16 @@
-# Governium — FIDIC AI Agent Platform
+# Governium — Contract Management Platform
 
-**Multi-tenant SaaS platform for AI-powered FIDIC contract advisory in EPC construction projects.**
+**Multi-tenant SaaS platform for AI-powered contract advisory in EPC construction projects.**
 
 Architecture White Paper: `GOV/ARCH/WP/2026-001 v1.0`
 
 ## What This Does
 
-Governium enables engineering teams to query their project documents, classify contractual events, calculate FIDIC deadlines, and generate bilingual (EN/BG) notices — all grounded in the client's own ingested documents via RAG (Retrieval-Augmented Generation).
+Governium enables engineering teams to query their project documents, classify contractual events, calculate contractual deadlines, and generate bilingual (EN/BG) notices — all grounded in the client's own ingested documents via RAG (Retrieval-Augmented Generation).
 
-**Key principle:** Zero hardcoded FIDIC content. All contractual knowledge comes from the customer's ingested documents. This is both a legal requirement (FIDIC copyright) and a productization requirement (support for Silver, Yellow, Red books).
+When the local corpus does not answer a question, the agent can escalate to an on-demand external search over public legal databases (UK courts, EU legislation, investment arbitration tribunals, World Bank project documents) and cite the public record by URL. Every such escalation is budget-gated and cached.
+
+**Key principle:** Zero hardcoded contract-standard content. All contractual knowledge comes from the customer's ingested documents or from lawfully-accessed public case law. This is a legal requirement (contract standards are copyrighted) and a productization requirement (the platform must work with any book/edition the customer has licensed).
 
 ## Architecture
 
@@ -42,7 +44,7 @@ governium/
 │   │   └── local_store.py    # Local dev session storage (→ DynamoDB)
 │   └── tools/
 │       ├── orchestrator.py   # Event classification
-│       ├── notice.py         # FIDIC notice generation
+│       ├── notice.py         # Bilingual contractual notice generation
 │       └── deadline.py       # Deadline calculation
 ├── tests/                    # Test suite (pytest)
 ├── requirements.txt          # Production dependencies
