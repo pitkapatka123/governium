@@ -439,7 +439,7 @@ class TestTenantConfig:
     def test_config_complex_data_roundtrip(self, store):
         """Complex nested config data must survive JSON serialization roundtrip."""
         config_data = {
-            "contract_context": "FIDIC Silver Book 2017",
+            "contract_context": "Sample 2017 EPC contract",
             "books": [
                 {"type": "silver", "name": "Silver Book"},
                 {"type": "yellow", "name": "Yellow Book"},
@@ -449,7 +449,7 @@ class TestTenantConfig:
         store.save_tenant_config("tenant-1", "book_context", config_data)
         loaded = store.get_tenant_config("tenant-1", "book_context")
 
-        assert loaded["contract_context"] == "FIDIC Silver Book 2017"
+        assert loaded["contract_context"] == "Sample 2017 EPC contract"
         assert len(loaded["books"]) == 2
         assert loaded["books"][0]["type"] == "silver"
         assert loaded["settings"]["language"] == "bg"

@@ -104,13 +104,13 @@ class TestDetectPiiRegex:
         """Email regex should detect standard email addresses.
         Contract: email addresses are PII per GDPR Art.4."""
         monkeypatch.setattr("fidic_agent.data.pii._get_model", lambda lang="en": None)
-        text = "Send the notice to engineer@governium.bg and pm@fidic-project.com."
+        text = "Send the notice to engineer@governium.bg and pm@example-project.com."
         entities = detect_pii(text, lang="en")
         email_ents = [e for e in entities if e["label"] == "EMAIL"]
         assert len(email_ents) == 2
         emails = {e["text"] for e in email_ents}
         assert "engineer@governium.bg" in emails
-        assert "pm@fidic-project.com" in emails
+        assert "pm@example-project.com" in emails
 
     def test_deduplicates_overlapping_entities(self, monkeypatch):
         """Overlapping entities should be deduplicated, keeping the longest.

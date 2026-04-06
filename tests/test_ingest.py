@@ -113,7 +113,7 @@ class TestDetectDocumentType:
     """Tests for prose vs. tabular document classification."""
 
     def test_identifies_prose_document(self):
-        """Text with numbered FIDIC clauses should be detected as prose.
+        """Text with numbered contract clauses should be detected as prose.
         Contract: Type A documents (contracts, conditions) are chunked
         on section boundaries with overlap."""
         prose_text = """

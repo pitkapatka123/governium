@@ -5,7 +5,7 @@ Run from project root:
     python -m pytest tests/test_agent_guards.py -v
 
 What these tests verify:
-    - Zero-search block: FIDIC queries without searches are blocked (task #28,62)
+    - Zero-search block: substantive contract queries without searches are blocked (task #28,62)
     - Greeting exemption: casual messages pass without searches
     - Keyword detection: EN and BG contract terms trigger the block
     - Empty message guard: empty/whitespace input returns early without API call
@@ -41,11 +41,12 @@ class TestZeroSearchBlock:
     """Tests for the zero-search hard block (whitepaper #28,62; ADR #6)."""
 
     @patch("fidic_agent.agent._get_client")
-    def test_fidic_query_blocked_without_searches(self, mock_get_client):
-        """A FIDIC query that produces zero search_contract calls must be blocked.
-        Contract (ADR #6): using Claude's training knowledge of FIDIC instead
-        of the client's actual contract documents is a compliance violation.
-        The model's response is discarded and replaced with a bilingual error."""
+    def test_contract_query_blocked_without_searches(self, mock_get_client):
+        """A substantive contract query that produces zero search_contract
+        calls must be blocked. Contract (ADR #6): using Claude's trained
+        contract-standard knowledge instead of the client's actual contract
+        documents is a compliance violation. The model's response is
+        discarded and replaced with a bilingual error."""
         mock_client = MagicMock()
         # Model returns text response without calling any tools
         mock_response = MagicMock()
@@ -147,10 +148,10 @@ class TestGreetingDetection:
         assert len(_KEYWORDS_BG) > 20
 
     def test_case_insensitive_keyword_match(self):
-        """Keywords match regardless of case."""
-        assert _is_greeting("FIDIC question") is False
-        assert _is_greeting("Fidic") is False
-        assert _is_greeting("ФИДИК") is False
+        """Substantive contract queries are not greetings regardless of case."""
+        assert _is_greeting("contract question") is False
+        assert _is_greeting("Clause 20.1") is False
+        assert _is_greeting("Подклауза") is False
 
 
 # =============================================================
@@ -357,16 +358,18 @@ class TestToolFallbackMessage:
 
     @patch("fidic_agent.agent.execute_tool", side_effect=Exception("boom"))
     def test_fallback_does_not_suggest_training_knowledge(self, mock_exec):
-        """Fallback must NOT suggest using FIDIC training knowledge.
-        Contract (Phase 2, ADR #6): the old fallback said 'Use your FIDIC
-        Silver Book knowledge'. The new fallback instructs the model to
-        inform the user the search is unavailable and NOT answer from its
-        own knowledge."""
+        """Fallback must NOT suggest using trained contract-standard knowledge.
+        Contract (Phase 2, ADR #6): an older fallback said 'Use your trained
+        contract-standard knowledge'. The new fallback instructs the model
+        to inform the user the search is unavailable and NOT answer from
+        its own knowledge."""
         from fidic_agent.agent import execute_tool_with_retry
         result = execute_tool_with_retry("search_contract", {"query": "clause 8"}, MagicMock())
         parsed = json.loads(result)
         assert "Do NOT answer from your own knowledge" in parsed["fallback"]
-        assert "FIDIC Silver Book" not in parsed["fallback"]
+        # Must not leak any brand-specific contract-standard name in the
+        # fallback message.
+        assert "Silver Book" not in parsed["fallback"]
 
     @patch("fidic_agent.agent.execute_tool", side_effect=Exception("timeout"))
     def test_fallback_tells_user_search_unavailable(self, mock_exec):

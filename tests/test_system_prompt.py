@@ -7,12 +7,13 @@ Run from project root:
 What these tests verify:
     - YAML loads without error and has required structure
     - Version string follows semantic versioning (whitepaper #77)
-    - Prompt enforces DEC-019: zero FIDIC training knowledge
+    - Prompt enforces DEC-019: zero contract-standard training knowledge
+    - Prompt does NOT contain the word FIDIC (case-insensitive), in any
+      form, in the assembled runtime prompt
     - Prompt does NOT contain hardcoded project names (multi-tenant)
     - Prompt DOES contain knowledge boundary phrases
     - Empty contract_context works (no crash)
     - Provided contract_context is injected correctly
-    - local_context.yaml loads for dev mode
     - No PII in prompt (whitepaper #78)
     - PROMPT_VERSION matches YAML version field
 """
@@ -22,7 +23,6 @@ import pytest
 
 from fidic_agent.prompts.system_prompt import (
     build_system_prompt,
-    load_local_context,
     PROMPT_VERSION,
     _PROMPT_DATA,
 )
@@ -63,42 +63,63 @@ class TestYAMLStructure:
 
 
 # =============================================================
-# DEC-019: Zero FIDIC training knowledge
+# DEC-019: Zero contract-standard training knowledge
 # =============================================================
+
+# Pattern for FIDIC / F.I.D.I.C. (Latin) or ФИДИК (Cyrillic), case-insensitive.
+# The word must appear as a whole word (non-alphanumeric boundaries).
+_FIDIC_RE = re.compile(
+    r"(?:^|(?<=[^\w]))"
+    r"(?:F[\.\-_ ]?I[\.\-_ ]?D[\.\-_ ]?I[\.\-_ ]?C|Ф[\.\-_ ]?И[\.\-_ ]?Д[\.\-_ ]?И[\.\-_ ]?К)"
+    r"(?:$|(?=[^\w]))",
+    re.IGNORECASE,
+)
+
 
 class TestDEC019Compliance:
     """Tests for the knowledge boundary — the most critical compliance check."""
 
-    def test_prompt_does_not_tell_claude_to_use_fidic_knowledge(self):
-        """Prompt must NEVER say 'FIDIC Silver Book knowledge' or 'from memory'.
-        Contract (DEC-019): using Claude's training knowledge of FIDIC is
-        reselling copyrighted content through an AI intermediary."""
+    def test_assembled_prompt_contains_no_fidic_reference(self):
+        """The assembled runtime prompt must not contain any FIDIC reference.
+        Contract (rebrand): the product is no longer branded or internally
+        named as a FIDIC agent. The system prompt must not mention FIDIC
+        in any form (Latin or Cyrillic), even in defensive language. The
+        defensive language has been rewritten to use generic 'contract
+        standard' phrasing."""
+        prompt = build_system_prompt("")
+        match = _FIDIC_RE.search(prompt)
+        assert match is None, (
+            f"FIDIC reference found in assembled prompt at offset "
+            f"{match.start() if match else -1}: {match.group() if match else None!r}"
+        )
+
+    def test_prompt_does_not_tell_claude_to_use_training_knowledge(self):
+        """Prompt must NEVER invite 'from memory' or trained-knowledge answers.
+        Contract (DEC-019): using Claude's training knowledge of any
+        contract standard is reselling copyrighted content through an
+        AI intermediary."""
         prompt = build_system_prompt("")
         lower = prompt.lower()
 
         forbidden = [
-            "fidic silver book knowledge",
             "calculate deadlines from memory",
             "calculate from memory",
             "from memory",
             "you are the specialist",
-            "based on fidic silver book",
-            "using standard fidic",
-            "standard fidic silver book",
         ]
         for phrase in forbidden:
             assert phrase not in lower, f"Forbidden phrase found in prompt: '{phrase}'"
 
     def test_prompt_contains_knowledge_boundary(self):
         """Prompt must contain the critical knowledge boundary phrases.
-        Contract (DEC-019): Claude must be told it has no FIDIC knowledge."""
+        Contract (DEC-019): Claude must be told it has no contract-standard
+        knowledge and must work only from search results."""
         prompt = build_system_prompt("")
         lower = prompt.lower()
 
         required = [
-            "never read a fidic book",
+            "never read any contract standard",
             "search results",
-            "cannot answer",
             "copyrighted",
         ]
         for phrase in required:
@@ -106,19 +127,10 @@ class TestDEC019Compliance:
 
     def test_error_handling_does_not_fall_back_to_knowledge(self):
         """Error handling must NOT tell Claude to use its own knowledge.
-        Contract: old prompt said 'Provide classification based on FIDIC
-        Silver Book knowledge' — this must be gone."""
+        Contract: any 'fall back to memory' path would bypass the
+        ingested-documents-only requirement."""
         prompt = build_system_prompt("")
-        assert "Silver Book knowledge" not in prompt
-        assert "from memory" not in prompt
-
-    def test_no_pure_fidic_exception(self):
-        """There must be no 'pure FIDIC procedural advice' exception.
-        Contract: the old prompt exempted 'pure FIDIC procedural advice
-        that doesn't involve project-specific data'. This loophole
-        allowed ungrounded answers."""
-        prompt = build_system_prompt("")
-        assert "pure FIDIC" not in prompt
+        assert "from memory" not in prompt.lower()
 
 
 # =============================================================
@@ -159,35 +171,25 @@ class TestMultiTenant:
 
 
 # =============================================================
-# Local development context
+# Local development context — local_context.yaml no longer exists.
+# load_local_context() still exists as a safe no-op that returns ""
+# when the file is absent (graceful fallback).
 # =============================================================
 
-class TestLocalContext:
-    """Tests for local_context.yaml loading."""
+class TestLocalContextFallback:
+    """Tests for graceful absence of local_context.yaml."""
 
-    def test_local_context_loads(self):
-        """local_context.yaml must load and return a non-empty string.
-        Contract: local dev needs project context for testing."""
+    def test_load_local_context_returns_empty_when_file_missing(self):
+        """load_local_context() must return an empty string when the
+        local_context.yaml file does not exist. Contract: dev loop works
+        with no fixture and the agent falls back to the no-project-context
+        path in build_system_prompt()."""
+        from fidic_agent.prompts.system_prompt import load_local_context
         context = load_local_context()
         assert isinstance(context, str)
-        assert len(context) > 0
-
-    def test_local_context_contains_project_data(self):
-        """Local context must contain the FEC Popovich project data.
-        Contract: this is the dev/test project context that was
-        previously hardcoded in system_prompt.py."""
-        context = load_local_context()
-        assert "FEC Popovich" in context
-        assert "SPP AD" in context
-        assert "HRS AD" in context
-
-    def test_local_context_injected_into_prompt(self):
-        """When local context is loaded and injected, project data
-        appears in the assembled prompt."""
-        context = load_local_context()
-        prompt = build_system_prompt(context)
-        assert "FEC Popovich" in prompt
-        assert "SPP AD" in prompt
+        # File was intentionally deleted in the de-FIDIC pivot. The
+        # loader must return "" gracefully.
+        assert context == ""
 
 
 # =============================================================

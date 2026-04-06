@@ -401,7 +401,7 @@ class TestValidateBookType:
     def test_invalid_type_rejected(self):
         """Book types not in the whitelist are rejected."""
         from fidic_agent.handler import _validate_book_type
-        for invalid in ("blue", "green", "fidic", "../etc", ""):
+        for invalid in ("blue", "green", "unknown-book", "../etc", ""):
             with pytest.raises(ValueError):
                 _validate_book_type(invalid)
 

@@ -1,5 +1,5 @@
 """
-Tests for fidic_agent/tools/notice.py — bilingual FIDIC notice generation.
+Tests for fidic_agent/tools/notice.py — bilingual contractual notice generator.
 
 Run from project root:
     python -m pytest tests/test_notice.py -v
@@ -11,8 +11,9 @@ What these tests verify:
     - generate_notice falls back to placeholders when fields missing
     - generate_notice handles None due_date (no fixed deadline)
     - generate_notice with invalid JSON returns error
-    - generate_notice output contains no hardcoded "FEC Popovich"
-    - generate_notice output contains no hardcoded "SOLAR PARK POPOVICH"
+    - generate_notice output contains no hardcoded project names
+    - generate_notice output contains no brand-specific contract-standard
+      default (no "FIDIC Conditions of Contract" default leak)
     - generate_notice sets DRAFT status
 """
 
@@ -48,8 +49,8 @@ def full_classification():
         "location_bg": "Козлодуй, България",
         "contract_description": "EPC Contract for 50MW Solar Installation",
         "contract_description_bg": "EPC Договор за 50MW соларна инсталация",
-        "contract_type": "FIDIC Silver Book 2017",
-        "contract_type_bg": "ФИДИК Сребърна книга 2017",
+        "contract_type": "Silver Book 2017",
+        "contract_type_bg": "Сребърна книга 2017",
     }
 
 
@@ -70,8 +71,8 @@ class TestBilingualOutput:
 
     def test_full_classification_produces_bilingual_notice(self, full_classification):
         """Full classification data should produce both EN and BG notices.
-        Contract (ADR #6): zero hardcoded FIDIC content. All project
-        details come from the classification_json."""
+        Contract (ADR #6): zero hardcoded contract-standard content.
+        All project details come from the classification_json."""
         raw = generate_notice(json.dumps(full_classification))
         result = json.loads(raw)
         assert "notice_en" in result
@@ -255,3 +256,27 @@ class TestNoProjectDataLeaks:
         # BG placeholders
         assert "[Наименование на проекта съгласно Договорните данни]" in result["notice_bg"]
         assert "[Наименование на Изпълнителя съгласно Договорните данни]" in result["notice_bg"]
+
+    def test_clause_only_contract_type_is_generic_placeholder(self, minimal_classification):
+        """With no contract_type supplied, the notice must use a generic
+        bracketed placeholder — NOT a brand-specific default.
+        Contract (de-FIDIC pivot): the previous default was
+        'FIDIC Conditions of Contract'. That default is the exact kind
+        of brand leak we are removing."""
+        import re
+        raw = generate_notice(json.dumps(minimal_classification))
+        result = json.loads(raw)
+        full_text = result["notice_en"] + result["notice_bg"]
+
+        fidic_re = re.compile(
+            r"(?:F[\.\-_ ]?I[\.\-_ ]?D[\.\-_ ]?I[\.\-_ ]?C|Ф[\.\-_ ]?И[\.\-_ ]?Д[\.\-_ ]?И[\.\-_ ]?К)",
+            re.IGNORECASE,
+        )
+        match = fidic_re.search(full_text)
+        assert match is None, (
+            f"FIDIC reference found in clause-only notice output: "
+            f"{match.group() if match else None!r}"
+        )
+        # And the generic placeholder must be visible instead
+        assert "[Contract Standard per Contract Data]" in result["notice_en"]
+        assert "[Договорен стандарт съгласно Договорните данни]" in result["notice_bg"]
