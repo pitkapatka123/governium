@@ -1,8 +1,8 @@
 const STARTERS = [
-  'What are the O&M costs?',
-  'What happens if ESO delays the grid connection?',
-  'Explain Sub-Clause 8.5',
-  'What are the payment milestones?',
+  'What are the key deadlines in my contract?',
+  'Summarise the payment milestones',
+  'Find any variation-order procedure',
+  'What does the contract say about delays?',
 ];
 
 export default function EmptyState({ onSend }) {
@@ -10,13 +10,13 @@ export default function EmptyState({ onSend }) {
     <div className="flex-1 flex items-center justify-center px-4">
       <div className="text-center max-w-lg">
         <h1 className="text-2xl font-bold text-gray-900 dark:text-white mb-2">
-          FEC Popovich
+          Governium
         </h1>
         <h2 className="text-lg text-gray-500 dark:text-gray-400 mb-1">
-          FIDIC Contract Advisor
+          Contract Management Platform
         </h2>
         <p className="text-sm text-gray-400 dark:text-gray-500 mb-8">
-          AI-powered contract analysis for FIDIC Silver Book EPC/Turnkey
+          Ask questions about the contract documents you have ingested.
         </p>
         <div className="flex flex-wrap gap-2 justify-center">
           {STARTERS.map((q) => (

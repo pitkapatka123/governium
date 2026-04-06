@@ -52,7 +52,7 @@ function AppLayout() {
             </svg>
           </button>
           <span className="ml-3 text-sm font-medium text-gray-700 dark:text-gray-300">
-            FEC Popovich
+            Governium
           </span>
         </div>
 
