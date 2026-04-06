@@ -1,5 +1,5 @@
 """
-Tests for fidic_agent/tools/deadline.py — deadline calculation engine.
+Tests for contract_agent/tools/deadline.py — deadline calculation engine.
 
 Run from project root:
     python -m pytest tests/test_deadline.py -v
@@ -19,7 +19,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from fidic_agent.tools.deadline import calculate_deadline
+from contract_agent.tools.deadline import calculate_deadline
 
 
 # =============================================================

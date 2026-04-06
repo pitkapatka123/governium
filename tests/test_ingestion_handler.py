@@ -26,7 +26,7 @@ _MockScanOK = namedtuple("ScanResult", ["clean", "threat", "scanner"])(True, Non
 def _make_sqs_event(bucket=None, key="tenant_abc/contracts/doc.pdf"):
     # C-06: bucket must match S3_BUCKET config to pass validation
     if bucket is None:
-        from fidic_agent.config import S3_BUCKET
+        from contract_agent.config import S3_BUCKET
         bucket = S3_BUCKET
     """Build a realistic SQS event wrapping an S3 notification."""
     s3_notification = {
@@ -70,7 +70,7 @@ class TestTenantScopedPiiStore:
 
     def test_save_mappings_forwards_tenant_id(self):
         """Adapter passes tenant_id as third arg to DynamoPiiStore.save_mappings."""
-        from fidic_agent.handler import TenantScopedPiiStore
+        from contract_agent.handler import TenantScopedPiiStore
 
         inner = MagicMock()
         adapter = TenantScopedPiiStore(inner, "tenant_xyz")
@@ -81,7 +81,7 @@ class TestTenantScopedPiiStore:
         )
 
     def test_get_mappings_forwards_tenant_id(self):
-        from fidic_agent.handler import TenantScopedPiiStore
+        from contract_agent.handler import TenantScopedPiiStore
 
         inner = MagicMock()
         inner.get_mappings.return_value = [{"uuid": "abc"}]
@@ -93,7 +93,7 @@ class TestTenantScopedPiiStore:
 
     def test_delete_by_subject_ids_handles_arg_order(self):
         """DynamoPiiStore.delete_by_subject_ids takes (tenant_id, uuids) — adapter must invert."""
-        from fidic_agent.handler import TenantScopedPiiStore
+        from contract_agent.handler import TenantScopedPiiStore
 
         inner = MagicMock()
         inner.delete_by_subject_ids.return_value = 3
@@ -104,7 +104,7 @@ class TestTenantScopedPiiStore:
         assert result == 3
 
     def test_delete_file_mappings_forwards_tenant_id(self):
-        from fidic_agent.handler import TenantScopedPiiStore
+        from contract_agent.handler import TenantScopedPiiStore
 
         inner = MagicMock()
         adapter = TenantScopedPiiStore(inner, "tenant_xyz")
@@ -121,16 +121,16 @@ class TestTenantScopedPiiStore:
 class TestIngestionHandler:
     """Tests for the SQS-triggered ingestion handler."""
 
-    @patch("fidic_agent.handler.scan_for_malware", return_value=_MockScanOK)
-    @patch("fidic_agent.handler.validate_upload", return_value=_MockValidationOK)
-    @patch("fidic_agent.handler.DynamoPiiStore")
-    @patch("fidic_agent.handler.DynamoStore")
-    @patch("fidic_agent.handler.ingest_file")
-    @patch("fidic_agent.handler._s3_client")
+    @patch("contract_agent.handler.scan_for_malware", return_value=_MockScanOK)
+    @patch("contract_agent.handler.validate_upload", return_value=_MockValidationOK)
+    @patch("contract_agent.handler.DynamoPiiStore")
+    @patch("contract_agent.handler.DynamoStore")
+    @patch("contract_agent.handler.ingest_file")
+    @patch("contract_agent.handler._s3_client")
     def test_happy_path(self, mock_s3, mock_ingest, mock_dynamo_cls, mock_pii_cls,
                         mock_validate, mock_scan):
         """Full successful ingestion: parse event → download → ingest → cleanup."""
-        from fidic_agent.handler import ingestion_handler
+        from contract_agent.handler import ingestion_handler
 
         mock_s3.head_object.return_value = _mock_s3_client().head_object.return_value
         mock_ingest.return_value = {"file": "doc.pdf", "status": "ingested", "chunks": 10}
@@ -152,16 +152,16 @@ class TestIngestionHandler:
         call_kwargs = mock_ingest.call_args
         assert call_kwargs.kwargs.get("tenant_id") == "tenant_abc"
 
-    @patch("fidic_agent.handler.scan_for_malware", return_value=_MockScanOK)
-    @patch("fidic_agent.handler.validate_upload", return_value=_MockValidationOK)
-    @patch("fidic_agent.handler.DynamoPiiStore")
-    @patch("fidic_agent.handler.DynamoStore")
-    @patch("fidic_agent.handler.ingest_file")
-    @patch("fidic_agent.handler._s3_client")
+    @patch("contract_agent.handler.scan_for_malware", return_value=_MockScanOK)
+    @patch("contract_agent.handler.validate_upload", return_value=_MockValidationOK)
+    @patch("contract_agent.handler.DynamoPiiStore")
+    @patch("contract_agent.handler.DynamoStore")
+    @patch("contract_agent.handler.ingest_file")
+    @patch("contract_agent.handler._s3_client")
     def test_extracts_tenant_from_s3_key(self, mock_s3, mock_ingest, mock_dynamo_cls, mock_pii_cls,
                                           mock_validate, mock_scan):
         """Tenant ID is the first path segment of the S3 key."""
-        from fidic_agent.handler import ingestion_handler
+        from contract_agent.handler import ingestion_handler
 
         mock_s3.head_object.return_value = _mock_s3_client().head_object.return_value
         mock_ingest.return_value = {"file": "x.pdf", "status": "ingested"}
@@ -173,10 +173,10 @@ class TestIngestionHandler:
         call_kwargs = mock_ingest.call_args
         assert call_kwargs.kwargs.get("tenant_id") == "tenant_123"
 
-    @patch("fidic_agent.handler._s3_client")
+    @patch("contract_agent.handler._s3_client")
     def test_validates_tenant_id(self, mock_s3):
         """Path traversal in S3 key tenant prefix is rejected."""
-        from fidic_agent.handler import ingestion_handler
+        from contract_agent.handler import ingestion_handler
 
         event = _make_sqs_event(key="../etc/passwd/doc.pdf")
         result = ingestion_handler(event, None)
@@ -184,16 +184,16 @@ class TestIngestionHandler:
         # H-05: error message is generic now, no leaked details
         assert "error" in json.loads(result["body"])
 
-    @patch("fidic_agent.handler.scan_for_malware", return_value=_MockScanOK)
-    @patch("fidic_agent.handler.validate_upload", return_value=_MockValidationOK)
-    @patch("fidic_agent.handler.DynamoPiiStore")
-    @patch("fidic_agent.handler.DynamoStore")
-    @patch("fidic_agent.handler.ingest_file")
-    @patch("fidic_agent.handler._s3_client")
+    @patch("contract_agent.handler.scan_for_malware", return_value=_MockScanOK)
+    @patch("contract_agent.handler.validate_upload", return_value=_MockValidationOK)
+    @patch("contract_agent.handler.DynamoPiiStore")
+    @patch("contract_agent.handler.DynamoStore")
+    @patch("contract_agent.handler.ingest_file")
+    @patch("contract_agent.handler._s3_client")
     def test_reads_s3_metadata(self, mock_s3, mock_ingest, mock_dynamo_cls, mock_pii_cls,
                                 mock_validate, mock_scan):
         """S3 object metadata flows into ingestion_meta dict."""
-        from fidic_agent.handler import ingestion_handler
+        from contract_agent.handler import ingestion_handler
 
         mock_s3.head_object.return_value = _mock_s3_client().head_object.return_value
         mock_ingest.return_value = {"file": "doc.pdf", "status": "ingested"}
@@ -208,19 +208,19 @@ class TestIngestionHandler:
         assert meta["edition_year"] == "2017"
         assert call_kwargs["sensitivity_level"] == 2
 
-    @patch("fidic_agent.handler.scan_for_malware", return_value=_MockScanOK)
-    @patch("fidic_agent.handler.validate_upload", return_value=_MockValidationOK)
-    @patch("fidic_agent.handler.DynamoPiiStore")
-    @patch("fidic_agent.handler.DynamoStore")
-    @patch("fidic_agent.handler.ingest_file")
-    @patch("fidic_agent.handler._s3_client")
-    @patch("fidic_agent.handler.os.path.exists", return_value=True)
-    @patch("fidic_agent.handler.os.remove")
+    @patch("contract_agent.handler.scan_for_malware", return_value=_MockScanOK)
+    @patch("contract_agent.handler.validate_upload", return_value=_MockValidationOK)
+    @patch("contract_agent.handler.DynamoPiiStore")
+    @patch("contract_agent.handler.DynamoStore")
+    @patch("contract_agent.handler.ingest_file")
+    @patch("contract_agent.handler._s3_client")
+    @patch("contract_agent.handler.os.path.exists", return_value=True)
+    @patch("contract_agent.handler.os.remove")
     def test_cleans_up_tmp_on_success(self, mock_remove, mock_exists,
                                        mock_s3, mock_ingest, mock_dynamo_cls, mock_pii_cls,
                                        mock_validate, mock_scan):
         """Temp file is deleted after successful ingestion."""
-        from fidic_agent.handler import ingestion_handler
+        from contract_agent.handler import ingestion_handler
 
         mock_s3.head_object.return_value = _mock_s3_client().head_object.return_value
         mock_ingest.return_value = {"file": "doc.pdf", "status": "ingested"}
@@ -232,19 +232,19 @@ class TestIngestionHandler:
         cleaned_path = mock_remove.call_args[0][0]
         assert "_doc.pdf" in cleaned_path
 
-    @patch("fidic_agent.handler.scan_for_malware", return_value=_MockScanOK)
-    @patch("fidic_agent.handler.validate_upload", return_value=_MockValidationOK)
-    @patch("fidic_agent.handler.DynamoPiiStore")
-    @patch("fidic_agent.handler.DynamoStore")
-    @patch("fidic_agent.handler.ingest_file", side_effect=RuntimeError("parse error"))
-    @patch("fidic_agent.handler._s3_client")
-    @patch("fidic_agent.handler.os.path.exists", return_value=True)
-    @patch("fidic_agent.handler.os.remove")
+    @patch("contract_agent.handler.scan_for_malware", return_value=_MockScanOK)
+    @patch("contract_agent.handler.validate_upload", return_value=_MockValidationOK)
+    @patch("contract_agent.handler.DynamoPiiStore")
+    @patch("contract_agent.handler.DynamoStore")
+    @patch("contract_agent.handler.ingest_file", side_effect=RuntimeError("parse error"))
+    @patch("contract_agent.handler._s3_client")
+    @patch("contract_agent.handler.os.path.exists", return_value=True)
+    @patch("contract_agent.handler.os.remove")
     def test_cleans_up_tmp_on_failure(self, mock_remove, mock_exists,
                                        mock_s3, mock_ingest, mock_dynamo_cls, mock_pii_cls,
                                        mock_validate, mock_scan):
         """Temp file is deleted even when ingest_file raises."""
-        from fidic_agent.handler import ingestion_handler
+        from contract_agent.handler import ingestion_handler
 
         mock_s3.head_object.return_value = _mock_s3_client().head_object.return_value
 
@@ -261,12 +261,12 @@ class TestConsentChecker:
 
     def test_consent_checker_blocks_expired(self):
         """Consent with past expiry_date returns False."""
-        from fidic_agent.handler import ingestion_handler
-        from fidic_agent.state.dynamo_store import DynamoStore
+        from contract_agent.handler import ingestion_handler
+        from contract_agent.state.dynamo_store import DynamoStore
 
         # We test the consent_checker logic directly via the ingestion flow
         # by mocking get_design_consent to return expired consent
-        with patch("fidic_agent.handler.DynamoStore") as mock_cls:
+        with patch("contract_agent.handler.DynamoStore") as mock_cls:
             mock_store = MagicMock()
             mock_store.get_design_consent.return_value = {
                 "consent_verified": True,
@@ -274,11 +274,11 @@ class TestConsentChecker:
             }
             mock_cls.return_value = mock_store
 
-            with patch("fidic_agent.handler.DynamoPiiStore"), \
-                 patch("fidic_agent.handler.ingest_file") as mock_ingest, \
-                 patch("fidic_agent.handler._s3_client") as mock_s3, \
-                 patch("fidic_agent.handler.validate_upload", return_value=_MockValidationOK), \
-                 patch("fidic_agent.handler.scan_for_malware", return_value=_MockScanOK):
+            with patch("contract_agent.handler.DynamoPiiStore"), \
+                 patch("contract_agent.handler.ingest_file") as mock_ingest, \
+                 patch("contract_agent.handler._s3_client") as mock_s3, \
+                 patch("contract_agent.handler.validate_upload", return_value=_MockValidationOK), \
+                 patch("contract_agent.handler.scan_for_malware", return_value=_MockScanOK):
 
                 mock_s3.head_object.return_value = {
                     "Metadata": {
@@ -306,7 +306,7 @@ class TestConsentChecker:
 
     def test_consent_checker_allows_valid(self):
         """Valid consent (verified=True, future expiry) returns True."""
-        with patch("fidic_agent.handler.DynamoStore") as mock_cls:
+        with patch("contract_agent.handler.DynamoStore") as mock_cls:
             mock_store = MagicMock()
             mock_store.get_design_consent.return_value = {
                 "consent_verified": True,
@@ -314,17 +314,17 @@ class TestConsentChecker:
             }
             mock_cls.return_value = mock_store
 
-            with patch("fidic_agent.handler.DynamoPiiStore"), \
-                 patch("fidic_agent.handler.ingest_file") as mock_ingest, \
-                 patch("fidic_agent.handler._s3_client") as mock_s3, \
-                 patch("fidic_agent.handler.validate_upload", return_value=_MockValidationOK), \
-                 patch("fidic_agent.handler.scan_for_malware", return_value=_MockScanOK):
+            with patch("contract_agent.handler.DynamoPiiStore"), \
+                 patch("contract_agent.handler.ingest_file") as mock_ingest, \
+                 patch("contract_agent.handler._s3_client") as mock_s3, \
+                 patch("contract_agent.handler.validate_upload", return_value=_MockValidationOK), \
+                 patch("contract_agent.handler.scan_for_malware", return_value=_MockScanOK):
 
                 mock_s3.head_object.return_value = _mock_s3_client().head_object.return_value
                 mock_ingest.return_value = {"file": "d.pdf", "status": "ingested"}
 
                 event = _make_sqs_event()
-                from fidic_agent.handler import ingestion_handler
+                from contract_agent.handler import ingestion_handler
                 ingestion_handler(event, None)
 
                 checker = mock_ingest.call_args.kwargs["consent_checker"]
@@ -332,7 +332,7 @@ class TestConsentChecker:
 
     def test_consent_checker_blocks_unverified(self):
         """Consent with consent_verified=False returns False."""
-        with patch("fidic_agent.handler.DynamoStore") as mock_cls:
+        with patch("contract_agent.handler.DynamoStore") as mock_cls:
             mock_store = MagicMock()
             mock_store.get_design_consent.return_value = {
                 "consent_verified": False,
@@ -340,17 +340,17 @@ class TestConsentChecker:
             }
             mock_cls.return_value = mock_store
 
-            with patch("fidic_agent.handler.DynamoPiiStore"), \
-                 patch("fidic_agent.handler.ingest_file") as mock_ingest, \
-                 patch("fidic_agent.handler._s3_client") as mock_s3, \
-                 patch("fidic_agent.handler.validate_upload", return_value=_MockValidationOK), \
-                 patch("fidic_agent.handler.scan_for_malware", return_value=_MockScanOK):
+            with patch("contract_agent.handler.DynamoPiiStore"), \
+                 patch("contract_agent.handler.ingest_file") as mock_ingest, \
+                 patch("contract_agent.handler._s3_client") as mock_s3, \
+                 patch("contract_agent.handler.validate_upload", return_value=_MockValidationOK), \
+                 patch("contract_agent.handler.scan_for_malware", return_value=_MockScanOK):
 
                 mock_s3.head_object.return_value = _mock_s3_client().head_object.return_value
                 mock_ingest.return_value = {"file": "d.pdf", "status": "ingested"}
 
                 event = _make_sqs_event()
-                from fidic_agent.handler import ingestion_handler
+                from contract_agent.handler import ingestion_handler
                 ingestion_handler(event, None)
 
                 checker = mock_ingest.call_args.kwargs["consent_checker"]

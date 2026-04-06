@@ -8,7 +8,7 @@ This module wraps agent output at the handler boundary so that:
   3. The marker is structural, not cosmetic — it cannot be stripped by UI
 
 Usage:
-    from fidic_agent.compliance import decorate_output
+    from contract_agent.compliance import decorate_output
     decorated = decorate_output(response_text)
 """
 

@@ -7,7 +7,7 @@ from datetime import date
 
 import boto3
 
-from fidic_agent.config import (
+from contract_agent.config import (
     RUNTIME, DYNAMODB_TABLE, S3_BUCKET, S3_BUCKET_OWNER, PII_TABLE,
     EFS_MOUNT_PATH, AWS_REGION, S3_CLIENT_CONFIG, today_iso,
 )
@@ -16,18 +16,18 @@ from fidic_agent.config import (
 # ALL handlers in this module fail — not just ingestion_handler.
 # Acceptable for container-deployed Lambda (shared image), but if the auth
 # Lambda ever imports this module, it must be decoupled.
-from fidic_agent.data.upload_validator import (
+from contract_agent.data.upload_validator import (
     validate_upload, scan_for_malware, _SAFE_FILENAME_RE,
 )
-from fidic_agent.agent import handle_message
-from fidic_agent.data.contract import ContractSource
-from fidic_agent.data.ingest import ingest_file
-from fidic_agent.data.pii import DynamoPiiStore
-from fidic_agent.state import get_store
-from fidic_agent.state.local_store import LocalStore
-from fidic_agent.state.dynamo_store import DynamoStore
-from fidic_agent.compliance import decorate_output, build_audit_record
-from fidic_agent.prompts.system_prompt import load_local_context, PROMPT_VERSION
+from contract_agent.agent import handle_message
+from contract_agent.data.contract import ContractSource
+from contract_agent.data.ingest import ingest_file
+from contract_agent.data.pii import DynamoPiiStore
+from contract_agent.state import get_store
+from contract_agent.state.local_store import LocalStore
+from contract_agent.state.dynamo_store import DynamoStore
+from contract_agent.compliance import decorate_output, build_audit_record
+from contract_agent.prompts.system_prompt import PROMPT_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -150,7 +150,10 @@ def lambda_handler(event, context):
         )
     else:
         messages = store.load_session(session_id)
-        contract_context = load_local_context()
+        # Local dev mode has no fixture file (legacy local_context.yaml was
+        # removed in Phase B). The agent runs with empty contract_context
+        # and falls back to the no-project-context path in build_system_prompt.
+        contract_context = ""
         # M-03: pass book_type in local mode too
         data_source = ContractSource(book_type_filter=book_type)
 
@@ -200,7 +203,8 @@ def run_local():
     store = LocalStore()
     session_id = _validate_session_id("local_dev")  # L-02: validate even in dev
     messages = store.load_session(session_id)
-    contract_context = load_local_context()
+    # No local fixture file — local dev runs with no contract_context.
+    contract_context = ""
 
     print("Type 'quit' to exit, 'reset' to start new event.\n")
 
@@ -433,7 +437,7 @@ def ingestion_handler(event, context):
         {"Records": [{"s3": {"bucket": {"name": "..."}, "object": {"key": "tenant_id/path/file.pdf"}}}]}
 
     Ref: Whitepaper Section 4.1, Phase 2.
-    Handler string for Terraform: fidic_agent.handler.ingestion_handler
+    Handler string for Terraform: contract_agent.handler.ingestion_handler
     """
     tmp_path = None
     tenant_id = None
@@ -600,7 +604,7 @@ def erasure_handler(event, context):
       event["requestContext"]["authorizer"]["role"]
 
     Ref: Whitepaper Section 9, Phase 5 #24.
-    Handler string for Terraform: fidic_agent.handler.erasure_handler
+    Handler string for Terraform: contract_agent.handler.erasure_handler
     """
     # ---- Extract and validate subject_id ----
     try:

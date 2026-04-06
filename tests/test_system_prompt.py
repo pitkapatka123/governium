@@ -21,7 +21,7 @@ What these tests verify:
 import re
 import pytest
 
-from fidic_agent.prompts.system_prompt import (
+from contract_agent.prompts.system_prompt import (
     build_system_prompt,
     PROMPT_VERSION,
     _PROMPT_DATA,
@@ -171,28 +171,6 @@ class TestMultiTenant:
 
 
 # =============================================================
-# Local development context — local_context.yaml no longer exists.
-# load_local_context() still exists as a safe no-op that returns ""
-# when the file is absent (graceful fallback).
-# =============================================================
-
-class TestLocalContextFallback:
-    """Tests for graceful absence of local_context.yaml."""
-
-    def test_load_local_context_returns_empty_when_file_missing(self):
-        """load_local_context() must return an empty string when the
-        local_context.yaml file does not exist. Contract: dev loop works
-        with no fixture and the agent falls back to the no-project-context
-        path in build_system_prompt()."""
-        from fidic_agent.prompts.system_prompt import load_local_context
-        context = load_local_context()
-        assert isinstance(context, str)
-        # File was intentionally deleted in the de-FIDIC pivot. The
-        # loader must return "" gracefully.
-        assert context == ""
-
-
-# =============================================================
 # No PII in system prompt (whitepaper #78)
 # =============================================================
 
@@ -238,7 +216,7 @@ class TestRuntimeVariables:
     def test_prompt_contains_date(self):
         """Prompt must contain today's date for deadline calculations.
         Contract: the agent needs to know 'today' to compute remaining days."""
-        from fidic_agent.config import today_iso, today_bg
+        from contract_agent.config import today_iso, today_bg
         prompt = build_system_prompt("")
         assert today_iso() in prompt
         assert today_bg() in prompt

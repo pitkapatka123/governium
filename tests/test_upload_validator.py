@@ -18,7 +18,7 @@ class TestValidateUploadSize:
 
     def test_valid_pdf(self, tmp_path):
         """A PDF file under the size limit passes."""
-        from fidic_agent.data.upload_validator import validate_upload
+        from contract_agent.data.upload_validator import validate_upload
 
         f = tmp_path / "doc.pdf"
         f.write_bytes(b"%PDF-1.4 some content here" + b"x" * 1000)
@@ -27,7 +27,7 @@ class TestValidateUploadSize:
 
     def test_oversized_file_rejected(self, tmp_path):
         """File exceeding max_size_mb is rejected."""
-        from fidic_agent.data.upload_validator import validate_upload
+        from contract_agent.data.upload_validator import validate_upload
 
         f = tmp_path / "big.pdf"
         # Create a sparse-ish file just over 1MB
@@ -40,7 +40,7 @@ class TestValidateUploadSize:
 
     def test_custom_max_size(self, tmp_path):
         """Custom max_size_mb is respected."""
-        from fidic_agent.data.upload_validator import validate_upload
+        from contract_agent.data.upload_validator import validate_upload
 
         f = tmp_path / "small.pdf"
         f.write_bytes(b"%PDF" + b"x" * 2000)
@@ -50,7 +50,7 @@ class TestValidateUploadSize:
 
     def test_empty_file_rejected(self, tmp_path):
         """Zero-byte file is rejected."""
-        from fidic_agent.data.upload_validator import validate_upload
+        from contract_agent.data.upload_validator import validate_upload
 
         f = tmp_path / "empty.pdf"
         f.write_bytes(b"")
@@ -64,7 +64,7 @@ class TestExtensionWhitelist:
 
     def test_unsupported_extension_rejected(self, tmp_path):
         """Files with unsupported extensions are rejected."""
-        from fidic_agent.data.upload_validator import validate_upload
+        from contract_agent.data.upload_validator import validate_upload
 
         f = tmp_path / "malware.exe"
         f.write_bytes(b"MZ" + b"\x00" * 100)
@@ -74,7 +74,7 @@ class TestExtensionWhitelist:
 
     def test_all_supported_extensions_pass_basics(self, tmp_path):
         """All supported extensions pass the extension check (magic bytes vary)."""
-        from fidic_agent.data.upload_validator import validate_upload
+        from contract_agent.data.upload_validator import validate_upload
 
         # TXT and MD skip magic checks so they always pass
         for ext in (".txt", ".md"):
@@ -89,7 +89,7 @@ class TestMagicBytes:
 
     def test_magic_bytes_mismatch_pdf(self, tmp_path):
         """.pdf extension but PK (ZIP) magic bytes → rejected."""
-        from fidic_agent.data.upload_validator import validate_upload
+        from contract_agent.data.upload_validator import validate_upload
 
         f = tmp_path / "fake.pdf"
         f.write_bytes(b"PK\x03\x04" + b"\x00" * 100)
@@ -99,7 +99,7 @@ class TestMagicBytes:
 
     def test_magic_bytes_mismatch_docx(self, tmp_path):
         """.docx extension but PDF magic bytes → rejected."""
-        from fidic_agent.data.upload_validator import validate_upload
+        from contract_agent.data.upload_validator import validate_upload
 
         f = tmp_path / "fake.docx"
         f.write_bytes(b"%PDF-1.4 not a docx")
@@ -109,7 +109,7 @@ class TestMagicBytes:
 
     def test_txt_md_skip_magic_check(self, tmp_path):
         """.txt and .md files don't need magic bytes validation."""
-        from fidic_agent.data.upload_validator import validate_upload
+        from contract_agent.data.upload_validator import validate_upload
 
         for ext in (".txt", ".md"):
             f = tmp_path / f"notes{ext}"
@@ -119,7 +119,7 @@ class TestMagicBytes:
 
     def test_xls_ole2_magic_valid(self, tmp_path):
         """.xls file starting with OLE2 magic → valid."""
-        from fidic_agent.data.upload_validator import validate_upload
+        from contract_agent.data.upload_validator import validate_upload
 
         f = tmp_path / "data.xls"
         f.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 200)
@@ -132,7 +132,7 @@ class TestZipBombDetection:
 
     def test_zip_bomb_rejected(self, tmp_path):
         """.docx with entries claiming huge uncompressed sizes → rejected."""
-        from fidic_agent.data.upload_validator import validate_upload
+        from contract_agent.data.upload_validator import validate_upload
 
         # Create a ZIP bomb: highly compressible data (zeros) with deflate.
         # On-disk size stays small but uncompressed > 500MB limit.
@@ -152,7 +152,7 @@ class TestZipBombDetection:
 
     def test_valid_docx_passes(self, tmp_path):
         """Normal-sized .docx (valid ZIP) passes."""
-        from fidic_agent.data.upload_validator import validate_upload
+        from contract_agent.data.upload_validator import validate_upload
 
         f = tmp_path / "normal.docx"
         with zipfile.ZipFile(f, "w") as zf:
@@ -167,24 +167,24 @@ class TestFilenameSanitization:
 
     def test_filename_with_null_byte_rejected(self, tmp_path):
         """Filename with null byte doesn't match the safe filename allowlist."""
-        from fidic_agent.data.upload_validator import _SAFE_FILENAME_RE
+        from contract_agent.data.upload_validator import _SAFE_FILENAME_RE
         assert _SAFE_FILENAME_RE.match("doc\x00.pdf") is None
 
     def test_filename_with_control_chars_rejected(self, tmp_path):
         """Control characters in filename don't match the safe allowlist."""
-        from fidic_agent.data.upload_validator import _SAFE_FILENAME_RE
+        from contract_agent.data.upload_validator import _SAFE_FILENAME_RE
         assert _SAFE_FILENAME_RE.match("doc\x1f.pdf") is None
 
     def test_shell_metacharacters_rejected(self, tmp_path):
         """M-05: Shell metacharacters ($, backtick, etc.) are rejected by strict allowlist."""
-        from fidic_agent.data.upload_validator import _SAFE_FILENAME_RE
+        from contract_agent.data.upload_validator import _SAFE_FILENAME_RE
         assert _SAFE_FILENAME_RE.match("$(whoami).pdf") is None
         assert _SAFE_FILENAME_RE.match("file`id`.pdf") is None
         assert _SAFE_FILENAME_RE.match("file;rm -rf.pdf") is None
 
     def test_normal_filename_passes(self, tmp_path):
         """Normal filenames with hyphens, underscores, dots, spaces pass."""
-        from fidic_agent.data.upload_validator import _SAFE_FILENAME_RE
+        from contract_agent.data.upload_validator import _SAFE_FILENAME_RE
         assert _SAFE_FILENAME_RE.match("contract-v2_final.pdf") is not None
         assert _SAFE_FILENAME_RE.match("Design A1 Fire.docx") is not None
         assert _SAFE_FILENAME_RE.match("Okonch. Dog. ESO SPP.pdf") is not None
@@ -195,7 +195,7 @@ class TestScanForMalware:
 
     def test_clamav_stub_returns_clean(self, tmp_path):
         """Current stub always returns clean=True."""
-        from fidic_agent.data.upload_validator import scan_for_malware
+        from contract_agent.data.upload_validator import scan_for_malware
 
         f = tmp_path / "any.pdf"
         f.write_bytes(b"%PDF content")

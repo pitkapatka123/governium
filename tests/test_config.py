@@ -1,5 +1,5 @@
 """
-Tests for fidic_agent/config.py — production configuration module.
+Tests for contract_agent/config.py — production configuration module.
 
 Run from project root:
     python -m pytest tests/test_config.py -v
@@ -28,7 +28,7 @@ def _reload_config(**env_overrides):
     Removes RUNTIME/ENVIRONMENT/resource overrides not explicitly provided
     to ensure clean defaults.
     """
-    import fidic_agent.config as cfg
+    import contract_agent.config as cfg
 
     # Build a clean env: start from current, apply overrides
     clean_env = {k: v for k, v in os.environ.items()}
@@ -328,7 +328,7 @@ class TestUtilityFunctions:
     def test_today_iso_format(self):
         """today_iso() returns YYYY-MM-DD format.
         Contract: used in audit records and deadline calculations."""
-        from fidic_agent.config import today_iso
+        from contract_agent.config import today_iso
         result = today_iso()
         assert len(result) == 10
         assert result[4] == "-" and result[7] == "-"
@@ -336,7 +336,7 @@ class TestUtilityFunctions:
     def test_today_bg_format(self):
         """today_bg() returns DD.MM.YYYY format.
         Contract: Bulgarian date convention used in bilingual notices."""
-        from fidic_agent.config import today_bg
+        from contract_agent.config import today_bg
         result = today_bg()
         assert len(result) == 10
         assert result[2] == "." and result[5] == "."

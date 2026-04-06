@@ -1,5 +1,5 @@
 """
-Tests for Lambda Authorizer (fidic_agent/auth.py).
+Tests for Lambda Authorizer (contract_agent/auth.py).
 
 Uses real RSA key fixtures for JWT signing/verification.
 No moto needed — the authorizer doesn't touch AWS services directly.
@@ -110,7 +110,7 @@ def _make_event(token=None, method_arn=None):
 @pytest.fixture(autouse=True)
 def _reset_auth_module():
     """Reset module-level state between tests."""
-    import fidic_agent.auth as auth_mod
+    import contract_agent.auth as auth_mod
     auth_mod._jwks_client = None
     # Set env vars for the module
     with patch.dict(os.environ, {
@@ -135,7 +135,7 @@ def mock_jwks():
     mock_signing_key.key = _TEST_PUBLIC_KEY
     mock_client.get_signing_key_from_jwt.return_value = mock_signing_key
 
-    with patch("fidic_agent.auth._get_jwks_client", return_value=mock_client):
+    with patch("contract_agent.auth._get_jwks_client", return_value=mock_client):
         yield mock_client
 
 
@@ -149,7 +149,7 @@ class TestValidToken:
 
     def test_valid_token_returns_allow_policy(self, mock_jwks):
         """A valid ID token with tenant_id and groups produces an Allow policy."""
-        from fidic_agent.auth import handler
+        from contract_agent.auth import handler
 
         token = _make_token()
         event = _make_event(token=token)
@@ -164,7 +164,7 @@ class TestValidToken:
 
     def test_id_token_accepted(self, mock_jwks):
         """ID tokens (token_use=id) are accepted."""
-        from fidic_agent.auth import handler
+        from contract_agent.auth import handler
 
         token = _make_token({"token_use": "id"})
         result = handler(_make_event(token=token), None)
@@ -173,7 +173,7 @@ class TestValidToken:
 
     def test_access_token_rejected(self, mock_jwks):
         """Access tokens (token_use=access) are rejected — they lack custom claims."""
-        from fidic_agent.auth import handler
+        from contract_agent.auth import handler
 
         token = _make_token({"token_use": "access"})
         result = handler(_make_event(token=token), None)
@@ -183,7 +183,7 @@ class TestValidToken:
 class TestExpiredToken:
     def test_expired_token_returns_unauthorized(self, mock_jwks):
         """Expired JWT returns Unauthorized."""
-        from fidic_agent.auth import handler
+        from contract_agent.auth import handler
 
         # Make the mock raise ExpiredSignatureError
         import jwt as _jwt
@@ -200,7 +200,7 @@ class TestExpiredToken:
 class TestMissingToken:
     def test_missing_bearer_prefix_returns_unauthorized(self, mock_jwks):
         """Token without 'Bearer ' prefix is rejected."""
-        from fidic_agent.auth import handler
+        from contract_agent.auth import handler
 
         event = {"authorizationToken": "eyJhbGciOiJSUzI1NiJ9...", "methodArn": "arn:aws:execute-api:eu-central-1:123:abc/prod/GET/chat"}
         result = handler(event, None)
@@ -208,7 +208,7 @@ class TestMissingToken:
 
     def test_missing_token_returns_unauthorized(self, mock_jwks):
         """No authorizationToken key returns Unauthorized."""
-        from fidic_agent.auth import handler
+        from contract_agent.auth import handler
 
         event = {"methodArn": "arn:aws:execute-api:eu-central-1:123:abc/prod/GET/chat"}
         result = handler(event, None)
@@ -218,7 +218,7 @@ class TestMissingToken:
 class TestInvalidSignature:
     def test_invalid_signature_returns_unauthorized(self):
         """Token signed with wrong key is rejected."""
-        from fidic_agent.auth import handler
+        from contract_agent.auth import handler
 
         # Mock JWKS to return WRONG public key
         mock_client = MagicMock()
@@ -226,7 +226,7 @@ class TestInvalidSignature:
         mock_signing_key.key = _WRONG_PRIVATE_KEY.public_key()
         mock_client.get_signing_key_from_jwt.return_value = mock_signing_key
 
-        with patch("fidic_agent.auth._get_jwks_client", return_value=mock_client):
+        with patch("contract_agent.auth._get_jwks_client", return_value=mock_client):
             token = _make_token()  # signed with _TEST_PRIVATE_KEY
             result = handler(_make_event(token=token), None)
             assert result == "Unauthorized"
@@ -235,7 +235,7 @@ class TestInvalidSignature:
 class TestTenantValidation:
     def test_missing_tenant_id_returns_unauthorized(self, mock_jwks):
         """Token without custom:tenant_id claim is rejected."""
-        from fidic_agent.auth import handler
+        from contract_agent.auth import handler
 
         token = _make_token({"custom:tenant_id": ""})
         result = handler(_make_event(token=token), None)
@@ -243,7 +243,7 @@ class TestTenantValidation:
 
     def test_invalid_tenant_id_format_returns_unauthorized(self, mock_jwks):
         """Tenant ID with path traversal characters is rejected."""
-        from fidic_agent.auth import handler
+        from contract_agent.auth import handler
 
         token = _make_token({"custom:tenant_id": "../traversal"})
         result = handler(_make_event(token=token), None)
@@ -253,7 +253,7 @@ class TestTenantValidation:
 class TestRolePriority:
     def test_role_priority_picks_highest(self, mock_jwks):
         """When user has multiple groups, highest-priority role wins."""
-        from fidic_agent.auth import handler
+        from contract_agent.auth import handler
 
         token = _make_token({"cognito:groups": ["viewer", "admin", "engineer"]})
         result = handler(_make_event(token=token), None)
@@ -261,7 +261,7 @@ class TestRolePriority:
 
     def test_no_groups_defaults_to_viewer(self, mock_jwks):
         """No cognito:groups claim defaults to viewer role."""
-        from fidic_agent.auth import handler
+        from contract_agent.auth import handler
 
         token = _make_token({"cognito:groups": []})
         result = handler(_make_event(token=token), None)
@@ -269,7 +269,7 @@ class TestRolePriority:
 
     def test_unknown_groups_defaults_to_viewer(self, mock_jwks):
         """Unrecognized group names default to viewer."""
-        from fidic_agent.auth import handler
+        from contract_agent.auth import handler
 
         token = _make_token({"cognito:groups": ["random_group", "another_group"]})
         result = handler(_make_event(token=token), None)
@@ -279,7 +279,7 @@ class TestRolePriority:
 class TestResourceArnWildcard:
     def test_resource_arn_wildcarded(self, mock_jwks):
         """Method ARN is wildcarded to cover all routes."""
-        from fidic_agent.auth import handler
+        from contract_agent.auth import handler
 
         arn = "arn:aws:execute-api:eu-central-1:123:abc123/prod/GET/chat"
         token = _make_token()
@@ -293,7 +293,7 @@ class TestResourceArnWildcard:
 class TestWrongAudience:
     def test_wrong_audience_returns_unauthorized(self, mock_jwks):
         """Token with wrong audience claim is rejected."""
-        from fidic_agent.auth import handler
+        from contract_agent.auth import handler
 
         token = _make_token({"aud": "wrong-client-id"})
         result = handler(_make_event(token=token), None)
@@ -305,7 +305,7 @@ class TestMissingAudience:
         """PF-04: Token without aud claim is rejected.
         Assumption: Cognito ID tokens ALWAYS include aud set to client_id.
         If a pre-token-generation Lambda removes aud, this will reject the user."""
-        from fidic_agent.auth import handler
+        from contract_agent.auth import handler
         import jwt as pyjwt
 
         # Build a token WITHOUT the aud claim
@@ -328,7 +328,7 @@ class TestMissingAudience:
 class TestWrongIssuer:
     def test_wrong_issuer_returns_unauthorized(self, mock_jwks):
         """Token with wrong issuer is rejected."""
-        from fidic_agent.auth import handler
+        from contract_agent.auth import handler
 
         token = _make_token({"iss": "https://evil.example.com"})
         result = handler(_make_event(token=token), None)
@@ -342,40 +342,40 @@ class TestWrongIssuer:
 
 class TestResolveRole:
     def test_empty_list_returns_viewer(self):
-        from fidic_agent.auth import _resolve_role
+        from contract_agent.auth import _resolve_role
         assert _resolve_role([]) == "viewer"
 
     def test_none_returns_viewer(self):
-        from fidic_agent.auth import _resolve_role
+        from contract_agent.auth import _resolve_role
         assert _resolve_role(None) == "viewer"
 
     def test_single_known_role(self):
-        from fidic_agent.auth import _resolve_role
+        from contract_agent.auth import _resolve_role
         assert _resolve_role(["pm"]) == "pm"
 
     def test_priority_order(self):
-        from fidic_agent.auth import _resolve_role
+        from contract_agent.auth import _resolve_role
         assert _resolve_role(["designer", "tech_lead", "viewer"]) == "tech_lead"
 
     def test_string_groups_defaults_to_viewer(self):
         """C-04: If groups is a string instead of list, default to viewer (not iterate chars)."""
-        from fidic_agent.auth import _resolve_role
+        from contract_agent.auth import _resolve_role
         assert _resolve_role("admin") == "viewer"
 
     def test_dict_groups_defaults_to_viewer(self):
         """C-04: Non-list types default to viewer."""
-        from fidic_agent.auth import _resolve_role
+        from contract_agent.auth import _resolve_role
         assert _resolve_role({"admin": True}) == "viewer"
 
 
 class TestWildcardResource:
     def test_standard_arn(self):
-        from fidic_agent.auth import _wildcard_resource
+        from contract_agent.auth import _wildcard_resource
         arn = "arn:aws:execute-api:eu-central-1:538661800137:abc123/prod/GET/chat/messages"
         assert _wildcard_resource(arn) == "arn:aws:execute-api:eu-central-1:538661800137:abc123/prod/*"
 
     def test_arn_without_path(self):
-        from fidic_agent.auth import _wildcard_resource
+        from contract_agent.auth import _wildcard_resource
         arn = "arn:aws:execute-api:eu-central-1:123:abc/stage"
         # Only one slash — edge case
         result = _wildcard_resource(arn)
@@ -384,7 +384,7 @@ class TestWildcardResource:
 
 class TestBuildPolicy:
     def test_allow_policy_structure(self):
-        from fidic_agent.auth import _build_policy
+        from contract_agent.auth import _build_policy
         policy = _build_policy("user-123", "Allow", "arn:test/prod/GET/chat",
                                context={"tenant_id": "t1", "role": "admin"})
         assert policy["principalId"] == "user-123"
@@ -395,7 +395,7 @@ class TestBuildPolicy:
         assert policy["context"]["tenant_id"] == "t1"
 
     def test_context_values_are_strings(self):
-        from fidic_agent.auth import _build_policy
+        from contract_agent.auth import _build_policy
         policy = _build_policy("u", "Allow", "arn:test/prod/*",
                                context={"count": 42, "active": True, "name": "test"})
         assert policy["context"]["count"] == 42  # numbers pass through

@@ -28,7 +28,7 @@ See the white paper for full architecture details and decision rationale.
 
 ```
 governium/
-├── fidic_agent/              # Application code
+├── contract_agent/              # Application code
 │   ├── agent.py              # Main conversation loop
 │   ├── handler.py            # Lambda entry point
 │   ├── config.py             # Environment config

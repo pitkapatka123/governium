@@ -1,5 +1,5 @@
 """
-Tests for fidic_agent/data/contract.py — RAG-backed contract data source.
+Tests for contract_agent/data/contract.py — RAG-backed contract data source.
 
 Run from project root:
     python -m pytest tests/test_contract.py -v
@@ -19,7 +19,7 @@ import os
 
 import pytest
 
-from fidic_agent.data.contract import ContractSource
+from contract_agent.data.contract import ContractSource
 
 
 # =============================================================
@@ -44,7 +44,7 @@ def populated_vector_path(tmp_path, monkeypatch):
     import chromadb
 
     # Patch so ContractSource.__init__ uses the same default embeddings
-    monkeypatch.setattr("fidic_agent.data.contract.get_embedding_function", lambda: None)
+    monkeypatch.setattr("contract_agent.data.contract.get_embedding_function", lambda: None)
 
     vdir = tmp_path / "populated_vectors"
     vdir.mkdir()
@@ -95,7 +95,7 @@ def tenant_vector_path(tmp_path, monkeypatch):
     import chromadb
 
     # Patch so ContractSource.__init__ uses the same default embeddings
-    monkeypatch.setattr("fidic_agent.data.contract.get_embedding_function", lambda: None)
+    monkeypatch.setattr("contract_agent.data.contract.get_embedding_function", lambda: None)
 
     vdir = tmp_path / "tenant_vectors"
     vdir.mkdir()
@@ -163,7 +163,7 @@ class TestFailClosed:
     def test_empty_vector_store_returns_empty(self, empty_vector_path, monkeypatch):
         """ContractSource with an empty ChromaDB directory must return
         empty results (no collections loaded, no fallback)."""
-        monkeypatch.setattr("fidic_agent.data.contract.get_embedding_function", lambda: None)
+        monkeypatch.setattr("contract_agent.data.contract.get_embedding_function", lambda: None)
         source = ContractSource(vector_store_path=empty_vector_path)
         assert source.collections == []
         results = source.search("claim notice", top_k=3)

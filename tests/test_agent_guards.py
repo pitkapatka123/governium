@@ -18,7 +18,7 @@ import json
 import pytest
 from unittest.mock import patch, MagicMock
 
-from fidic_agent.agent import (
+from contract_agent.agent import (
     _is_greeting,
     _sanitize_messages,
     _get_tools_for_call,
@@ -40,7 +40,7 @@ from fidic_agent.agent import (
 class TestZeroSearchBlock:
     """Tests for the zero-search hard block (whitepaper #28,62; ADR #6)."""
 
-    @patch("fidic_agent.agent._get_client")
+    @patch("contract_agent.agent._get_client")
     def test_contract_query_blocked_without_searches(self, mock_get_client):
         """A substantive contract query that produces zero search_contract
         calls must be blocked. Contract (ADR #6): using Claude's trained
@@ -65,7 +65,7 @@ class TestZeroSearchBlock:
         assert "Sub-Clause 20.2.1 requires" not in response_text
         assert isinstance(metadata, dict)
 
-    @patch("fidic_agent.agent._get_client")
+    @patch("contract_agent.agent._get_client")
     def test_greeting_allowed_without_searches(self, mock_get_client):
         """A short greeting without contract keywords passes through.
         Contract: greetings don't need document grounding. Blocking them
@@ -83,7 +83,7 @@ class TestZeroSearchBlock:
         assert "Здравей" in response_text
         assert isinstance(metadata, dict)
 
-    @patch("fidic_agent.agent._get_client")
+    @patch("contract_agent.agent._get_client")
     def test_short_query_with_keyword_is_blocked(self, mock_get_client):
         """'What is clause 20.1?' is under 50 chars but contains 'clause'.
         Contract: keyword presence overrides the length exemption."""
@@ -98,7 +98,7 @@ class TestZeroSearchBlock:
 
         assert _ZERO_SEARCH_ERROR in response_text
 
-    @patch("fidic_agent.agent._get_client")
+    @patch("contract_agent.agent._get_client")
     def test_bulgarian_keyword_triggers_block(self, mock_get_client):
         """A message containing 'претенция' (claim) is blocked without searches.
         Contract: keyword detection must work for both EN and BG."""
@@ -166,7 +166,7 @@ class TestGreetingDetection:
 
         'fidic' and 'фидик' are therefore kept in the internal keyword
         lists (_KEYWORDS_EN / _KEYWORDS_BG) despite the broader de-FIDIC
-        content strip. See fidic_agent/agent.py comment above
+        content strip. See contract_agent/agent.py comment above
         _KEYWORDS_EN for the full rationale and the wall allowlist
         entry."""
         assert _is_greeting("fidic") is False
@@ -285,7 +285,7 @@ class TestStoreSanitization:
         """LocalStore.save_session must strip empty messages before writing.
         Contract: prevents corrupt sessions from accumulating on disk."""
         import os
-        from fidic_agent.state.local_store import LocalStore, STORE_DIR
+        from contract_agent.state.local_store import LocalStore, STORE_DIR
 
         store = LocalStore()
         messages = [
@@ -378,14 +378,14 @@ class TestSearchCap:
 class TestToolFallbackMessage:
     """Tests for execute_tool_with_retry fallback message wording."""
 
-    @patch("fidic_agent.agent.execute_tool", side_effect=Exception("boom"))
+    @patch("contract_agent.agent.execute_tool", side_effect=Exception("boom"))
     def test_fallback_does_not_suggest_training_knowledge(self, mock_exec):
         """Fallback must NOT suggest using trained contract-standard knowledge.
         Contract (Phase 2, ADR #6): an older fallback said 'Use your trained
         contract-standard knowledge'. The new fallback instructs the model
         to inform the user the search is unavailable and NOT answer from
         its own knowledge."""
-        from fidic_agent.agent import execute_tool_with_retry
+        from contract_agent.agent import execute_tool_with_retry
         result = execute_tool_with_retry("search_contract", {"query": "clause 8"}, MagicMock())
         parsed = json.loads(result)
         assert "Do NOT answer from your own knowledge" in parsed["fallback"]
@@ -393,10 +393,10 @@ class TestToolFallbackMessage:
         # fallback message.
         assert "Silver Book" not in parsed["fallback"]
 
-    @patch("fidic_agent.agent.execute_tool", side_effect=Exception("timeout"))
+    @patch("contract_agent.agent.execute_tool", side_effect=Exception("timeout"))
     def test_fallback_tells_user_search_unavailable(self, mock_exec):
         """Fallback must tell the model to inform user the search is unavailable."""
-        from fidic_agent.agent import execute_tool_with_retry
+        from contract_agent.agent import execute_tool_with_retry
         result = execute_tool_with_retry("search_contract", {"query": "test"}, MagicMock())
         parsed = json.loads(result)
         assert "unavailable" in parsed["fallback"].lower()
@@ -497,7 +497,7 @@ class TestHandleMessageMetadata:
         assert "prompt_version" in metadata
         assert metadata["tools_called"] == []
 
-    @patch("fidic_agent.agent._get_client")
+    @patch("contract_agent.agent._get_client")
     def test_blocked_response_metadata_has_blocked_tier(self, mock_get_client):
         """Zero-search blocked responses set tier to 'BLOCKED'."""
         mock_client = MagicMock()
@@ -520,7 +520,7 @@ class TestValidateToolInput:
 
     def test_valid_inputs_return_none(self):
         """Valid inputs for all known tools return None (no error)."""
-        from fidic_agent.agent import _validate_tool_input
+        from contract_agent.agent import _validate_tool_input
         assert _validate_tool_input("calculate_deadline", {"event_date": "2026-01-01", "clause": "20.2.1"}) is None
         assert _validate_tool_input("determine_procedure", {"event_description": "Rain", "event_date": "2026-01-01"}) is None
         assert _validate_tool_input("generate_notice", {"classification": "{}"}) is None
@@ -528,7 +528,7 @@ class TestValidateToolInput:
 
     def test_missing_fields_return_error_string(self):
         """Missing required fields return an error message string."""
-        from fidic_agent.agent import _validate_tool_input
+        from contract_agent.agent import _validate_tool_input
         result = _validate_tool_input("calculate_deadline", {"event_date": "2026-01-01"})
         assert result is not None
         assert "Missing required fields" in result
@@ -536,7 +536,7 @@ class TestValidateToolInput:
 
     def test_missing_all_fields_returns_error(self):
         """Empty input dict returns error listing all missing fields."""
-        from fidic_agent.agent import _validate_tool_input
+        from contract_agent.agent import _validate_tool_input
         result = _validate_tool_input("determine_procedure", {})
         assert result is not None
         assert "event_description" in result
@@ -544,7 +544,7 @@ class TestValidateToolInput:
 
     def test_unknown_tool_returns_error(self):
         """Unknown tool name returns an error string."""
-        from fidic_agent.agent import _validate_tool_input
+        from contract_agent.agent import _validate_tool_input
         result = _validate_tool_input("nonexistent_tool", {"foo": "bar"})
         assert result is not None
         assert "Unknown tool" in result

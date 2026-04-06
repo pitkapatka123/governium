@@ -7,7 +7,7 @@
 # --- Secrets & Environment (NEVER commit these) ---
 # There are .env files in THREE locations:
 #   claude_architect_lab/.env
-#   claude_architect_lab/fidic_agent/.env
+#   claude_architect_lab/contract_agent/.env
 #   frontend/.env
 # This pattern catches all of them recursively.
 .env

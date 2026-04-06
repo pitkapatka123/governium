@@ -1,5 +1,5 @@
 """
-Tests for fidic_agent/state/dynamo_store.py — DynamoDB-backed store.
+Tests for contract_agent/state/dynamo_store.py — DynamoDB-backed store.
 
 Run from project root:
     python -m pytest tests/test_dynamo_store.py -v
@@ -24,7 +24,7 @@ import boto3
 import pytest
 from moto import mock_aws
 
-from fidic_agent.state.dynamo_store import (
+from contract_agent.state.dynamo_store import (
     DynamoStore,
     SESSION_TTL_HOURS,
     AUDIT_TTL_DAYS,

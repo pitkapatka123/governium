@@ -19,7 +19,7 @@ import zipfile
 import logging
 from collections import namedtuple
 
-from fidic_agent.data.ingest import SUPPORTED_EXTENSIONS
+from contract_agent.data.ingest import SUPPORTED_EXTENSIONS
 
 logger = logging.getLogger(__name__)
 

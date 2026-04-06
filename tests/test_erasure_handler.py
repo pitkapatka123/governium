@@ -36,13 +36,13 @@ def _make_erasure_event(subject_id="subj-uuid-123", tenant_id="tenant_abc", role
 class TestErasureRBAC:
     """RBAC checks — only admin and tech_lead can erase."""
 
-    @patch("fidic_agent.handler._get_chromadb_client")
-    @patch("fidic_agent.handler.DynamoPiiStore")
-    @patch("fidic_agent.handler.DynamoStore")
-    @patch("fidic_agent.handler._s3_client")
+    @patch("contract_agent.handler._get_chromadb_client")
+    @patch("contract_agent.handler.DynamoPiiStore")
+    @patch("contract_agent.handler.DynamoStore")
+    @patch("contract_agent.handler._s3_client")
     def test_admin_allowed(self, mock_s3, mock_dynamo_cls, mock_pii_cls, mock_chroma):
         """Admin role can perform erasure."""
-        from fidic_agent.handler import erasure_handler
+        from contract_agent.handler import erasure_handler
 
         mock_pii = MagicMock()
         mock_pii.table.query.return_value = {"Items": []}
@@ -55,13 +55,13 @@ class TestErasureRBAC:
         result = erasure_handler(event, None)
         assert result["statusCode"] == 200
 
-    @patch("fidic_agent.handler._get_chromadb_client")
-    @patch("fidic_agent.handler.DynamoPiiStore")
-    @patch("fidic_agent.handler.DynamoStore")
-    @patch("fidic_agent.handler._s3_client")
+    @patch("contract_agent.handler._get_chromadb_client")
+    @patch("contract_agent.handler.DynamoPiiStore")
+    @patch("contract_agent.handler.DynamoStore")
+    @patch("contract_agent.handler._s3_client")
     def test_tech_lead_allowed(self, mock_s3, mock_dynamo_cls, mock_pii_cls, mock_chroma):
         """Tech lead role can perform erasure."""
-        from fidic_agent.handler import erasure_handler
+        from contract_agent.handler import erasure_handler
 
         mock_pii = MagicMock()
         mock_pii.table.query.return_value = {"Items": []}
@@ -76,7 +76,7 @@ class TestErasureRBAC:
 
     def test_viewer_rejected(self):
         """Viewer role gets 403."""
-        from fidic_agent.handler import erasure_handler
+        from contract_agent.handler import erasure_handler
 
         event = _make_erasure_event(role="viewer")
         result = erasure_handler(event, None)
@@ -85,7 +85,7 @@ class TestErasureRBAC:
 
     def test_engineer_rejected(self):
         """Engineer role gets 403."""
-        from fidic_agent.handler import erasure_handler
+        from contract_agent.handler import erasure_handler
 
         event = _make_erasure_event(role="engineer")
         result = erasure_handler(event, None)
@@ -102,7 +102,7 @@ class TestErasureValidation:
 
     def test_invalid_subject_id_returns_400(self):
         """Subject ID with path traversal characters is rejected."""
-        from fidic_agent.handler import erasure_handler
+        from contract_agent.handler import erasure_handler
 
         event = _make_erasure_event(subject_id="../traversal")
         result = erasure_handler(event, None)
@@ -110,7 +110,7 @@ class TestErasureValidation:
         assert "subject_id" in json.loads(result["body"])["error"]
 
     def test_empty_subject_id_returns_400(self):
-        from fidic_agent.handler import erasure_handler
+        from contract_agent.handler import erasure_handler
 
         event = _make_erasure_event(subject_id="")
         result = erasure_handler(event, None)
@@ -118,14 +118,14 @@ class TestErasureValidation:
 
     def test_missing_auth_returns_403(self):
         """Missing authorizer context returns 403."""
-        from fidic_agent.handler import erasure_handler
+        from contract_agent.handler import erasure_handler
 
         event = {"pathParameters": {"subject_id": "valid-id"}}
         result = erasure_handler(event, None)
         assert result["statusCode"] == 403
 
     def test_missing_path_params_returns_400(self):
-        from fidic_agent.handler import erasure_handler
+        from contract_agent.handler import erasure_handler
 
         event = {
             "pathParameters": {},
@@ -143,14 +143,14 @@ class TestErasureValidation:
 class TestErasureCrossStore:
     """Tests for the cross-store deletion flow."""
 
-    @patch("fidic_agent.handler._get_chromadb_client")
-    @patch("fidic_agent.handler.DynamoPiiStore")
-    @patch("fidic_agent.handler.DynamoStore")
-    @patch("fidic_agent.handler._s3_client")
+    @patch("contract_agent.handler._get_chromadb_client")
+    @patch("contract_agent.handler.DynamoPiiStore")
+    @patch("contract_agent.handler.DynamoStore")
+    @patch("contract_agent.handler._s3_client")
     def test_happy_path_deletes_across_stores(self, mock_s3, mock_dynamo_cls,
                                                 mock_pii_cls, mock_get_chroma):
         """Successful erasure deletes PII, chunks, S3, and creates audit record."""
-        from fidic_agent.handler import erasure_handler
+        from contract_agent.handler import erasure_handler
 
         # Setup PII store mock
         mock_pii = MagicMock()
@@ -198,14 +198,14 @@ class TestErasureCrossStore:
         assert audit_args[0][0] == "tenant_abc"
         assert audit_args[0][2]["action"] == "gdpr_erasure"
 
-    @patch("fidic_agent.handler._get_chromadb_client")
-    @patch("fidic_agent.handler.DynamoPiiStore")
-    @patch("fidic_agent.handler.DynamoStore")
-    @patch("fidic_agent.handler._s3_client")
+    @patch("contract_agent.handler._get_chromadb_client")
+    @patch("contract_agent.handler.DynamoPiiStore")
+    @patch("contract_agent.handler.DynamoStore")
+    @patch("contract_agent.handler._s3_client")
     def test_partial_failure_returns_200_with_errors(self, mock_s3, mock_dynamo_cls,
                                                       mock_pii_cls, mock_get_chroma):
         """If S3 fails but PII succeeds, return 200 with errors list."""
-        from fidic_agent.handler import erasure_handler
+        from contract_agent.handler import erasure_handler
 
         mock_pii = MagicMock()
         mock_pii.table.query.return_value = {
@@ -239,14 +239,14 @@ class TestErasureCrossStore:
         assert body["mappings_deleted"] == 1
         assert len(body["errors"]) > 0
 
-    @patch("fidic_agent.handler._get_chromadb_client")
-    @patch("fidic_agent.handler.DynamoPiiStore")
-    @patch("fidic_agent.handler.DynamoStore")
-    @patch("fidic_agent.handler._s3_client")
+    @patch("contract_agent.handler._get_chromadb_client")
+    @patch("contract_agent.handler.DynamoPiiStore")
+    @patch("contract_agent.handler.DynamoStore")
+    @patch("contract_agent.handler._s3_client")
     def test_all_steps_fail_returns_500(self, mock_s3, mock_dynamo_cls,
                                          mock_pii_cls, mock_get_chroma):
         """If all deletion steps fail and nothing was deleted, return 500."""
-        from fidic_agent.handler import erasure_handler
+        from contract_agent.handler import erasure_handler
 
         mock_pii = MagicMock()
         mock_pii.table.query.side_effect = Exception("DynamoDB error")

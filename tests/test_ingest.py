@@ -1,5 +1,5 @@
 """
-Tests for fidic_agent/data/ingest.py — document ingestion pipeline.
+Tests for contract_agent/data/ingest.py — document ingestion pipeline.
 
 Run from project root:
     python -m pytest tests/test_ingest.py -v
@@ -23,7 +23,7 @@ What these tests verify:
 import os
 import pytest
 
-from fidic_agent.data.ingest import (
+from contract_agent.data.ingest import (
     merge_small_chunks,
     detect_document_type,
     is_drawing,

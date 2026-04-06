@@ -13,7 +13,7 @@ What these tests verify:
     - Edge cases: empty content, unicode/Bulgarian text, long content
 """
 
-from fidic_agent.compliance import decorate_output, build_audit_record
+from contract_agent.compliance import decorate_output, build_audit_record
 
 
 # === Core marker tests ===

@@ -1,5 +1,5 @@
 """
-Tests for fidic_agent/tools/notice.py — bilingual contractual notice generator.
+Tests for contract_agent/tools/notice.py — bilingual contractual notice generator.
 
 Run from project root:
     python -m pytest tests/test_notice.py -v
@@ -21,7 +21,7 @@ import json
 
 import pytest
 
-from fidic_agent.tools.notice import generate_notice
+from contract_agent.tools.notice import generate_notice
 
 
 # Full classification fixture with all expected fields

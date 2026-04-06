@@ -12,9 +12,10 @@
 #   Multi-tenant. Each tenant has a different project (different parties,
 #   thresholds, contract type). In production, contract_context comes
 #   from DynamoDB (PK=TENANT#{tenant_id}, SK=CONFIG#book_context).
-#   In local dev, the legacy local_context.yaml fixture has been removed;
-#   load_local_context() returns an empty string when the file is absent
-#   and build_system_prompt() handles the no-context case gracefully.
+#   In local dev mode there is no fixture file — the local REPL passes
+#   an empty string and build_system_prompt() falls through to a
+#   no-project-context path. The legacy local_context.yaml fixture and
+#   its loader were removed in the Phase B content-strip rebrand.
 # ============================================================
 
 import os
@@ -53,7 +54,7 @@ def build_system_prompt(contract_context: str = "") -> str:
     Args:
         contract_context: Tenant-specific project context.
             - Production: from DynamoDB tenant config
-            - Local dev: from load_local_context()
+            - Local dev: empty string (no fixture file in this mode)
             - Empty string: agent works solely from search results
     """
     date_iso = today_iso()
@@ -104,18 +105,3 @@ Bulgarian dates: DD.MM.YYYY (today is {date_bg})
 {sections['zut_rules'].strip()}
 </zut_rules>
 """
-
-
-def load_local_context() -> str:
-    """
-    Load local development contract context from local_context.yaml.
-
-    Returns the contract_context string for injection into the prompt.
-    Returns empty string if the file is missing (agent works without
-    project context, relying solely on search results).
-    """
-    try:
-        data = _load_yaml("local_context.yaml")
-        return data.get("contract_context", "")
-    except FileNotFoundError:
-        return ""

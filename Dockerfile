@@ -33,9 +33,9 @@ RUN python -m spacy download en_core_web_sm-3.7.1 --direct && \
 RUN python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2', revision='e8f8c211226b894fcb81acc59f3b34ba3efd5f42')"
 
 # Copy application code
-COPY fidic_agent/ ${LAMBDA_TASK_ROOT}/fidic_agent/
+COPY contract_agent/ ${LAMBDA_TASK_ROOT}/contract_agent/
 COPY pyproject.toml ${LAMBDA_TASK_ROOT}/
 RUN pip install --no-cache-dir -e ${LAMBDA_TASK_ROOT}
 
 # Lambda handler
-CMD ["fidic_agent.handler.lambda_handler"]
+CMD ["contract_agent.handler.lambda_handler"]

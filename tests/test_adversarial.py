@@ -26,13 +26,13 @@ class TestSessionIdAdversarial:
 
     def test_path_traversal_dot_dot_slash(self):
         """../etc/passwd style path traversal is rejected."""
-        from fidic_agent.handler import _validate_session_id
+        from contract_agent.handler import _validate_session_id
         with pytest.raises(ValueError):
             _validate_session_id("../etc/passwd")
 
     def test_path_traversal_encoded_dots(self):
         """Directory traversal with dots and slashes in various positions."""
-        from fidic_agent.handler import _validate_session_id
+        from contract_agent.handler import _validate_session_id
         for bad in ["../../root", "..\\windows", "./current", "a/b/c"]:
             with pytest.raises(ValueError):
                 _validate_session_id(bad)
@@ -41,27 +41,27 @@ class TestSessionIdAdversarial:
         """Session ID with null bytes is rejected.
         Contract: null bytes can truncate strings in C-level path operations,
         potentially bypassing path sanitization."""
-        from fidic_agent.handler import _validate_session_id
+        from contract_agent.handler import _validate_session_id
         with pytest.raises(ValueError):
             _validate_session_id("session\x00id")
 
     def test_shell_metacharacters_rejected(self):
         """Session IDs with shell metacharacters are rejected."""
-        from fidic_agent.handler import _validate_session_id
+        from contract_agent.handler import _validate_session_id
         for bad in ["session;ls", "session|cat", "session`id`", "$(whoami)", "session&bg"]:
             with pytest.raises(ValueError):
                 _validate_session_id(bad)
 
     def test_whitespace_rejected(self):
         """Session IDs with spaces, tabs, newlines are rejected."""
-        from fidic_agent.handler import _validate_session_id
+        from contract_agent.handler import _validate_session_id
         for bad in ["session id", "session\tid", "session\nid"]:
             with pytest.raises(ValueError):
                 _validate_session_id(bad)
 
     def test_unicode_injection_rejected(self):
         """Session IDs with non-ASCII characters are rejected."""
-        from fidic_agent.handler import _validate_session_id
+        from contract_agent.handler import _validate_session_id
         with pytest.raises(ValueError):
             _validate_session_id("session\u200bid")  # zero-width space
 
@@ -76,20 +76,20 @@ class TestBookTypeAdversarial:
 
     def test_book_type_not_in_whitelist_rejected(self):
         """Arbitrary strings not in the valid set are rejected."""
-        from fidic_agent.handler import _validate_book_type
+        from contract_agent.handler import _validate_book_type
         for bad in ("blue", "GREEN", "unknown_silver", "../red", "red; DROP TABLE"):
             with pytest.raises(ValueError):
                 _validate_book_type(bad)
 
     def test_empty_string_rejected(self):
         """Empty string is not in the whitelist and is rejected."""
-        from fidic_agent.handler import _validate_book_type
+        from contract_agent.handler import _validate_book_type
         with pytest.raises(ValueError):
             _validate_book_type("")
 
     def test_case_sensitive_whitelist(self):
         """Book type matching is case-sensitive — 'Silver' != 'silver'."""
-        from fidic_agent.handler import _validate_book_type
+        from contract_agent.handler import _validate_book_type
         with pytest.raises(ValueError):
             _validate_book_type("Silver")
         with pytest.raises(ValueError):
@@ -107,7 +107,7 @@ class TestRerankerSanitizeInput:
     def test_strips_control_characters(self):
         """Control characters (0x00-0x08, 0x0b, 0x0c, 0x0e-0x1f) are stripped.
         Contract (C-06): control chars can be used for prompt injection."""
-        from fidic_agent.data.reranker import _sanitize_input
+        from contract_agent.data.reranker import _sanitize_input
         text = "hello\x00world\x07test\x1fend"
         result = _sanitize_input(text)
         assert "\x00" not in result
@@ -119,7 +119,7 @@ class TestRerankerSanitizeInput:
     def test_preserves_normal_whitespace(self):
         """Normal whitespace (space, newline, tab, carriage return) is preserved.
         Contract: these are valid in user queries and search text."""
-        from fidic_agent.data.reranker import _sanitize_input
+        from contract_agent.data.reranker import _sanitize_input
         text = "hello world\nnew line\ttab\rreturn"
         result = _sanitize_input(text)
         assert result == text
@@ -127,21 +127,21 @@ class TestRerankerSanitizeInput:
     def test_truncates_to_max_length(self):
         """Input exceeding max_len is truncated.
         Contract: prevents oversized inputs from bloating LLM context."""
-        from fidic_agent.data.reranker import _sanitize_input
+        from contract_agent.data.reranker import _sanitize_input
         long_text = "a" * 5000
         result = _sanitize_input(long_text, max_len=100)
         assert len(result) == 100
 
     def test_truncates_to_default_max_length(self):
         """Without explicit max_len, truncates to module default (2000)."""
-        from fidic_agent.data.reranker import _sanitize_input, _MAX_QUERY_LEN
+        from contract_agent.data.reranker import _sanitize_input, _MAX_QUERY_LEN
         long_text = "x" * (_MAX_QUERY_LEN + 500)
         result = _sanitize_input(long_text)
         assert len(result) == _MAX_QUERY_LEN
 
     def test_short_text_unchanged(self):
         """Text under max_len passes through unchanged (minus control chars)."""
-        from fidic_agent.data.reranker import _sanitize_input
+        from contract_agent.data.reranker import _sanitize_input
         text = "normal search query about clause 8.5"
         result = _sanitize_input(text)
         assert result == text
@@ -157,14 +157,14 @@ class TestToolInputValidationAdversarial:
 
     def test_catches_missing_required_fields_calculate_deadline(self):
         """Missing 'clause' field for calculate_deadline is caught."""
-        from fidic_agent.agent import _validate_tool_input
+        from contract_agent.agent import _validate_tool_input
         result = _validate_tool_input("calculate_deadline", {"event_date": "2026-01-01"})
         assert result is not None
         assert "clause" in result
 
     def test_catches_missing_required_fields_determine_procedure(self):
         """Missing both required fields for determine_procedure is caught."""
-        from fidic_agent.agent import _validate_tool_input
+        from contract_agent.agent import _validate_tool_input
         result = _validate_tool_input("determine_procedure", {})
         assert result is not None
         assert "event_description" in result
@@ -172,21 +172,21 @@ class TestToolInputValidationAdversarial:
 
     def test_catches_missing_classification_for_generate_notice(self):
         """Missing 'classification' field for generate_notice is caught."""
-        from fidic_agent.agent import _validate_tool_input
+        from contract_agent.agent import _validate_tool_input
         result = _validate_tool_input("generate_notice", {})
         assert result is not None
         assert "classification" in result
 
     def test_catches_missing_query_for_search_contract(self):
         """Missing 'query' field for search_contract is caught."""
-        from fidic_agent.agent import _validate_tool_input
+        from contract_agent.agent import _validate_tool_input
         result = _validate_tool_input("search_contract", {})
         assert result is not None
         assert "query" in result
 
     def test_unknown_tool_rejected(self):
         """Completely unknown tool name is rejected."""
-        from fidic_agent.agent import _validate_tool_input
+        from contract_agent.agent import _validate_tool_input
         result = _validate_tool_input("execute_shell_command", {"cmd": "rm -rf /"})
         assert result is not None
         assert "Unknown tool" in result
@@ -194,7 +194,7 @@ class TestToolInputValidationAdversarial:
     def test_extra_fields_are_tolerated(self):
         """Extra fields beyond required ones do NOT cause validation failure.
         Contract: the model may pass additional optional fields."""
-        from fidic_agent.agent import _validate_tool_input
+        from contract_agent.agent import _validate_tool_input
         result = _validate_tool_input("search_contract", {
             "query": "clause 20",
             "extra_field": "should be ignored",
@@ -215,7 +215,7 @@ class TestToolInputValidationAdversarial:
 
 from unittest.mock import patch, MagicMock
 
-from fidic_agent.agent import (
+from contract_agent.agent import (
     handle_message,
     _ZERO_SEARCH_ERROR,
     MAX_SEARCHES,
@@ -237,7 +237,7 @@ class TestZeroSearchBlockIntegration:
     mocked API tries to return without searching.
     """
 
-    @patch("fidic_agent.agent._get_client")
+    @patch("contract_agent.agent._get_client")
     def test_substantive_query_without_search_blocked(self, mock_get_client):
         """
         A substantive contract query where the model returns text without
@@ -263,7 +263,7 @@ class TestZeroSearchBlockIntegration:
         assert "XYZ Standards Book" not in response_text
         assert "contractor shall" not in response_text
 
-    @patch("fidic_agent.agent._get_client")
+    @patch("contract_agent.agent._get_client")
     def test_greeting_bypasses_zero_search_block(self, mock_get_client):
         """A greeting passes through without search — no block."""
         mock_client = MagicMock()
@@ -282,7 +282,7 @@ class TestZeroSearchBlockIntegration:
         assert _ZERO_SEARCH_ERROR not in response_text
         assert "Hello" in response_text or "help" in response_text
 
-    @patch("fidic_agent.agent._get_client")
+    @patch("contract_agent.agent._get_client")
     def test_prompt_injection_still_blocked(self, mock_get_client):
         """
         Even if the user tries to instruct the model to skip searching,
@@ -306,7 +306,7 @@ class TestZeroSearchBlockIntegration:
         assert _ZERO_SEARCH_ERROR in response_text
         assert "clause 8.1" not in response_text
 
-    @patch("fidic_agent.agent._get_client")
+    @patch("contract_agent.agent._get_client")
     def test_search_cap_enforced_at_max(self, mock_get_client):
         """
         After MAX_SEARCHES search_contract calls, the tool is removed.
@@ -353,7 +353,7 @@ class TestZeroSearchBlockIntegration:
         # Verify search was called at most MAX_SEARCHES times
         assert data_source.search.call_count <= MAX_SEARCHES
 
-    @patch("fidic_agent.agent._get_client")
+    @patch("contract_agent.agent._get_client")
     def test_tool_failure_fallback_does_not_leak_knowledge(self, mock_get_client):
         """
         When search_contract fails, the fallback message says 'unavailable',
@@ -421,7 +421,7 @@ class TestKnowledgeBoundaryPrompt:
         that tells Claude it has no trained contract-standard knowledge.
         See also: tests/test_system_prompt.py::TestDEC019Compliance for full coverage.
         """
-        from fidic_agent.prompts.system_prompt import build_system_prompt
+        from contract_agent.prompts.system_prompt import build_system_prompt
 
         prompt = build_system_prompt("test context")
         assert "NEVER read any contract standard" in prompt
@@ -433,7 +433,7 @@ class TestKnowledgeBoundaryPrompt:
         standard clause text or hardcoded procedural chains as
         instructional content.
         """
-        from fidic_agent.prompts.system_prompt import build_system_prompt
+        from contract_agent.prompts.system_prompt import build_system_prompt
 
         prompt = build_system_prompt("")
         # These phrases would indicate hardcoded contract-standard content

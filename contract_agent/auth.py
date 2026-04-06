@@ -6,7 +6,7 @@ Extracts tenant_id (custom claim) and role (cognito:groups).
 Returns IAM policy document with context for downstream Lambdas.
 
 Deployment: zip package (NOT container). No VPC. 256MB / 10s.
-Handler string for Terraform: fidic_agent.auth.handler
+Handler string for Terraform: contract_agent.auth.handler
 
 Ref: Whitepaper Section 4.3, Phase 2 Lambda #4.
 """
@@ -22,7 +22,7 @@ import jwt  # PyJWT
 
 logger = logging.getLogger(__name__)
 
-# ---- Environment variables (set by Terraform, NOT from fidic_agent.config) ----
+# ---- Environment variables (set by Terraform, NOT from contract_agent.config) ----
 # This module is a separate deployment unit. It must work standalone.
 _COGNITO_USER_POOL_ID = os.environ.get("COGNITO_USER_POOL_ID", "")
 _COGNITO_CLIENT_ID = os.environ.get("COGNITO_CLIENT_ID", "")

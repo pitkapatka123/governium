@@ -1,5 +1,5 @@
 """
-Tests for fidic_agent/data/pii.py — PII detection & pseudonymization.
+Tests for contract_agent/data/pii.py — PII detection & pseudonymization.
 
 Run from project root:
     python -m pytest tests/test_pii.py -v
@@ -23,7 +23,7 @@ import os
 
 import pytest
 
-from fidic_agent.data.pii import (
+from contract_agent.data.pii import (
     detect_pii,
     pseudonymize,
     detect_language,
@@ -83,7 +83,7 @@ class TestDetectPiiRegex:
         Contract: Bulgarian УНИК numbers are PII per GDPR and must be
         detected regardless of spaCy availability."""
         # Disable spaCy to test regex in isolation
-        monkeypatch.setattr("fidic_agent.data.pii._get_model", lambda lang="en": None)
+        monkeypatch.setattr("contract_agent.data.pii._get_model", lambda lang="en": None)
         text = "Лицето с УНИК 9201158432 е подписало договора."
         entities = detect_pii(text, lang="bg")
         unik_ents = [e for e in entities if e["label"] == "UNIK"]
@@ -94,7 +94,7 @@ class TestDetectPiiRegex:
         """Phone regex should detect Bulgarian phone numbers (+359 or 0-prefix).
         Contract: phone numbers are PII per GDPR. Bulgarian format starts
         with +359 or 0 followed by operator digits."""
-        monkeypatch.setattr("fidic_agent.data.pii._get_model", lambda lang="en": None)
+        monkeypatch.setattr("contract_agent.data.pii._get_model", lambda lang="en": None)
         text = "Телефон за контакт: +359 888 123 456 и 0888 765 432."
         entities = detect_pii(text, lang="bg")
         phone_ents = [e for e in entities if e["label"] == "PHONE"]
@@ -103,7 +103,7 @@ class TestDetectPiiRegex:
     def test_detect_email_addresses(self, monkeypatch):
         """Email regex should detect standard email addresses.
         Contract: email addresses are PII per GDPR Art.4."""
-        monkeypatch.setattr("fidic_agent.data.pii._get_model", lambda lang="en": None)
+        monkeypatch.setattr("contract_agent.data.pii._get_model", lambda lang="en": None)
         text = "Send the notice to engineer@governium.bg and pm@example-project.com."
         entities = detect_pii(text, lang="en")
         email_ents = [e for e in entities if e["label"] == "EMAIL"]
@@ -116,7 +116,7 @@ class TestDetectPiiRegex:
         """Overlapping entities should be deduplicated, keeping the longest.
         Contract: when regex and spaCy both detect the same span, we keep
         only the longest match to avoid double-pseudonymization."""
-        monkeypatch.setattr("fidic_agent.data.pii._get_model", lambda lang="en": None)
+        monkeypatch.setattr("contract_agent.data.pii._get_model", lambda lang="en": None)
         # Construct text where a 10-digit number inside a phone number could
         # match both UNIK and PHONE patterns. The phone pattern should span
         # wider if the prefix is included.

@@ -1,5 +1,5 @@
 """
-Tests for fidic_agent/tools/orchestrator.py — event classifier handoff.
+Tests for contract_agent/tools/orchestrator.py — event classifier handoff.
 
 Run from project root:
     python -m pytest tests/test_orchestrator.py -v
@@ -19,8 +19,8 @@ from unittest.mock import patch, MagicMock
 
 import pytest
 
-from fidic_agent.tools import orchestrator
-from fidic_agent.tools.orchestrator import determine_procedure
+from contract_agent.tools import orchestrator
+from contract_agent.tools.orchestrator import determine_procedure
 
 
 # =============================================================
@@ -82,7 +82,7 @@ class TestHardcodedChainMappingRemoved:
         trigger_clauses, assess_clauses. These fields existed before the
         content-strip rebrand and must not come back without explicit
         ADR reopening."""
-        with patch("fidic_agent.tools.orchestrator._get_client") as mock_client:
+        with patch("contract_agent.tools.orchestrator._get_client") as mock_client:
             mock_client.return_value.messages.create.return_value = _mock_classifier_response(
                 ["exceptional_event"],
                 "Flood matches exceptional_event per contract excerpt.",
@@ -114,7 +114,7 @@ class TestSuccessfulClassification:
     def test_classified_shape(self, populated_data_source):
         """Successful classification returns status=classified with the
         expected fields."""
-        with patch("fidic_agent.tools.orchestrator._get_client") as mock_client:
+        with patch("contract_agent.tools.orchestrator._get_client") as mock_client:
             mock_client.return_value.messages.create.return_value = _mock_classifier_response(
                 ["exceptional_event", "variation_order"],
                 "Flood plus employer variation order.",
@@ -138,7 +138,7 @@ class TestSuccessfulClassification:
         """When no HIGH/MEDIUM search results exist, contract_context_used
         is False and the classification still proceeds (on the event
         description alone)."""
-        with patch("fidic_agent.tools.orchestrator._get_client") as mock_client:
+        with patch("contract_agent.tools.orchestrator._get_client") as mock_client:
             mock_client.return_value.messages.create.return_value = _mock_classifier_response(
                 ["payment_overdue"],
                 "Invoice overdue per user description.",
@@ -167,7 +167,7 @@ class TestUnclassified:
         """When the classifier returns an empty event_types list, the
         output status is 'unclassified' and the instruction still tells
         the agent to use search_contract."""
-        with patch("fidic_agent.tools.orchestrator._get_client") as mock_client:
+        with patch("contract_agent.tools.orchestrator._get_client") as mock_client:
             mock_client.return_value.messages.create.return_value = _mock_classifier_response(
                 [],
                 "Could not map event to a known type.",
@@ -198,7 +198,7 @@ class TestClassificationFailure:
         returns a structured fallback with status='classification_failed'
         and an instruction telling the agent to use search_contract
         directly. No exception is propagated."""
-        with patch("fidic_agent.tools.orchestrator._get_client") as mock_client:
+        with patch("contract_agent.tools.orchestrator._get_client") as mock_client:
             mock_client.return_value.messages.create.side_effect = Exception("API down")
             raw = determine_procedure(
                 "contractor hit by truck",
