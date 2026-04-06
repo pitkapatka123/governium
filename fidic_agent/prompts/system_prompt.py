@@ -12,12 +12,9 @@
 #   Multi-tenant. Each tenant has a different project (different parties,
 #   thresholds, contract type). In production, contract_context comes
 #   from DynamoDB (PK=TENANT#{tenant_id}, SK=CONFIG#book_context).
-#   In local dev, it comes from local_context.yaml.
-#
-# WHY local_context.yaml exists:
-#   Developers need project context to test the agent locally, but that
-#   context must NOT be baked into the system prompt (multi-tenant
-#   violation). local_context.yaml provides it for dev mode only.
+#   In local dev, the legacy local_context.yaml fixture has been removed;
+#   load_local_context() returns an empty string when the file is absent
+#   and build_system_prompt() handles the no-context case gracefully.
 # ============================================================
 
 import os

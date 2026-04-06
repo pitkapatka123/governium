@@ -4,7 +4,7 @@ from ..config import CLASSIFIER_MODEL, get_anthropic_client
 
 logger = logging.getLogger(__name__)
 
-_CLASSIFICATION_BASE = """You are a FIDIC event classifier for a construction project.{context}
+_CLASSIFICATION_BASE = """You are a contract event classifier for a construction project.{context}
 
 Given an event description AND relevant contract excerpts found in the project documents, classify the event into one or more event types.
 
@@ -18,8 +18,9 @@ Available event types:
 - suspension_by_employer: Employer ordered work to stop
 
 IMPORTANT: Use the contract excerpts to identify specific thresholds, deadlines, and conditions
-that apply to this event. If the contract specifies a different threshold than standard FIDIC
-(e.g., 40 days instead of 28), note this in your reasoning.
+that apply to this event. The excerpts come from the client's actual ingested contract — rely
+on them, not on generic knowledge of construction contract standards. If an excerpt specifies
+a threshold (e.g., 40 days instead of 28), note it in your reasoning and cite the excerpt.
 
 Respond with ONLY a JSON object:
 {"event_types": ["type1"], "reasoning": "one sentence including any contract-specific thresholds found"}
@@ -137,7 +138,7 @@ RELEVANT CONTRACT EXCERPTS:
             "event_type": "unclassified",
             "triggers": [],
             "reasoning": reasoning,
-            "message": "Event does not match any standard FIDIC procedural chain.",
+            "message": "Event does not match any procedural chain derived from the ingested contract.",
             "event_date": event_date
         })
 

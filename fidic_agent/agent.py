@@ -24,8 +24,9 @@ API_TIMEOUT = 120.0  # seconds — Anthropic API call timeout (H-03)
 # WHY code-level, not prompt-level: the system prompt already ASKS
 # Claude to search 4 times, but Claude the model decides whether to
 # call tools. It can — and does — skip searching when it has enough
-# FIDIC knowledge in its training data. A prompt instruction is a
-# suggestion; Python code is a wall. The model cannot override this.
+# contract-standard knowledge in its training data. A prompt
+# instruction is a suggestion; Python code is a wall. The model
+# cannot override this.
 #
 # WHY the greeting exemption is deliberately narrow: false positives
 # (blocking a casual message) cost the user a rephrase. False negatives
@@ -40,7 +41,7 @@ _KEYWORDS_EN = frozenset([
     "claim", "notice", "clause", "sub-clause", "deadline", "extension",
     "time", "cost", "delay", "variation", "payment", "dispute",
     "termination", "force majeure", "employer", "contractor", "engineer",
-    "fidic", "contract", "right", "obligation", "entitlement", "damages",
+    "contract", "right", "obligation", "entitlement", "damages",
     "penalty", "liquidated", "indemnity", "warranty", "defect", "retention",
     "bond", "guarantee", "insurance", "subcontract", "design", "drawing",
     "specification", "eot", "dab", "daab",
@@ -50,7 +51,7 @@ _KEYWORDS_BG = frozenset([
     "претенция", "уведомление", "клауза", "подклауза", "срок",
     "удължаване", "време", "разход", "забавяне", "вариация", "плащане",
     "спор", "прекратяване", "форсмажор", "работодател", "изпълнител",
-    "инженер", "фидик", "договор", "право", "задължение", "щети",
+    "инженер", "договор", "право", "задължение", "щети",
     "неустойка", "гаранция", "дефект", "застраховка", "подизпълнител",
     "проект", "чертеж", "спецификация",
 ])
@@ -75,7 +76,7 @@ def _get_client():
 TOOL_DEFINITIONS = [
     {
         "name": "determine_procedure",
-        "description": "Analyze event and determine which FIDIC procedural chains apply. Use ONLY for EVENT type queries — when something happened that requires contractual action (not for information questions).",
+        "description": "Analyze an event and determine which procedural chains from the client's ingested contract apply. Use ONLY for EVENT type queries — when something happened that requires contractual action (not for information questions).",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -87,19 +88,19 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "calculate_deadline",
-        "description": "Calculate exact deadline date and days remaining for a FIDIC notice.",
+        "description": "Calculate exact deadline date and days remaining for a contractual notice, based on deadline data extracted from the client's ingested contract.",
         "input_schema": {
             "type": "object",
             "properties": {
                 "event_date": {"type": "string", "description": "Event date YYYY-MM-DD."},
-                "clause": {"type": "string", "description": "FIDIC sub-clause number."}
+                "clause": {"type": "string", "description": "Sub-clause number as written in the client's contract."}
             },
             "required": ["event_date", "clause"]
         }
     },
     {
         "name": "generate_notice",
-        "description": "Generate bilingual FIDIC notice. Pass full classification as JSON string.",
+        "description": "Generate a bilingual contractual notice draft using information from the client's ingested contract. Pass the full classification as a JSON string.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -602,12 +603,13 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
     # even once, and the query is NOT a greeting, BLOCK the response.
     # The model's output is discarded. The user gets a bilingual error.
     #
-    # WHY: Claude has extensive FIDIC knowledge in its training data.
-    # It produces confident, detailed, potentially WRONG advice based
-    # on standard FIDIC rather than the client's actual contract
-    # (which may have Particular Conditions amending clause deadlines,
-    # thresholds, or procedures). ADR #6 says ZERO hardcoded FIDIC
-    # content — using training knowledge is the same violation.
+    # WHY: Claude has extensive contract-standard knowledge in its
+    # training data. It produces confident, detailed, potentially
+    # WRONG advice based on general training knowledge rather than
+    # the client's actual contract (which may have Particular
+    # Conditions amending clause deadlines, thresholds, or procedures).
+    # ADR #6 says ZERO hardcoded contract-standard content — using
+    # training knowledge is the same violation.
     # ============================================================
     if search_count == 0 and not _is_greeting(user_message):
         logger.warning(

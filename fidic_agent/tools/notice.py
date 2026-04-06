@@ -7,13 +7,15 @@ logger = logging.getLogger(__name__)
 
 def generate_notice(classification_json: str) -> str:
     """
-    Generate bilingual FIDIC notice from classification data.
+    Generate a bilingual contractual notice draft from classification data.
 
-    All project-specific details (project name, contractor, location) come
-    from the classification_json — populated by the model from search results.
-    If any field is missing, a placeholder is used (multi-tenant safe).
+    All project-specific details (project name, contractor, location,
+    contract standard) come from the classification_json — populated by
+    the model from search results over the client's ingested contract.
+    If any field is missing, a generic placeholder is used (multi-tenant
+    safe; no brand-specific defaults).
 
-    Ref: ADR #6 — zero hardcoded FIDIC content.
+    Ref: ADR #6 — zero hardcoded contract-standard content.
     Ref: Whitepaper Phase 5 — parameterize system prompt / notice templates.
     """
     try:
@@ -43,8 +45,12 @@ def generate_notice(classification_json: str) -> str:
     location_bg = data.get("location_bg", "[Местоположение съгласно Договорните данни]")
     contract_desc = data.get("contract_description", "[Contract Description per Contract Data]")
     contract_desc_bg = data.get("contract_description_bg", "[Описание на договора съгласно Договорните данни]")
-    contract_type = data.get("contract_type", "FIDIC Conditions of Contract")
-    contract_type_bg = data.get("contract_type_bg", "Условия на договора по ФИДИК")
+    # Contract standard (e.g. "Red Book 1999", "MDB 2010", or whatever the
+    # ingested contract identifies itself as). Must come from the model's
+    # classification output, which must in turn come from search_contract
+    # results. No brand-specific default here.
+    contract_type = data.get("contract_type", "[Contract Standard per Contract Data]")
+    contract_type_bg = data.get("contract_type_bg", "[Договорен стандарт съгласно Договорните данни]")
 
     today = datetime.now().date().isoformat()
     today_bg = datetime.now().date().strftime("%d.%m.%Y")
