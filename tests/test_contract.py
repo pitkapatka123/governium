@@ -5,14 +5,14 @@ Run from project root:
     python -m pytest tests/test_contract.py -v
 
 What these tests verify:
-    - ContractSource with no vector store falls back to hardcoded
+    - ContractSource with no vector store returns empty results (fail-closed)
     - ContractSource search returns results sorted by distance
     - ContractSource._distance_to_confidence thresholds correct
     - ContractSource._build_where_filter returns None when no filters
     - ContractSource._build_where_filter returns book_type filter
     - ContractSource with tenant_id uses tenant-scoped collection names
-    - ContractSource get_deadline delegates to hardcoded fallback
-    - ContractSource get_chain delegates to hardcoded fallback
+    - ContractSource.get_deadline returns None (no hardcoded fallback)
+    - ContractSource.get_chain returns None (no hardcoded fallback)
 """
 
 import json
@@ -21,7 +21,6 @@ import os
 import pytest
 
 from fidic_agent.data.contract import ContractSource
-from fidic_agent.data.hardcoded import HardcodedSource
 
 
 # =============================================================
@@ -40,7 +39,7 @@ def empty_vector_path(tmp_path):
 @pytest.fixture
 def populated_vector_path(tmp_path, monkeypatch):
     """A temporary ChromaDB store with a small test collection.
-    Contains 4 chunks simulating FIDIC contract clauses.
+    Contains 4 generic contract-clause chunks.
     Monkeypatches get_embedding_function so ContractSource uses
     ChromaDB's default embedding (matching fixture creation)."""
     import chromadb
@@ -53,8 +52,8 @@ def populated_vector_path(tmp_path, monkeypatch):
 
     client = chromadb.PersistentClient(path=str(vdir))
     collection = client.get_or_create_collection(
-        name="fidic_documents",
-        metadata={"description": "Test FIDIC documents"},
+        name="contract_documents",
+        metadata={"description": "Test contract documents"},
     )
 
     # Insert 4 test chunks with known content
@@ -71,16 +70,16 @@ def populated_vector_path(tmp_path, monkeypatch):
             "The Employer shall pay to the Contractor the amount certified by the Engineer.",
         ],
         metadatas=[
-            {"source": "silver_book.pdf", "heading": "8.5 Extension of Time",
+            {"source": "book_a.pdf", "heading": "8.5 Extension of Time",
              "doc_type": "prose", "pages": "[1,2]", "book_type": "silver",
              "document_type": "CONTRACT", "sensitivity_level": 0},
-            {"source": "silver_book.pdf", "heading": "20.2.1 Notice of Claim",
+            {"source": "book_a.pdf", "heading": "20.2.1 Notice of Claim",
              "doc_type": "prose", "pages": "[5]", "book_type": "silver",
              "document_type": "CONTRACT", "sensitivity_level": 0},
-            {"source": "silver_book.pdf", "heading": "18.2 Exceptional Events",
+            {"source": "book_a.pdf", "heading": "18.2 Exceptional Events",
              "doc_type": "prose", "pages": "[8]", "book_type": "silver",
              "document_type": "CONTRACT", "sensitivity_level": 0},
-            {"source": "red_book.pdf", "heading": "14.7 Payment",
+            {"source": "book_b.pdf", "heading": "14.7 Payment",
              "doc_type": "prose", "pages": "[12]", "book_type": "red",
              "document_type": "CONTRACT", "sensitivity_level": 0},
         ],
@@ -134,41 +133,42 @@ def tenant_vector_path(tmp_path, monkeypatch):
 
 
 # =============================================================
-# Fallback to HardcodedSource
+# Fail-closed behavior (no hardcoded fallback)
 # =============================================================
 
 
-class TestFallbackBehavior:
-    """Tests for fallback when no vector store is available."""
+class TestFailClosed:
+    """Tests for fail-closed behavior when no vector store / no results.
 
-    def test_no_vector_store_falls_back_to_hardcoded(self, tmp_path):
-        """ContractSource with a nonexistent vector_store_path should fall
-        back to HardcodedSource for all operations.
-        Contract: local dev without ingested documents must still work.
-        The hardcoded FIDIC deadlines and chains are the Phase 1 baseline."""
+    Contract (DEC-019, ADR #6): there is NO hardcoded contract-standard
+    fallback. If the client has not ingested documents or the search
+    returns no matches, the agent must return an empty result and let
+    the caller (agent loop, deadline tool, external-search escalation)
+    decide what to do. No hardcoded clauses, deadlines, or procedural
+    chains are ever served.
+    """
+
+    def test_no_vector_store_returns_empty(self, tmp_path):
+        """ContractSource with a nonexistent vector_store_path must return
+        empty results. No hardcoded fallback."""
         nonexistent = str(tmp_path / "does_not_exist")
         source = ContractSource(vector_store_path=nonexistent)
-        # No collections loaded — falls back
         assert source.collections == []
-        # search delegates to HardcodedSource.search() which returns []
         results = source.search("extension of time", top_k=3)
-        assert isinstance(results, list)
-        # get_deadline still works via fallback
-        deadline = source.get_deadline("8.5")
-        assert deadline is not None
-        assert deadline["days"] == 28
+        assert results == []
+        # get_deadline is fail-closed: returns None so calculate_deadline
+        # surfaces a clear "clause not found" to the caller.
+        assert source.get_deadline("8.5") is None
+        assert source.get_chain("exceptional_event") is None
 
-    def test_empty_vector_store_falls_back(self, empty_vector_path, monkeypatch):
-        """ContractSource with an empty ChromaDB directory should fall
-        back to HardcodedSource.
-        Contract: newly provisioned tenant has no documents yet."""
-        # Patch to avoid loading sentence-transformer for an empty store
+    def test_empty_vector_store_returns_empty(self, empty_vector_path, monkeypatch):
+        """ContractSource with an empty ChromaDB directory must return
+        empty results (no collections loaded, no fallback)."""
         monkeypatch.setattr("fidic_agent.data.contract.get_embedding_function", lambda: None)
         source = ContractSource(vector_store_path=empty_vector_path)
         assert source.collections == []
-        # search delegates to HardcodedSource.search() which returns []
         results = source.search("claim notice", top_k=3)
-        assert isinstance(results, list)
+        assert results == []
 
 
 # =============================================================
@@ -261,7 +261,7 @@ class TestBuildWhereFilter:
     def test_book_type_filter(self, tmp_path):
         """book_type_filter should produce a where clause with book_type.
         Contract (ADR #12): book_type filtering allows queries scoped to
-        a specific FIDIC book edition (red, yellow, silver, etc.)."""
+        a specific book edition (red, yellow, silver, etc.)."""
         nonexistent = str(tmp_path / "nope")
         source = ContractSource(
             vector_store_path=nonexistent,
@@ -282,7 +282,7 @@ class TestTenantScoping:
 
     def test_tenant_id_uses_scoped_collections(self, tenant_vector_path):
         """ContractSource with tenant_id should load tenant_{id}_level_{n}
-        collections instead of the legacy 'fidic_documents'.
+        collections instead of the legacy 'contract_documents'.
         Contract (ADR #12): tenant isolation — each tenant's documents
         live in separate collections."""
         source = ContractSource(
@@ -309,32 +309,27 @@ class TestTenantScoping:
 
 
 # =============================================================
-# Delegation to HardcodedSource
+# Fail-closed deadline and chain lookups
 # =============================================================
 
 
-class TestDelegation:
-    """Tests for get_deadline and get_chain delegation."""
+class TestDeadlineAndChainFailClosed:
+    """Tests that get_deadline and get_chain return None (no fallback)."""
 
-    def test_get_deadline_delegates_to_hardcoded(self, tmp_path):
-        """get_deadline should delegate to HardcodedSource.
-        Contract: Phase 1 hardcoded deadlines are authoritative.
-        Phase 5 will implement contract-backed extraction."""
+    def test_get_deadline_returns_none(self, tmp_path):
+        """get_deadline must return None — no hardcoded deadline table.
+        Contract (DEC-019): deadlines come from the client's ingested
+        contract via search_contract, not from a hardcoded list."""
         nonexistent = str(tmp_path / "nope")
         source = ContractSource(vector_store_path=nonexistent)
-        deadline = source.get_deadline("8.5")
-        expected = HardcodedSource().get_deadline("8.5")
-        assert deadline == expected
-        assert deadline["days"] == 28
+        assert source.get_deadline("8.5") is None
+        assert source.get_deadline("any-clause") is None
 
-    def test_get_chain_delegates_to_hardcoded(self, tmp_path):
-        """get_chain should delegate to HardcodedSource.
-        Contract: procedural chains are hardcoded Phase 1 data.
-        Contract text is attached for reference, but the chain
-        structure comes from the authoritative hardcoded source."""
+    def test_get_chain_returns_none(self, tmp_path):
+        """get_chain must return None — no hardcoded procedural chains.
+        Contract (DEC-019): procedural sequences are derived from the
+        client's contract, not from a hardcoded lookup."""
         nonexistent = str(tmp_path / "nope")
         source = ContractSource(vector_store_path=nonexistent)
-        chain = source.get_chain("exceptional_event")
-        expected = HardcodedSource().get_chain("exceptional_event")
-        assert chain == expected
-        assert "18.2" in chain["triggers"]
+        assert source.get_chain("exceptional_event") is None
+        assert source.get_chain("any-event") is None

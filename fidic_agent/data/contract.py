@@ -2,7 +2,6 @@ import json
 import logging
 
 from .source import DataSource
-from .hardcoded import HardcodedSource
 from . import get_embedding_function
 
 logger = logging.getLogger(__name__)
@@ -15,9 +14,12 @@ class ContractSource(DataSource):
     Supports tenant-scoped, multi-level collections with metadata filtering:
       - Collection naming: tenant_{id}_level_{n} (7 per tenant, levels 0-6)
       - Metadata filtering: book_type, document_type at query time (ADR #12)
-      - Backward compat: no tenant_id = single 'fidic_documents' collection (local dev)
+      - Backward compat: no tenant_id = single 'contract_documents' collection (local dev)
 
-    Falls back to HardcodedSource when no documents are loaded.
+    Fails CLOSED when no documents are loaded or no results match. There is no
+    hardcoded fallback for contract content — the agent is required to work
+    solely from the client's ingested documents (or, when appropriate, from
+    the external case-law search layer).
     """
 
     def __init__(self, vector_store_path: str = None, tenant_id: str = None,
@@ -33,7 +35,6 @@ class ContractSource(DataSource):
                 Values: red, yellow, silver, gold, mdb, white (ADR #12).
         """
         import os
-        self.fallback = HardcodedSource()
         self.collections = []
         self.tenant_id = tenant_id
         self.book_type_filter = book_type_filter
@@ -46,7 +47,7 @@ class ContractSource(DataSource):
             vector_store_path = EFS_MOUNT_PATH
 
         if not os.path.exists(vector_store_path):
-            logger.info("No vector store directory at %s, using hardcoded fallback", vector_store_path)
+            logger.info("No vector store directory at %s — ContractSource will return empty results", vector_store_path)
             return
 
         try:
@@ -79,7 +80,7 @@ class ContractSource(DataSource):
     def _load_legacy_collection(self, client, embedding_fn):
         """Load single-collection mode for local dev backward compat."""
         try:
-            col = client.get_collection("fidic_documents", embedding_function=embedding_fn)
+            col = client.get_collection("contract_documents", embedding_function=embedding_fn)
             if col.count() > 0:
                 self.collections.append(col)
             logger.info("Loaded legacy vector store: %d chunks", col.count())
@@ -100,9 +101,12 @@ class ContractSource(DataSource):
           NONE   > 0.80  — irrelevant, say so
         """
         if not self.collections:
-            logger.warning("No collections loaded — falling back to hardcoded data. "
-                           "Results may not reflect the client's actual contract.")
-            return self.fallback.search(query, top_k)
+            # Fail closed: no hardcoded fallback. The agent is expected to
+            # notice the empty result and either ask the user to ingest
+            # documents or (when appropriate) escalate to external case-law
+            # search. DEC-019: no reselling of copyrighted contract content.
+            logger.warning("No collections loaded — returning empty results (fail-closed)")
+            return []
 
         all_chunks = []
 
@@ -150,8 +154,11 @@ class ContractSource(DataSource):
                 continue
 
         if not all_chunks:
-            logger.warning("ChromaDB returned no results — falling back to hardcoded data.")
-            return self.fallback.search(query, top_k)
+            # Fail closed: ChromaDB had collections but none returned results
+            # for this query. Return empty so the agent can report "not found"
+            # or escalate to external case-law search.
+            logger.info("ChromaDB returned no results for query — returning empty (fail-closed)")
+            return []
 
         # Sort by distance (best matches first), take top_k
         all_chunks.sort(key=lambda c: c.get("distance", 999))
@@ -218,14 +225,21 @@ class ContractSource(DataSource):
     def get_deadline(self, clause: str) -> dict:
         """
         Get deadline for a clause.
-        Phase 1 fallback — hardcoded. Phase 5 will implement
-        contract-backed extraction via search results.
+
+        Fail-closed: there is no hardcoded deadline table. The agent is
+        expected to extract deadlines from the client's ingested contract
+        via search_contract, or to report that the clause is not found.
+        Returns None so calculate_deadline() surfaces a clear "not found".
         """
-        return self.fallback.get_deadline(clause)
+        return None
 
     def get_chain(self, event_type: str) -> dict:
         """
-        Get procedural chain. Hardcoded chains are authoritative,
-        but contract text is attached for reference.
+        Get procedural chain.
+
+        Fail-closed: there is no hardcoded chain table. The agent is
+        expected to derive the procedural sequence from the client's
+        ingested contract text, or to report that the event cannot be
+        classified.
         """
-        return self.fallback.get_chain(event_type)
+        return None

@@ -1,9 +1,9 @@
 """
-Document ingestion pipeline for FIDIC Agent.
+Document ingestion pipeline for the Governium contract agent.
 Extracts text from PDFs and DOCX files, chunks intelligently, stores in ChromaDB.
 
 Handles two document types:
-  Type A — Prose (contracts, technical descriptions, FIDIC clauses)
+  Type A — Prose (contracts, technical descriptions, contract clauses)
            Split on section/clause boundaries with overlap.
   Type B — Tabular (BOMs, quantity surveys)
            Keep table sections together with context headers.
@@ -258,7 +258,7 @@ def extract_doc_text(filepath: str) -> list[dict]:
 
 # Patterns that indicate prose with numbered sections
 SECTION_PATTERNS = [
-    # FIDIC clauses: "1.1", "20.2.1", "Sub-clause 18.2"
+    # Clause numbers, e.g. "1.1", "20.2.1", "Sub-clause 18.2"
     r'(?:Sub-[Cc]lause\s+)?\d{1,2}\.\d{1,2}(?:\.\d{1,2})?',
     # Bulgarian numbered sections: "1.", "8.1.", "13.3."
     r'^\d{1,2}\.\d{0,2}\.?\s+[А-ЯA-Z]',
@@ -656,7 +656,7 @@ def store_in_chromadb(chunks: list[dict], source_file: str,
 
     Collection naming (ADR #12):
       - tenant_{id}_level_{n}: multi-tenant mode
-      - fidic_documents: legacy single-collection mode (local dev, no tenant_id)
+      - contract_documents: legacy single-collection mode (local dev, no tenant_id)
 
     ingestion_meta fields (v1.1):
       book_type, document_type, edition_year, design_part,
@@ -681,11 +681,11 @@ def store_in_chromadb(chunks: list[dict], source_file: str,
     if tenant_id:
         collection_name = f"tenant_{tenant_id}_level_{sensitivity_level}"
     else:
-        collection_name = "fidic_documents"
+        collection_name = "contract_documents"
 
     collection = client.get_or_create_collection(
         name=collection_name,
-        metadata={"description": "FIDIC contract and engineering documents"},
+        metadata={"description": "Contract and engineering documents"},
         embedding_function=embedding_fn
     )
 
@@ -991,7 +991,7 @@ def main():
         vector_store_path = args[0]
 
     print(f"\n{'='*60}")
-    print(f"FIDIC Document Ingestion Pipeline")
+    print(f"Governium Document Ingestion Pipeline")
     print(f"{'='*60}")
     print(f"Target: {target}")
     print()

@@ -1,5 +1,5 @@
 class DataSource:
-    """Abstract interface for FIDIC data. All tools use this."""
+    """Abstract interface for contract data. All tools use this."""
 
     def search(self, query: str, top_k: int = 5) -> list:
         """Semantic search — returns relevant document chunks."""
