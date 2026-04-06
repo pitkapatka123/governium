@@ -10,11 +10,11 @@ next via ``search_contract``.
 WHY NO MORE CHAIN MAPPING:
     An earlier version of this module called ``data_source.get_chain()``
     to look up procedural chains (trigger clauses, deadlines) for each
-    classified event type. Those chains used to come from
-    ``fidic_agent/data/hardcoded.py`` which was a verbatim copy of Silver
-    Book clause data — a copyright exposure. That file has been deleted
-    (ADR #6, DEC-019) and ``ContractSource.get_chain()`` now returns
-    ``None`` as a fail-closed placeholder.
+    classified event type. Those chains used to come from a hardcoded
+    deadlines/chains table that reproduced proprietary contract-standard
+    clause data verbatim — a copyright exposure. That file has been
+    deleted (ADR #6, DEC-019) and ``ContractSource.get_chain()`` now
+    returns ``None`` as a fail-closed placeholder.
 
     Rather than silently returning empty ``matched_events`` / empty
     ``execution_plan`` (which confused the model), the orchestrator now
@@ -136,9 +136,9 @@ def determine_procedure(event_description: str, event_date: str, data_source,
         }
 
     There is no execution_plan, no matched_events, no trigger_clauses —
-    those used to come from hardcoded Silver Book data (deleted per ADR
-    #6 / DEC-019) and must now be derived from the client's ingested
-    contract via search_contract on the caller side.
+    those used to come from a hardcoded contract-standard chain table
+    (deleted per ADR #6 / DEC-019) and must now be derived from the
+    client's ingested contract via search_contract on the caller side.
     """
     # Step 0: Search contracts for relevant context BEFORE classifying
     contract_context = _search_contract_context(event_description, data_source)
