@@ -14,8 +14,9 @@
 #   from DynamoDB (PK=TENANT#{tenant_id}, SK=CONFIG#book_context).
 #   In local dev mode there is no fixture file — the local REPL passes
 #   an empty string and build_system_prompt() falls through to a
-#   no-project-context path. The legacy local_context.yaml fixture and
-#   its loader were removed in the Phase B content-strip rebrand.
+#   no-project-context path. The legacy local_context.yaml fixture was
+#   deleted in Phase A (commit 7114cb8); the load_local_context() wrapper
+#   that read it was removed in Phase B (commit f02a6b8).
 # ============================================================
 
 import os

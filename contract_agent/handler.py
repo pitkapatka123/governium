@@ -150,9 +150,11 @@ def lambda_handler(event, context):
         )
     else:
         messages = store.load_session(session_id)
-        # Local dev mode has no fixture file (legacy local_context.yaml was
-        # removed in Phase B). The agent runs with empty contract_context
-        # and falls back to the no-project-context path in build_system_prompt.
+        # Local dev mode has no fixture file. The legacy local_context.yaml
+        # fixture was deleted in Phase A (commit 7114cb8); the
+        # load_local_context() wrapper that read it was removed in Phase B
+        # (commit f02a6b8). The agent runs with empty contract_context and
+        # falls back to the no-project-context path in build_system_prompt.
         contract_context = ""
         # M-03: pass book_type in local mode too
         data_source = ContractSource(book_type_filter=book_type)

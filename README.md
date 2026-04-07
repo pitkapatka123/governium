@@ -98,7 +98,7 @@ pytest tests/ -v
 1. Create a feature branch from `dev`: `git checkout -b feature/your-feature dev`
 2. Make changes, commit (Gitleaks runs on every commit)
 3. Push and open a PR to `dev`
-4. CI pipeline runs: Gitleaks → Bandit → pip-audit → pip-licenses → Tests
+4. CI pipeline runs: Gitleaks → SonarCloud → Snyk (Python + Node) → pip-licenses → Tests
 5. All checks must pass before merge
 
 ### Branch Strategy
@@ -113,9 +113,9 @@ pytest tests/ -v
 
 - **Secrets:** Managed via AWS Secrets Manager in production. Local dev uses `.env` (gitignored).
 - **Secret scanning:** Gitleaks pre-commit hook + CI pipeline scan on every PR.
-- **SAST:** Bandit scans Python code for security issues on every PR.
-- **Dependencies:** pip-audit checks for known CVEs on every PR.
-- **Licenses:** pip-licenses generates SBOM and blocks GPL/AGPL dependencies.
+- **SAST:** SonarCloud scans Python and JavaScript code on every PR.
+- **Dependencies:** Snyk scans Python (`requirements.txt`) and Node.js (`frontend/package.json`) for known CVEs on every PR.
+- **Licenses:** `pip-licenses` generates an SBOM and blocks GPL/AGPL Python dependencies; `license-checker` enforces the same on the frontend.
 - **Tenant isolation:** `tenant_id` extracted from validated JWT only — NEVER from request body.
 
 ## Related Repositories
