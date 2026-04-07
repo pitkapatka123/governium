@@ -16,8 +16,26 @@ calls are mocked.
 """
 
 import json
+import secrets
 import pytest
 from unittest.mock import patch, MagicMock
+
+import contract_agent.config as _cfg
+
+
+# lambda_handler -> build_audit_record -> get_audit_hmac_key().
+# Without a key, every test in this file would fail trying to read
+# AUDIT_HMAC_KEY from the environment. Install a known test key for
+# the duration of every test in this module.
+_TEST_HMAC_KEY = secrets.token_bytes(32)
+
+
+@pytest.fixture(autouse=True)
+def _install_test_hmac_key(monkeypatch):
+    _cfg._cached_audit_hmac_key = None
+    monkeypatch.setattr(_cfg, "get_audit_hmac_key", lambda: _TEST_HMAC_KEY)
+    yield
+    _cfg._cached_audit_hmac_key = None
 
 
 _DEFAULT_METADATA = {"tier": "TIER 1", "tools_called": ["search_contract"], "prompt_version": "v1"}

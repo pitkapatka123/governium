@@ -52,6 +52,15 @@ ENVIRONMENT = os.environ.get("ENVIRONMENT", "dev")
 MAIN_MODEL = "claude-opus-4-6"
 CLASSIFIER_MODEL = "claude-sonnet-4-20250514"
 
+# ---- Audit HMAC key version (compliance #8, #83) ----
+# The active version of the audit-trail HMAC key. Bumping this constant
+# AND writing a new versioned secret to Secrets Manager
+# (governium-{env}/audit-hmac-key/{version}) is the rotation procedure.
+# Old versions stay in Secrets Manager so historical audit records remain
+# verifiable. The version is recorded in every audit record so verifiers
+# know which key to use.
+AUDIT_HMAC_KEY_VERSION = "v1"
+
 # ---- AWS region ----
 # All Governium infrastructure is in eu-central-1. Hardcoded because
 # it will never change — data residency is a compliance requirement.
@@ -166,6 +175,144 @@ def _fetch_secret_from_sm():
         raise RuntimeError(
             f"Failed to fetch API key from Secrets Manager (secret: {secret_name}). "
             f"Lambda cannot start without a valid API key. Error: {e}"
+        ) from e
+
+
+# ============================================================
+# Audit HMAC key — Secrets Manager integration (compliance #8, #83)
+# ============================================================
+# Parallel to get_api_key() above. The audit trail uses a keyed HMAC
+# (not plain SHA-256) so that tampering with stored audit records is
+# cryptographically detectable: only the legitimate Lambda holding the
+# server-side secret can produce a valid HMAC for a given content.
+#
+# Key storage:
+#   Lambda mode: AWS Secrets Manager.
+#     Secret name: governium-{env}/audit-hmac-key/{version}
+#     Secret value: base64-encoded 32-byte key (Secrets Manager stores
+#                   strings, so binary keys must be encoded).
+#   Local mode:  AUDIT_HMAC_KEY env var (base64-encoded bytes).
+#
+# Versioning:
+#   AUDIT_HMAC_KEY_VERSION (above) is the active version. Each audit
+#   record carries hmac_key_version, so a verifier can fetch the correct
+#   historical key after rotation. get_audit_hmac_key_for_version() is
+#   the verifier-side entry point.
+#
+# Fail-closed (DEC-020):
+#   No fallback. No auto-generated random key. A missing key raises
+#   RuntimeError so misconfiguration cannot silently produce records
+#   that no future verifier can validate.
+# ============================================================
+
+_cached_audit_hmac_key = None
+
+
+def get_audit_hmac_key() -> bytes:
+    """
+    Return the active audit-trail HMAC key as raw bytes.
+
+    Local mode:  reads AUDIT_HMAC_KEY (base64) from environment.
+    Lambda mode: fetches from Secrets Manager on first call, caches thereafter.
+
+    Raises RuntimeError in lambda mode if Secrets Manager is unreachable (DEC-020).
+    Raises RuntimeError in local mode if AUDIT_HMAC_KEY is unset — never
+    auto-generates a key (a silent random key would produce records that
+    no future verifier could check).
+    """
+    global _cached_audit_hmac_key
+    if _cached_audit_hmac_key is not None:
+        return _cached_audit_hmac_key
+
+    if RUNTIME == "lambda":
+        _cached_audit_hmac_key = _fetch_audit_hmac_key_from_sm(AUDIT_HMAC_KEY_VERSION)
+    else:
+        _cached_audit_hmac_key = _load_audit_hmac_key_from_env()
+
+    return _cached_audit_hmac_key
+
+
+def get_audit_hmac_key_for_version(version: str) -> bytes:
+    """
+    Return a specific historical version of the audit HMAC key.
+
+    Used by the verifier path: an audit record carries hmac_key_version,
+    and the verifier must fetch THAT version (not the active one) to
+    re-derive the HMAC of the original content.
+
+    Does NOT use the active-key cache — each version has distinct bytes.
+    Local mode reads AUDIT_HMAC_KEY for the active version only; verifying
+    older versions locally is not supported.
+
+    Raises RuntimeError on any failure (fail closed, DEC-020).
+    """
+    if RUNTIME == "lambda":
+        return _fetch_audit_hmac_key_from_sm(version)
+
+    # Local mode: only the active version is available via env var.
+    if version != AUDIT_HMAC_KEY_VERSION:
+        raise RuntimeError(
+            f"Local mode cannot verify audit records signed with key "
+            f"version '{version}' — only the active version "
+            f"'{AUDIT_HMAC_KEY_VERSION}' is available via AUDIT_HMAC_KEY env var. "
+            f"Run verification in lambda mode against Secrets Manager."
+        )
+    return _load_audit_hmac_key_from_env()
+
+
+def _fetch_audit_hmac_key_from_sm(version: str) -> bytes:
+    """
+    Fetch a versioned audit HMAC key from AWS Secrets Manager.
+
+    Secret: governium-{env}/audit-hmac-key/{version}
+    JSON body: {"key": "<base64-encoded 32-byte key>"}
+
+    DEC-020: Fail closed. If this fails for ANY reason (network, permissions,
+    missing secret, malformed JSON, malformed base64), raise RuntimeError.
+    The Lambda must not start serving requests without a valid HMAC key.
+    """
+    import base64
+    import boto3
+
+    secret_name = f"governium-{ENVIRONMENT}/audit-hmac-key/{version}"
+    try:
+        client = boto3.client("secretsmanager", region_name=AWS_REGION)
+        response = client.get_secret_value(SecretId=secret_name)
+        secret = json.loads(response["SecretString"])
+        return base64.b64decode(secret["key"])
+    except Exception as e:
+        logger.error("Failed to fetch secret '%s' from Secrets Manager: %s", secret_name, e)
+        raise RuntimeError(
+            f"Failed to fetch audit HMAC key from Secrets Manager (secret: {secret_name}). "
+            f"Lambda cannot start without a valid audit HMAC key. Error: {e}"
+        ) from e
+
+
+def _load_audit_hmac_key_from_env() -> bytes:
+    """
+    Load audit HMAC key from AUDIT_HMAC_KEY env var (local mode only).
+
+    The env var holds a base64-encoded byte string. Returns raw bytes.
+    Raises RuntimeError if the env var is missing or empty — never
+    auto-generates a key.
+    """
+    import base64
+
+    raw = os.environ.get("AUDIT_HMAC_KEY", "")
+    if not raw:
+        raise RuntimeError(
+            "AUDIT_HMAC_KEY not set in environment. "
+            "Generate a key with `python -c \"import secrets, base64; "
+            "print(base64.b64encode(secrets.token_bytes(32)).decode())\"` "
+            "and add it to your .env file. "
+            "Auto-generation is intentionally disabled — a silent random "
+            "key would produce audit records no future verifier could validate."
+        )
+    try:
+        return base64.b64decode(raw)
+    except Exception as e:
+        raise RuntimeError(
+            f"AUDIT_HMAC_KEY is not valid base64. Error: {e}"
         ) from e
 
 
