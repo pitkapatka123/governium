@@ -33,6 +33,27 @@ from contract_agent.agent import (
 )
 
 
+def _mock_dict_text_response(text: str, stop_reason: str = "end_turn") -> dict:
+    """Build an Anthropic-format response dict with a single text block.
+
+    After the ADR #15 Bedrock migration, llm_client.invoke() returns a
+    raw Anthropic-format dict. The agent's content-block walkers use
+    _block_get() which understands both dict and attribute access, so
+    tests can use either shape — but dict fixtures more closely match
+    production wire data coming back from Bedrock's invoke_model.
+    """
+    return {
+        "id": "msg_test",
+        "type": "message",
+        "role": "assistant",
+        "model": "eu.anthropic.claude-opus-4-6-v1",
+        "content": [{"type": "text", "text": text}],
+        "stop_reason": stop_reason,
+        "stop_sequence": None,
+        "usage": {"input_tokens": 10, "output_tokens": 20},
+    }
+
+
 # =============================================================
 # Zero-search hard block
 # =============================================================
@@ -40,20 +61,18 @@ from contract_agent.agent import (
 class TestZeroSearchBlock:
     """Tests for the zero-search hard block (whitepaper #28,62; ADR #6)."""
 
-    @patch("contract_agent.agent._get_client")
-    def test_contract_query_blocked_without_searches(self, mock_get_client):
+    @patch("contract_agent.agent.llm_client.invoke")
+    def test_contract_query_blocked_without_searches(self, mock_invoke):
         """A substantive contract query that produces zero search_contract
         calls must be blocked. Contract (ADR #6): using Claude's trained
         contract-standard knowledge instead of the client's actual contract
         documents is a compliance violation. The model's response is
-        discarded and replaced with a bilingual error."""
-        mock_client = MagicMock()
-        # Model returns text response without calling any tools
-        mock_response = MagicMock()
-        mock_response.stop_reason = "end_turn"
-        mock_response.content = [MagicMock(type="text", text="Sub-Clause 20.2.1 requires...")]
-        mock_client.messages.create.return_value = mock_response
-        mock_get_client.return_value = mock_client
+        discarded and replaced with a bilingual error.
+
+        After ADR #15 the LLM call goes through llm_client.invoke() which
+        returns an Anthropic-format dict. The fixture matches that shape.
+        """
+        mock_invoke.return_value = _mock_dict_text_response("Sub-Clause 20.2.1 requires...")
 
         response_text, _, metadata = handle_message(
             "What is the deadline for Sub-Clause 20.2.1?",
@@ -65,17 +84,12 @@ class TestZeroSearchBlock:
         assert "Sub-Clause 20.2.1 requires" not in response_text
         assert isinstance(metadata, dict)
 
-    @patch("contract_agent.agent._get_client")
-    def test_greeting_allowed_without_searches(self, mock_get_client):
+    @patch("contract_agent.agent.llm_client.invoke")
+    def test_greeting_allowed_without_searches(self, mock_invoke):
         """A short greeting without contract keywords passes through.
         Contract: greetings don't need document grounding. Blocking them
         would make the agent unusable for casual interaction."""
-        mock_client = MagicMock()
-        mock_response = MagicMock()
-        mock_response.stop_reason = "end_turn"
-        mock_response.content = [MagicMock(type="text", text="Здравей! Как мога да помогна?")]
-        mock_client.messages.create.return_value = mock_response
-        mock_get_client.return_value = mock_client
+        mock_invoke.return_value = _mock_dict_text_response("Здравей! Как мога да помогна?")
 
         response_text, _, metadata = handle_message("Здравей!", [], MagicMock())
 
@@ -83,31 +97,21 @@ class TestZeroSearchBlock:
         assert "Здравей" in response_text
         assert isinstance(metadata, dict)
 
-    @patch("contract_agent.agent._get_client")
-    def test_short_query_with_keyword_is_blocked(self, mock_get_client):
+    @patch("contract_agent.agent.llm_client.invoke")
+    def test_short_query_with_keyword_is_blocked(self, mock_invoke):
         """'What is clause 20.1?' is under 50 chars but contains 'clause'.
         Contract: keyword presence overrides the length exemption."""
-        mock_client = MagicMock()
-        mock_response = MagicMock()
-        mock_response.stop_reason = "end_turn"
-        mock_response.content = [MagicMock(type="text", text="Clause 20.1 covers...")]
-        mock_client.messages.create.return_value = mock_response
-        mock_get_client.return_value = mock_client
+        mock_invoke.return_value = _mock_dict_text_response("Clause 20.1 covers...")
 
         response_text, _, metadata = handle_message("What is clause 20.1?", [], MagicMock())
 
         assert _ZERO_SEARCH_ERROR in response_text
 
-    @patch("contract_agent.agent._get_client")
-    def test_bulgarian_keyword_triggers_block(self, mock_get_client):
+    @patch("contract_agent.agent.llm_client.invoke")
+    def test_bulgarian_keyword_triggers_block(self, mock_invoke):
         """A message containing 'претенция' (claim) is blocked without searches.
         Contract: keyword detection must work for both EN and BG."""
-        mock_client = MagicMock()
-        mock_response = MagicMock()
-        mock_response.stop_reason = "end_turn"
-        mock_response.content = [MagicMock(type="text", text="За претенцията...")]
-        mock_client.messages.create.return_value = mock_response
-        mock_get_client.return_value = mock_client
+        mock_invoke.return_value = _mock_dict_text_response("За претенцията...")
 
         response_text, _, metadata = handle_message("Какъв е срокът за претенция?", [], MagicMock())
 
@@ -497,15 +501,10 @@ class TestHandleMessageMetadata:
         assert "prompt_version" in metadata
         assert metadata["tools_called"] == []
 
-    @patch("contract_agent.agent._get_client")
-    def test_blocked_response_metadata_has_blocked_tier(self, mock_get_client):
+    @patch("contract_agent.agent.llm_client.invoke")
+    def test_blocked_response_metadata_has_blocked_tier(self, mock_invoke):
         """Zero-search blocked responses set tier to 'BLOCKED'."""
-        mock_client = MagicMock()
-        mock_response = MagicMock()
-        mock_response.stop_reason = "end_turn"
-        mock_response.content = [MagicMock(type="text", text="Clause 20 covers...")]
-        mock_client.messages.create.return_value = mock_response
-        mock_get_client.return_value = mock_client
+        mock_invoke.return_value = _mock_dict_text_response("Clause 20 covers...")
 
         _, _, metadata = handle_message("What is clause 20?", [], MagicMock())
         assert metadata["tier"] == "BLOCKED"

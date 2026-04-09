@@ -1,14 +1,10 @@
 import re
 import json
 import logging
-from ..config import CLASSIFIER_MODEL, get_anthropic_client
+
+from .. import llm_client
 
 logger = logging.getLogger(__name__)
-
-
-def _get_client():
-    """Return shared Anthropic client from config module."""
-    return get_anthropic_client()
 
 
 # ---- Input sanitization (C-06: prompt injection prevention) ----
@@ -69,18 +65,17 @@ def rerank_results(query: str, results: list, project_context: str = "") -> dict
         chunks_text.append(f"[Chunk {i}] Source: {source}\n{text}")
 
     try:
-        client = _get_client()
-        response = client.messages.create(
-            model=CLASSIFIER_MODEL,
+        response = llm_client.invoke(
+            model=llm_client.resolve_classifier_model(),
             max_tokens=500,
             timeout=30.0,
             system=_build_rerank_prompt(project_context),
             messages=[{
                 "role": "user",
                 "content": f"QUERY: {safe_query}\n\nCHUNKS:\n" + "\n\n".join(chunks_text)
-            }]
+            }],
         )
-        raw = response.content[0].text.strip()
+        raw = response["content"][0]["text"].strip()
         raw = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
         evaluation = json.loads(raw)
 
@@ -161,18 +156,17 @@ def check_cross_contradictions(search_results_by_round: list,
             summary_parts.append(f"[{source}] ({relevance}): {text}")
 
     try:
-        client = _get_client()
-        response = client.messages.create(
-            model=CLASSIFIER_MODEL,
+        response = llm_client.invoke(
+            model=llm_client.resolve_classifier_model(),
             max_tokens=400,
             timeout=30.0,
             system=_build_cross_check_prompt(project_context),
             messages=[{
                 "role": "user",
                 "content": "\n".join(summary_parts)
-            }]
+            }],
         )
-        raw = response.content[0].text.strip()
+        raw = response["content"][0]["text"].strip()
         raw = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
         return json.loads(raw)
 

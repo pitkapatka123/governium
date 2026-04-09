@@ -24,8 +24,7 @@ import hashlib
 import hmac
 from datetime import datetime, timezone
 
-from . import config
-from .config import MAIN_MODEL
+from . import config, llm_client
 
 MARKER = "[AI-ASSISTED DOCUMENT]"
 STANDARD = "EU-AI-ACT-ART50"
@@ -36,12 +35,16 @@ def decorate_output(content: str) -> dict:
     """
     Wrap AI-generated content with Art.50 disclosure metadata.
     Returns a dict with ai_disclosure block + original content.
+
+    The model field is resolved per-provider at call time via
+    llm_client.resolve_main_model() so the disclosure reflects the
+    actually-invoked provider under the LLM_PROVIDER killswitch.
     """
     return {
         "ai_disclosure": {
             "marker": MARKER,
             "standard": STANDARD,
-            "model": MAIN_MODEL,
+            "model": llm_client.resolve_main_model(),
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "version": SCHEMA_VERSION
         },
@@ -62,9 +65,15 @@ def build_audit_record(content: str, session_id: str = "",
     (compliance #83), making tampering cryptographically detectable.
     hmac_key_version records which key signed the record so a future
     verifier can fetch the matching key after rotation.
+
+    The model field is resolved per-provider via
+    llm_client.resolve_main_model() so the audit record accurately
+    labels which provider and model version produced the content,
+    even when the LLM_PROVIDER killswitch flips to the dormant
+    Anthropic SDK path.
     """
     return {
-        "model": MAIN_MODEL,
+        "model": llm_client.resolve_main_model(),
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "standard": STANDARD,
         "content_length": len(content),

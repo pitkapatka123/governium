@@ -28,6 +28,7 @@ import os
 import json
 import logging
 from datetime import datetime
+from typing import Literal
 
 logger = logging.getLogger(__name__)
 
@@ -45,12 +46,56 @@ if RUNTIME == "local":
 # ---- Environment (dev / staging / prod) ----
 ENVIRONMENT = os.environ.get("ENVIRONMENT", "dev")
 
-# ---- Model constants (compliance #76) ----
+# ---- LLM provider (ADR #15 — Bedrock killswitch) ----
+# Default provider is AWS Bedrock (eu-central-1, EU inference profiles).
+# Env var override LLM_PROVIDER=anthropic flips to the dormant direct-
+# Anthropic SDK path, kept on as a killswitch for Bedrock incidents.
+#
+# This is the ONLY config constant that may be overridden by env var
+# in the LLM routing path. Model IDs stay pinned (compliance #76, DEC-021).
+# The override exists so an admin can flip the switch without a redeploy
+# during a Bedrock incident — matching the future killswitch UI.
+#
+# Both providers consume the exact same request body shape (Anthropic
+# Messages API format). Bedrock's invoke_model accepts this format with
+# one extra field (anthropic_version). See contract_agent/llm_client.py.
+LLM_PROVIDER: Literal["bedrock", "anthropic"] = os.environ.get(
+    "LLM_PROVIDER", "bedrock"
+)  # type: ignore[assignment]
+
+# ---- Model constants (compliance #76, DEC-021, ADR #15) ----
 # These are NOT read from env vars. A model change alters output quality,
 # compliance posture, and cost. It requires a code change + PR + test.
 # ADR #4: Opus for reasoning, Sonnet for classification/reranking.
-MAIN_MODEL = "claude-opus-4-6"
-CLASSIFIER_MODEL = "claude-sonnet-4-20250514"
+#
+# ADR #15 model format:
+#   The primary constants use AWS Bedrock EU cross-region inference
+#   profile identifiers. These profiles route to 6 EU destination regions
+#   only (eu-central-1, eu-north-1, eu-south-1, eu-south-2, eu-west-1,
+#   eu-west-3). Zero US routing. Schrems II compliant.
+#
+#   The "_ANTHROPIC" constants are the direct-Anthropic-API equivalents,
+#   used only when LLM_PROVIDER="anthropic" (killswitch). They are kept
+#   current so the dormant fallback is ready without a code change.
+#
+# NOTE for infra-engineer: the Lambda IAM policy for the Query Lambda
+# must grant `bedrock:InvokeModel` on BOTH ARN forms for EACH model:
+#   1. The inference profile ARN, in the Lambda's region:
+#      arn:aws:bedrock:eu-central-1:{account_id}:inference-profile/
+#        eu.anthropic.claude-opus-4-6-v1
+#   2. The underlying foundation model ARNs in all 6 EU destination
+#      regions (wildcard form works):
+#      arn:aws:bedrock:eu-*::foundation-model/anthropic.claude-opus-4-6-v1
+# Skipping the foundation-model ARNs causes invocation-time permission
+# failures. AWS requires both. Same pair for Sonnet.
+MAIN_MODEL = "eu.anthropic.claude-opus-4-6-v1"
+CLASSIFIER_MODEL = "eu.anthropic.claude-sonnet-4-6"
+
+# Dormant killswitch fallback — direct Anthropic API model IDs.
+# Used only when LLM_PROVIDER="anthropic". Kept current so the fallback
+# path is ready immediately if a Bedrock incident requires a flip.
+MAIN_MODEL_ANTHROPIC = "claude-opus-4-6"
+CLASSIFIER_MODEL_ANTHROPIC = "claude-sonnet-4-6"
 
 # ---- Audit HMAC key version (compliance #8, #83) ----
 # The active version of the audit-trail HMAC key. Bumping this constant
@@ -108,6 +153,12 @@ S3_CLIENT_CONFIG = BotoConfig(connect_timeout=5, read_timeout=30, retries={"max_
 # ============================================================
 # API Key — Secrets Manager integration
 # ============================================================
+# Used for the DORMANT Anthropic fallback path only
+# (LLM_PROVIDER="anthropic"). The primary Bedrock path uses IAM auth
+# and never needs an API key. This function and its secret are kept
+# operational so the killswitch can flip without a code change if
+# Bedrock has an incident. See ADR #15.
+#
 # Cold-start caching strategy:
 # Lambda containers are reused across invocations ("warm starts").
 # We fetch the API key from Secrets Manager ONCE on the first
@@ -317,9 +368,30 @@ def _load_audit_hmac_key_from_env() -> bytes:
 
 
 # ============================================================
-# Shared Anthropic client factory
-# Eliminates duplicate _get_client() in agent.py, reranker.py, orchestrator.py
+# Shared LLM client factories
+# Eliminates duplicate _get_client() in agent.py, reranker.py, orchestrator.py.
 # Thread-safe with double-checked locking for Lambda concurrency.
+#
+# Two clients live here side-by-side:
+#
+#   get_bedrock_client()   — ACTIVE path (ADR #15, LLM_PROVIDER="bedrock")
+#                            boto3 bedrock-runtime in eu-central-1.
+#                            IAM auth, no API key. Call sites do NOT import
+#                            this directly — they go through
+#                            contract_agent.llm_client.invoke().
+#
+#   get_anthropic_client() — DORMANT fallback (LLM_PROVIDER="anthropic")
+#                            Kept in place so the killswitch is ready
+#                            without a code change if Bedrock has an
+#                            incident. Maintenance cost: keep the
+#                            anthropic package in requirements.txt and
+#                            the governium-{env}/anthropic-api-key secret
+#                            provisioned. get_api_key() above is part of
+#                            this dormant path for the same reason.
+#
+# Neither factory is called from call sites — everything flows through
+# contract_agent.llm_client.invoke(), which picks the right client
+# based on LLM_PROVIDER and normalises the response shape.
 # ============================================================
 
 import threading
@@ -327,9 +399,49 @@ import threading
 _anthropic_client = None
 _anthropic_lock = threading.Lock()
 
+_bedrock_client = None
+_bedrock_lock = threading.Lock()
+
+
+def get_bedrock_client():
+    """
+    Return shared boto3 bedrock-runtime client for eu-central-1.
+
+    Thread-safe, cached for Lambda warm starts. Fail-closed (DEC-020): if
+    the client cannot be built (missing creds, missing region, boto3
+    import failure) this raises RuntimeError. The caller must NOT silently
+    fall back to Anthropic — the killswitch is an explicit LLM_PROVIDER
+    flip, not an on-error fallback.
+    """
+    global _bedrock_client
+    if _bedrock_client is not None:
+        return _bedrock_client
+    with _bedrock_lock:
+        if _bedrock_client is None:
+            try:
+                import boto3
+                _bedrock_client = boto3.client(
+                    "bedrock-runtime", region_name=AWS_REGION
+                )
+            except Exception as e:
+                logger.error("Failed to build Bedrock client: %s", e)
+                raise RuntimeError(
+                    f"Failed to build Bedrock runtime client in region "
+                    f"{AWS_REGION}. Lambda cannot invoke LLM. Error: {e}"
+                ) from e
+    return _bedrock_client
+
 
 def get_anthropic_client():
-    """Return shared Anthropic client. Thread-safe, cached for Lambda warm starts."""
+    """
+    Return shared Anthropic client. Thread-safe, cached for Lambda warm starts.
+
+    DORMANT path — used only when LLM_PROVIDER="anthropic" (killswitch).
+    The primary LLM path is Bedrock via get_bedrock_client() above. This
+    function, together with get_api_key() and the
+    governium-{env}/anthropic-api-key Secrets Manager secret, is kept
+    on so the killswitch can flip without a code change.
+    """
     global _anthropic_client
     if _anthropic_client is not None:
         return _anthropic_client

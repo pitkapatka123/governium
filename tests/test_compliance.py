@@ -503,3 +503,75 @@ class TestGetAuditHmacKey:
 
             # Each version was fetched (no cache shared between versions).
             assert mock_client.get_secret_value.call_count == 2
+
+
+# =============================================================
+# Killswitch model-id resolution (ADR #15 — F01 from audit)
+# =============================================================
+#
+# Under LLM_PROVIDER=anthropic the disclosure stamp and audit record
+# must report the Anthropic SDK model name (claude-opus-4-6), not the
+# Bedrock inference profile ID (eu.anthropic.claude-opus-4-6-v1). The
+# whole point of the audit record is to truthfully label which model
+# produced which output — if the killswitch ever gets flipped in an
+# incident, the records written during that window must not lie.
+
+
+class TestKillswitchModelIdResolution:
+    """F01 from Bedrock audit — model-id per-provider resolution."""
+
+    def test_decorate_output_model_reflects_bedrock_provider(self, monkeypatch):
+        """decorate_output().ai_disclosure.model is the Bedrock profile ID
+        when LLM_PROVIDER=bedrock (default path)."""
+        monkeypatch.setattr(cfg, "LLM_PROVIDER", "bedrock")
+        result = decorate_output("Test")
+        assert result["ai_disclosure"]["model"] == "eu.anthropic.claude-opus-4-6-v1"
+
+    def test_decorate_output_model_reflects_anthropic_killswitch(self, monkeypatch):
+        """decorate_output().ai_disclosure.model is the Anthropic SDK model
+        name when LLM_PROVIDER=anthropic (killswitch path). The stamp must
+        NOT carry the Bedrock profile ID under the killswitch — that would
+        be a doc-vs-reality lie exactly when the killswitch is exercised."""
+        monkeypatch.setattr(cfg, "LLM_PROVIDER", "anthropic")
+        result = decorate_output("Test")
+        assert result["ai_disclosure"]["model"] == "claude-opus-4-6"
+        assert "eu.anthropic" not in result["ai_disclosure"]["model"]
+
+    def test_build_audit_record_model_reflects_bedrock_provider(self, monkeypatch):
+        """build_audit_record().model is the Bedrock profile ID under default
+        LLM_PROVIDER=bedrock."""
+        monkeypatch.setattr(cfg, "LLM_PROVIDER", "bedrock")
+        record = build_audit_record("Test")
+        assert record["model"] == "eu.anthropic.claude-opus-4-6-v1"
+
+    def test_build_audit_record_model_reflects_anthropic_killswitch(self, monkeypatch):
+        """build_audit_record().model is the Anthropic SDK model name under
+        LLM_PROVIDER=anthropic. Compliance-critical: the audit record is the
+        artefact a regulator would inspect after an incident, so it must
+        accurately identify which provider produced the content."""
+        monkeypatch.setattr(cfg, "LLM_PROVIDER", "anthropic")
+        record = build_audit_record("Test")
+        assert record["model"] == "claude-opus-4-6"
+        assert "eu.anthropic" not in record["model"]
+
+    def test_disclaimer_stamp_reflects_anthropic_killswitch(self, monkeypatch):
+        """agent._stamp_disclaimer() must also resolve the model per-provider.
+        This is the user-facing Art.50 disclosure string, not just the audit
+        record — it appears on every generated response. Under the killswitch
+        it must show claude-opus-4-6, not the Bedrock profile ID."""
+        from contract_agent.agent import _stamp_disclaimer
+
+        monkeypatch.setattr(cfg, "LLM_PROVIDER", "anthropic")
+        stamped = _stamp_disclaimer("some draft text")
+        assert "claude-opus-4-6" in stamped
+        assert "eu.anthropic.claude-opus-4-6-v1" not in stamped
+
+    def test_disclaimer_stamp_reflects_bedrock_default(self, monkeypatch):
+        """Under the default LLM_PROVIDER=bedrock the stamp shows the Bedrock
+        inference profile ID, which is the accurate label for the active
+        production path."""
+        from contract_agent.agent import _stamp_disclaimer
+
+        monkeypatch.setattr(cfg, "LLM_PROVIDER", "bedrock")
+        stamped = _stamp_disclaimer("some draft text")
+        assert "eu.anthropic.claude-opus-4-6-v1" in stamped

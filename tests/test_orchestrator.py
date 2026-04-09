@@ -55,11 +55,25 @@ def populated_data_source():
 
 
 def _mock_classifier_response(event_types, reasoning):
-    """Build a fake Anthropic-client messages.create() response."""
+    """Build a fake llm_client.invoke() response.
+
+    After the ADR #15 Bedrock migration, the orchestrator goes through
+    llm_client.invoke() which returns an Anthropic-format dict. The
+    ``content`` list holds block dicts with a ``text`` key, not
+    attribute access. This fixture matches that shape so tests exercise
+    the production wire format rather than SDK attribute access.
+    """
     text = json.dumps({"event_types": event_types, "reasoning": reasoning})
-    response = MagicMock()
-    response.content = [MagicMock(text=text)]
-    return response
+    return {
+        "id": "msg_test",
+        "type": "message",
+        "role": "assistant",
+        "model": "eu.anthropic.claude-sonnet-4-6",
+        "content": [{"type": "text", "text": text}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 10, "output_tokens": 20},
+    }
 
 
 # =============================================================
@@ -82,8 +96,8 @@ class TestHardcodedChainMappingRemoved:
         trigger_clauses, assess_clauses. These fields existed before the
         content-strip rebrand and must not come back without explicit
         ADR reopening."""
-        with patch("contract_agent.tools.orchestrator._get_client") as mock_client:
-            mock_client.return_value.messages.create.return_value = _mock_classifier_response(
+        with patch("contract_agent.tools.orchestrator.llm_client.invoke") as mock_invoke:
+            mock_invoke.return_value = _mock_classifier_response(
                 ["exceptional_event"],
                 "Flood matches exceptional_event per contract excerpt.",
             )
@@ -114,8 +128,8 @@ class TestSuccessfulClassification:
     def test_classified_shape(self, populated_data_source):
         """Successful classification returns status=classified with the
         expected fields."""
-        with patch("contract_agent.tools.orchestrator._get_client") as mock_client:
-            mock_client.return_value.messages.create.return_value = _mock_classifier_response(
+        with patch("contract_agent.tools.orchestrator.llm_client.invoke") as mock_invoke:
+            mock_invoke.return_value = _mock_classifier_response(
                 ["exceptional_event", "variation_order"],
                 "Flood plus employer variation order.",
             )
@@ -138,8 +152,8 @@ class TestSuccessfulClassification:
         """When no HIGH/MEDIUM search results exist, contract_context_used
         is False and the classification still proceeds (on the event
         description alone)."""
-        with patch("contract_agent.tools.orchestrator._get_client") as mock_client:
-            mock_client.return_value.messages.create.return_value = _mock_classifier_response(
+        with patch("contract_agent.tools.orchestrator.llm_client.invoke") as mock_invoke:
+            mock_invoke.return_value = _mock_classifier_response(
                 ["payment_overdue"],
                 "Invoice overdue per user description.",
             )
@@ -167,8 +181,8 @@ class TestUnclassified:
         """When the classifier returns an empty event_types list, the
         output status is 'unclassified' and the instruction still tells
         the agent to use search_contract."""
-        with patch("contract_agent.tools.orchestrator._get_client") as mock_client:
-            mock_client.return_value.messages.create.return_value = _mock_classifier_response(
+        with patch("contract_agent.tools.orchestrator.llm_client.invoke") as mock_invoke:
+            mock_invoke.return_value = _mock_classifier_response(
                 [],
                 "Could not map event to a known type.",
             )
@@ -198,8 +212,8 @@ class TestClassificationFailure:
         returns a structured fallback with status='classification_failed'
         and an instruction telling the agent to use search_contract
         directly. No exception is propagated."""
-        with patch("contract_agent.tools.orchestrator._get_client") as mock_client:
-            mock_client.return_value.messages.create.side_effect = Exception("API down")
+        with patch("contract_agent.tools.orchestrator.llm_client.invoke") as mock_invoke:
+            mock_invoke.side_effect = Exception("API down")
             raw = determine_procedure(
                 "contractor hit by truck",
                 "2026-03-15",

@@ -231,32 +231,133 @@ class TestSecretsManagerFailure:
 # =============================================================
 
 class TestModelConstants:
-    """Tests for pinned model strings that must not be overridable."""
+    """Tests for pinned model strings that must not be overridable.
 
-    def test_main_model_is_pinned(self):
-        """MAIN_MODEL must be exactly 'claude-opus-4-6'.
-        Contract (compliance #76): audit trail needs deterministic model
-        versions. Changing model requires code change + PR + test."""
-        cfg = _reload_config()
-        assert cfg.MAIN_MODEL == "claude-opus-4-6"
+    After ADR #15 the primary MAIN_MODEL / CLASSIFIER_MODEL constants use
+    AWS Bedrock EU cross-region inference profile identifiers. The
+    dormant MAIN_MODEL_ANTHROPIC / CLASSIFIER_MODEL_ANTHROPIC constants
+    hold the direct-Anthropic model IDs for the killswitch path.
+    """
 
-    def test_classifier_model_is_pinned(self):
-        """CLASSIFIER_MODEL must be exactly 'claude-sonnet-4-20250514'.
-        Contract (ADR #4): Sonnet for classification/reranking."""
+    def test_main_model_is_pinned_to_bedrock_eu_profile(self):
+        """MAIN_MODEL must be the Bedrock EU inference profile for Opus 4.6.
+        Contract (compliance #76, ADR #15): the audit trail needs a
+        deterministic model version. The EU profile id routes Opus 4.6
+        to 6 EU destination regions only (Schrems II)."""
         cfg = _reload_config()
-        assert cfg.CLASSIFIER_MODEL == "claude-sonnet-4-20250514"
+        assert cfg.MAIN_MODEL == "eu.anthropic.claude-opus-4-6-v1"
+
+    def test_classifier_model_is_pinned_to_bedrock_eu_profile(self):
+        """CLASSIFIER_MODEL must be the Bedrock EU inference profile for
+        Sonnet 4.6. ADR #4: Sonnet for classification/reranking. The
+        Sonnet profile id intentionally has no `-v1` suffix (AWS
+        convention — see AWS Bedrock inference profile docs)."""
+        cfg = _reload_config()
+        assert cfg.CLASSIFIER_MODEL == "eu.anthropic.claude-sonnet-4-6"
+
+    def test_main_model_anthropic_fallback_is_pinned(self):
+        """MAIN_MODEL_ANTHROPIC is the dormant killswitch fallback.
+        Contract (ADR #15): LLM_PROVIDER=anthropic flips invoke() to
+        the direct Anthropic SDK path with these IDs. Must be kept
+        current so the killswitch is ready without a code change."""
+        cfg = _reload_config()
+        assert cfg.MAIN_MODEL_ANTHROPIC == "claude-opus-4-6"
+
+    def test_classifier_model_anthropic_fallback_is_pinned(self):
+        """CLASSIFIER_MODEL_ANTHROPIC is the dormant killswitch fallback
+        for the classifier. Updated from a stale 4.0 string that predated
+        Sonnet 4.6."""
+        cfg = _reload_config()
+        assert cfg.CLASSIFIER_MODEL_ANTHROPIC == "claude-sonnet-4-6"
 
     def test_main_model_not_overridable_by_env(self):
         """Setting MAIN_MODEL env var must NOT change the constant.
-        Contract (compliance #76): a silent model swap via env var
-        bypasses code review and could alter compliance behavior."""
+        Contract (compliance #76, DEC-021): a silent model swap via env
+        var bypasses code review and could alter compliance behavior.
+        Only LLM_PROVIDER (see TestLLMProvider) may be overridden."""
         cfg = _reload_config(MAIN_MODEL="claude-haiku-4-5-20251001")
-        assert cfg.MAIN_MODEL == "claude-opus-4-6"
+        assert cfg.MAIN_MODEL == "eu.anthropic.claude-opus-4-6-v1"
 
     def test_classifier_model_not_overridable_by_env(self):
         """Setting CLASSIFIER_MODEL env var must NOT change the constant."""
         cfg = _reload_config(CLASSIFIER_MODEL="claude-haiku-4-5-20251001")
-        assert cfg.CLASSIFIER_MODEL == "claude-sonnet-4-20250514"
+        assert cfg.CLASSIFIER_MODEL == "eu.anthropic.claude-sonnet-4-6"
+
+
+# =============================================================
+# LLM_PROVIDER (ADR #15 — Bedrock killswitch)
+# =============================================================
+
+
+class TestLLMProvider:
+    """Tests for the LLM_PROVIDER config constant and its env-var override."""
+
+    def test_default_provider_is_bedrock(self):
+        """LLM_PROVIDER defaults to 'bedrock' when the env var is not set.
+        Contract (ADR #15): production routes LLM traffic through AWS
+        Bedrock in eu-central-1. The direct Anthropic path is dormant."""
+        cfg = _reload_config()
+        assert cfg.LLM_PROVIDER == "bedrock"
+
+    def test_provider_env_override_to_anthropic(self):
+        """Setting LLM_PROVIDER=anthropic flips to the dormant killswitch.
+        Contract (ADR #15): an admin flip of this env var must swap
+        providers without a code change or Lambda redeploy."""
+        cfg = _reload_config(LLM_PROVIDER="anthropic")
+        assert cfg.LLM_PROVIDER == "anthropic"
+
+    def test_provider_env_override_to_bedrock_explicit(self):
+        """Explicitly setting LLM_PROVIDER=bedrock still works."""
+        cfg = _reload_config(LLM_PROVIDER="bedrock")
+        assert cfg.LLM_PROVIDER == "bedrock"
+
+
+# =============================================================
+# Bedrock client factory (ADR #15)
+# =============================================================
+
+
+class TestBedrockClient:
+    """Tests for get_bedrock_client — shared boto3 client factory."""
+
+    def test_bedrock_client_uses_eu_central_1(self, monkeypatch):
+        """get_bedrock_client() passes region_name=eu-central-1 to boto3.
+        Contract (ADR #15): the client must target eu-central-1 for data
+        residency. The EU inference profiles route to 6 EU regions only."""
+        cfg = _reload_config()
+        # Reset the cached client via monkeypatch so the next test inherits
+        # a clean state even if this one raises mid-flight.
+        monkeypatch.setattr(cfg, "_bedrock_client", None)
+        fake_client = MagicMock()
+        with patch("boto3.client", return_value=fake_client) as mock_boto:
+            result = cfg.get_bedrock_client()
+        assert result is fake_client
+        mock_boto.assert_called_once_with(
+            "bedrock-runtime", region_name="eu-central-1"
+        )
+
+    def test_bedrock_client_is_cached(self, monkeypatch):
+        """get_bedrock_client() caches the boto3 client across calls.
+        Contract: cold-start optimisation — building the client adds
+        noticeable latency. One per Lambda container is enough."""
+        cfg = _reload_config()
+        monkeypatch.setattr(cfg, "_bedrock_client", None)
+        fake_client = MagicMock()
+        with patch("boto3.client", return_value=fake_client) as mock_boto:
+            c1 = cfg.get_bedrock_client()
+            c2 = cfg.get_bedrock_client()
+        assert c1 is c2 is fake_client
+        assert mock_boto.call_count == 1
+
+    def test_bedrock_client_fail_closed_on_build_error(self, monkeypatch):
+        """If boto3.client raises, get_bedrock_client() raises RuntimeError.
+        Contract (DEC-020): fail closed. The killswitch to Anthropic is
+        an explicit LLM_PROVIDER flip, never an on-error fallback."""
+        cfg = _reload_config()
+        monkeypatch.setattr(cfg, "_bedrock_client", None)
+        with patch("boto3.client", side_effect=Exception("no credentials")):
+            with pytest.raises(RuntimeError, match="Failed to build Bedrock"):
+                cfg.get_bedrock_client()
 
 
 # =============================================================

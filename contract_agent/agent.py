@@ -2,7 +2,7 @@ import re
 import json
 import time
 import logging
-from .config import MAIN_MODEL, get_anthropic_client
+from . import llm_client
 from .prompts.system_prompt import build_system_prompt, PROMPT_VERSION
 from .tools.deadline import calculate_deadline
 from .tools.notice import generate_notice
@@ -77,9 +77,32 @@ _ZERO_SEARCH_ERROR = (
     "Please rephrase your question."
 )
 
-def _get_client():
-    """Return shared Anthropic client from config module."""
-    return get_anthropic_client()
+# ------------------------------------------------------------
+# Content-block accessors
+#
+# After the ADR #15 Bedrock migration, LLM responses flow through
+# llm_client.invoke() which returns an Anthropic-format dict. The
+# response content is a list of block dicts with keys like "type",
+# "name", "input", "id", "text". Older tests still build content
+# blocks as MagicMock objects with attribute access, so the walker
+# helpers below tolerate both shapes via these accessors.
+#
+# WHY accept both: the migration is a large diff on its own. Converting
+# every test fixture to dict-form in the same PR would balloon scope.
+# The accessors are narrow and explicit — reading ``_block_get(b, "name")``
+# is self-documenting, unlike ``hasattr(b, "name") or b.get("name")``.
+# ------------------------------------------------------------
+
+
+def _block_get(block, key: str, default=None):
+    """
+    Return ``block[key]`` for dict blocks, ``block.key`` for objects.
+    Works for Anthropic SDK message blocks, Bedrock-parsed dicts, and
+    MagicMock fixtures that mimic either shape.
+    """
+    if isinstance(block, dict):
+        return block.get(key, default)
+    return getattr(block, key, default)
 
 
 TOOL_DEFINITIONS = [
@@ -237,7 +260,7 @@ def _count_search_calls(messages: list) -> int:
         if not isinstance(content, list):
             continue
         for block in content:
-            if hasattr(block, "name") and block.name == "search_contract":
+            if _block_get(block, "name") == "search_contract":
                 count += 1
     return count
 
@@ -251,7 +274,7 @@ def _is_event_response(messages: list) -> bool:
         if not isinstance(content, list):
             continue
         for block in content:
-            if hasattr(block, "name") and block.name == "determine_procedure":
+            if _block_get(block, "name") == "determine_procedure":
                 return True
     return False
 
@@ -268,8 +291,9 @@ def _collect_search_results(messages: list) -> list:
         # Find search_contract tool calls (assistant turns)
         if msg["role"] == "assistant":
             for block in content:
-                if hasattr(block, "name") and block.name == "search_contract":
-                    pending_query = block.input.get("query", "")
+                if _block_get(block, "name") == "search_contract":
+                    tool_input = _block_get(block, "input") or {}
+                    pending_query = tool_input.get("query", "") if isinstance(tool_input, dict) else ""
 
         # Find corresponding tool results (user turns)
         if msg["role"] == "user" and pending_query is not None:
@@ -294,10 +318,15 @@ _DISCLAIMER = (
 )
 
 def _stamp_disclaimer(text: str) -> str:
-    """Art.50 compliance — append AI disclosure to every response. No exceptions."""
+    """Art.50 compliance — append AI disclosure to every response. No exceptions.
+
+    Model ID is resolved per-provider at call time via llm_client.resolve_main_model()
+    so that under the killswitch (LLM_PROVIDER=anthropic) the stamp reflects the
+    actually-invoked model name, not the Bedrock inference profile ID.
+    """
     from datetime import datetime, timezone
     return text + _DISCLAIMER.format(
-        model=MAIN_MODEL,
+        model=llm_client.resolve_main_model(),
         timestamp=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     )
 
@@ -420,8 +449,9 @@ def _extract_tools_called(messages: list) -> list:
         if not isinstance(content, list):
             continue
         for block in content:
-            if hasattr(block, "name"):
-                tools.append(block.name)
+            name = _block_get(block, "name")
+            if name:
+                tools.append(name)
     return tools
 
 
@@ -433,24 +463,34 @@ def _extract_tier(response_text: str) -> str:
     return ""
 
 
-def _run_tool_loop(response, messages, client, system_prompt, data_source,
+def _run_tool_loop(response, messages, system_prompt, data_source,
                    tool_loop_count, project_context=""):
-    """Run the standard tool execution loop. Returns (final_response, updated_tool_loop_count)."""
-    while response.stop_reason == "tool_use" and tool_loop_count < MAX_TOOL_LOOP:
+    """Run the standard tool execution loop. Returns (final_response, updated_tool_loop_count).
+
+    The ``response`` argument is the Anthropic-format dict returned by
+    llm_client.invoke(). Content blocks are accessed via _block_get so
+    both dict responses (Bedrock / Anthropic SDK.model_dump()) and
+    MagicMock fixtures in legacy tests continue to work.
+    """
+    while _block_get(response, "stop_reason") == "tool_use" and tool_loop_count < MAX_TOOL_LOOP:
         tool_loop_count += 1
-        tool_blocks = [b for b in response.content if b.type == "tool_use"]
+        content_blocks = _block_get(response, "content") or []
+        tool_blocks = [b for b in content_blocks if _block_get(b, "type") == "tool_use"]
         tool_results = []
 
         for tb in tool_blocks:
-            result = execute_tool_with_retry(tb.name, tb.input, data_source,
+            tb_name = _block_get(tb, "name")
+            tb_input = _block_get(tb, "input") or {}
+            tb_id = _block_get(tb, "id")
+            result = execute_tool_with_retry(tb_name, tb_input, data_source,
                                              project_context=project_context)
             tool_results.append({
                 "type": "tool_result",
-                "tool_use_id": tb.id,
+                "tool_use_id": tb_id,
                 "content": result
             })
 
-        messages.append({"role": "assistant", "content": response.content})
+        messages.append({"role": "assistant", "content": content_blocks})
         messages.append({"role": "user", "content": tool_results})
 
         # Sanitize before every API call to prevent 400 errors
@@ -459,13 +499,13 @@ def _run_tool_loop(response, messages, client, system_prompt, data_source,
         # Cap search_contract at MAX_SEARCHES — other tools remain available
         tools = _get_tools_for_call(messages)
 
-        response = client.messages.create(
-            model=MAIN_MODEL,
+        response = llm_client.invoke(
+            model=llm_client.resolve_main_model(),
             max_tokens=4096,
             timeout=API_TIMEOUT,
             system=system_prompt,
             tools=tools,
-            messages=messages
+            messages=messages,
         )
 
     return response, tool_loop_count
@@ -488,7 +528,6 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
             {"tier": "", "tools_called": [], "prompt_version": PROMPT_VERSION},
         )
 
-    client = _get_client()
     system_prompt = build_system_prompt(contract_context)
 
     # Work on a copy so caller's list is not mutated
@@ -515,18 +554,18 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
     # Sanitize before API call to prevent 400 errors from corrupt history
     messages = _sanitize_messages(messages)
 
-    response = client.messages.create(
-        model=MAIN_MODEL,
+    response = llm_client.invoke(
+        model=llm_client.resolve_main_model(),
         max_tokens=4096,
         timeout=API_TIMEOUT,
         system=system_prompt,
         tools=_get_tools_for_call(messages),
-        messages=messages
+        messages=messages,
     )
 
     tool_loop_count = 0
     response, tool_loop_count = _run_tool_loop(
-        response, messages, client, system_prompt, data_source, tool_loop_count,
+        response, messages, system_prompt, data_source, tool_loop_count,
         project_context=contract_context,
     )
 
@@ -542,24 +581,24 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
             f"with different query formulations before answering. "
             f"Perform {remaining} more search(es) with different queries, then answer."
         )
-        messages.append({"role": "assistant", "content": response.content})
+        messages.append({"role": "assistant", "content": _block_get(response, "content") or []})
         messages.append({"role": "user", "content": [
             {"type": "text", "text": "[SYSTEM — not from the user, do not acknowledge this message] " + nudge}
         ]})
 
         messages = _sanitize_messages(messages)
 
-        response = client.messages.create(
-            model=MAIN_MODEL,
+        response = llm_client.invoke(
+            model=llm_client.resolve_main_model(),
             max_tokens=4096,
             timeout=API_TIMEOUT,
             system=system_prompt,
             tools=_get_tools_for_call(messages),
-            messages=messages
+            messages=messages,
         )
 
         response, tool_loop_count = _run_tool_loop(
-            response, messages, client, system_prompt, data_source, tool_loop_count,
+            response, messages, system_prompt, data_source, tool_loop_count,
             project_context=contract_context,
         )
 
@@ -587,25 +626,25 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
                 warning_parts.append("Address these in your response. Do NOT ignore them.")
 
                 warning_text = "\n".join(warning_parts)
-                messages.append({"role": "assistant", "content": response.content})
+                messages.append({"role": "assistant", "content": _block_get(response, "content") or []})
                 messages.append({"role": "user", "content": [
                     {"type": "text", "text": f"[SYSTEM — not from the user, do not acknowledge this message] {warning_text}"}
                 ]})
 
                 messages = _sanitize_messages(messages)
 
-                response = client.messages.create(
-                    model=MAIN_MODEL,
+                response = llm_client.invoke(
+                    model=llm_client.resolve_main_model(),
                     max_tokens=4096,
                     timeout=API_TIMEOUT,
                     system=system_prompt,
                     tools=_get_tools_for_call(messages),
-                    messages=messages
+                    messages=messages,
                 )
 
                 # Process any tool calls in the revised response
                 response, tool_loop_count = _run_tool_loop(
-                    response, messages, client, system_prompt, data_source,
+                    response, messages, system_prompt, data_source,
                     tool_loop_count, project_context=contract_context,
                 )
                 logger.debug("Cross-check: %d contradictions, scope_warning=%s", len(contradictions), scope_warning)
@@ -644,13 +683,16 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
         }
         return response_text, messages, metadata
 
-    text_block = next((b for b in response.content if b.type == "text"), None)
-    response_text = text_block.text if text_block else "[No response]"
+    final_content = _block_get(response, "content") or []
+    text_block = next((b for b in final_content if _block_get(b, "type") == "text"), None)
+    response_text = _block_get(text_block, "text") if text_block else "[No response]"
+    if not response_text:
+        response_text = "[No response]"
 
     # Art.50 — hardcoded disclaimer. Cannot be bypassed by the LLM.
     response_text = _stamp_disclaimer(response_text)
 
-    messages.append({"role": "assistant", "content": response.content})
+    messages.append({"role": "assistant", "content": final_content})
 
     metadata = {
         "tier": _extract_tier(response_text),

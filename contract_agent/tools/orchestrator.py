@@ -30,7 +30,8 @@ WHY NO MORE CHAIN MAPPING:
 """
 import json
 import logging
-from ..config import CLASSIFIER_MODEL, get_anthropic_client
+
+from .. import llm_client
 
 logger = logging.getLogger(__name__)
 
@@ -74,11 +75,6 @@ _HANDOFF_INSTRUCTION = (
 )
 
 
-def _get_client():
-    """Return shared Anthropic client from config module."""
-    return get_anthropic_client()
-
-
 def _build_classification_prompt(project_context: str = "") -> str:
     ctx = f"\nProject context: {project_context}" if project_context else ""
     return _CLASSIFICATION_BASE.format(context=ctx)
@@ -104,16 +100,20 @@ def _search_contract_context(event_description, data_source):
 
 
 def _classify_event(classifier_input, project_context):
-    """Call Claude to classify an event. Returns (event_types, reasoning).
-    Raises on API or parsing failure."""
-    client = _get_client()
-    response = client.messages.create(
-        model=CLASSIFIER_MODEL,
+    """Call the classifier model to classify an event.
+    Returns (event_types, reasoning). Raises on API or parsing failure.
+
+    Uses the provider-agnostic llm_client.invoke() wrapper so the
+    classifier path flips automatically between Bedrock and Anthropic
+    based on LLM_PROVIDER (ADR #15).
+    """
+    response = llm_client.invoke(
+        model=llm_client.resolve_classifier_model(),
         max_tokens=300,
         system=_build_classification_prompt(project_context),
-        messages=[{"role": "user", "content": classifier_input}]
+        messages=[{"role": "user", "content": classifier_input}],
     )
-    raw = response.content[0].text
+    raw = response["content"][0]["text"]
     raw = raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
     result = json.loads(raw)
     return result.get("event_types", []), result.get("reasoning", "")
