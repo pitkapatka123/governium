@@ -330,8 +330,17 @@ def execute_tool(tool_name: str, tool_input: dict, data_source,
                 "Rejecting without calling the router."
             )
             from .data.external.types import STATUS_GATE_CLOSED
+            # Cycle-2 P2-1 (R04): include the ``query_en`` field so
+            # the dispatcher's gate-closed payload matches the schema
+            # the router's own _build_tool_response uses. Without it,
+            # a downstream consumer or test that compares the gate-
+            # closed path to the other router responses trips on the
+            # missing key. We don't translate the query here — the
+            # gate refused BEFORE we did any work — so we forward
+            # whatever the caller put in tool_input["query"] as-is.
             return json.dumps({
                 "status": STATUS_GATE_CLOSED,
+                "query_en": tool_input.get("query", ""),
                 "results": [],
                 "result_count": 0,
                 "providers_queried": [],

@@ -95,13 +95,30 @@ class TestDnsSsrfDefense:
     """P0-1 audit fix — DEC-041 DNS resolution + private-IP rejection."""
 
     def test_public_ip_passes(self):
-        """Hostname resolving to a public IP is accepted."""
+        """Hostname resolving to a public IP is accepted AND the DNS
+        resolver is actually called. Cycle-2 T13: the spy on
+        socket.getaddrinfo catches a gutted validator that early-
+        returns before the SSRF defense runs. Without the call-count
+        assertion, a regression that short-circuits on a hard-coded
+        allowlisted host would still pass the positive control."""
+        call_count = {"n": 0}
+        real_public = _public_addrinfo()
+
+        def _spying_getaddrinfo(host, *args, **kwargs):
+            call_count["n"] += 1
+            return real_public
+
         with patch(
             "contract_agent.data.external.base.socket.getaddrinfo",
-            return_value=_public_addrinfo(),
+            side_effect=_spying_getaddrinfo,
         ):
             # Should not raise.
             _TestProvider._validate_url(URL)
+
+        assert call_count["n"] == 1, (
+            "DNS resolution was not called — _validate_url may be "
+            "early-returning before the SSRF check runs"
+        )
 
     def test_loopback_ip_rejected(self):
         """127.0.0.1 / ::1 rejected with 'loopback' in the message."""

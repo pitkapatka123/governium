@@ -89,6 +89,47 @@ class TestUKCaselawHappyPath:
         assert r.citation == "[2014] EWHC 1028 (TCC)"
         assert r.provider == "uk_caselaw"
         assert "time-bar" in r.snippet.lower()
+        # Cycle-2 T12: verify the court -> jurisdiction field mapping.
+        # The UK Caselaw upstream response carries a ``court`` field;
+        # ExternalResult has ``jurisdiction``. The provider's _parse()
+        # must map the upstream court string onto the dataclass field
+        # the router subsequently wraps in untrusted_external_source.
+        # A regression that silently dropped the mapping would leave
+        # jurisdiction="UK" (the fallback) even when the upstream
+        # provided richer detail.
+        assert r.jurisdiction == "EWHC (TCC)", (
+            f"Expected jurisdiction='EWHC (TCC)' from court field mapping, "
+            f"got: {r.jurisdiction!r}"
+        )
+
+    def test_jurisdiction_defaults_to_uk_when_court_missing(self):
+        """Cycle-2 T12 companion: when upstream omits the ``court``
+        field, the provider must fall back to ``jurisdiction="UK"``.
+        Catches a regression where the fallback is silently dropped
+        and jurisdiction ends up empty string."""
+        payload = {
+            "results": [
+                {
+                    "name": "A v B",
+                    "neutral_citation": "[2020] EWHC 99",
+                    "uri": "https://caselaw.nationalarchives.gov.uk/ewhc/2020/99",
+                    "summary": "Short summary.",
+                    "date": "2020-01-01",
+                    # No "court" key at all.
+                },
+            ],
+        }
+        http = MagicMock()
+        http.request.return_value = _mock_response(
+            200, json.dumps(payload).encode()
+        )
+        provider = UKCaselawProvider(http=http)
+        results = provider.search("q", top_k=5)
+        assert len(results) == 1
+        assert results[0].jurisdiction == "UK", (
+            f"Expected jurisdiction fallback to 'UK' when court missing, "
+            f"got: {results[0].jurisdiction!r}"
+        )
 
     def test_calls_correct_host(self):
         http = MagicMock()

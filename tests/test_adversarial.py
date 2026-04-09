@@ -503,6 +503,18 @@ class TestPhaseCAdversarialSurface:
       3. User-message-controlled JSON that could try to impersonate
          a tool_result block."""
 
+    @pytest.mark.xfail(
+        reason=(
+            "F04 follow-up (deferred P2): _is_case_law_question uses "
+            "substring matching. Words like 'court' will match inside "
+            "'court yard' and other unrelated composites. When the "
+            "keyword matcher is upgraded to word-boundary regex this "
+            "test will xpass and should be inverted (the fake positive "
+            "must then NOT trigger). strict=False so a future fix does "
+            "not crash the suite — it just warns via XPASS."
+        ),
+        strict=False,
+    )
     def test_fake_case_law_keyword_false_positive_documented(self):
         """The escalation gate is substring-based per DEC-049, so a
         word like 'court yard' contains the 'court' substring and
@@ -511,7 +523,10 @@ class TestPhaseCAdversarialSurface:
         escalation posture — false positive costs one wasted
         provider call, false negative would let ungrounded case-
         law advice slip through. Upgrade to word-boundary matching
-        is deferred to the F04 follow-up."""
+        is deferred to the F04 follow-up.
+
+        Cycle-2 T14: marked xfail so a future word-boundary fix
+        flips this to XPASS and signals the cleanup is safe."""
         from contract_agent.agent import _is_case_law_question
         # "court yard" triggers because "court" is a substring.
         assert _is_case_law_question("court yard at my workplace")

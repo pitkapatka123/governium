@@ -319,7 +319,19 @@ class ExternalSearchProvider(ABC):
         )
         try:
             status = getattr(response, "status", None)
-            if status is None or status >= 400:
+            # Cycle-2 P1-3 (S16): reject anything that is not a 2xx
+            # success. An earlier fix cycle loosened this to >= 400
+            # on the theory that 3xx would be parsed as garbage and
+            # fail harmlessly downstream, but that still leaks a
+            # DNS-valid non-2xx response into whatever JSON/XML parser
+            # the provider uses and wastes cycles for no semantic
+            # gain. With ``redirect=False`` set on the request, any
+            # 3xx is unexpected per DEC-041 — providers MUST construct
+            # explicit final URLs and never rely on upstream
+            # redirect-following. Fail fast on status >= 300 so the
+            # provider's try/except promotes it to the "failed"
+            # structured signal.
+            if status is None or status >= 300:
                 raise ProviderHttpError(
                     f"HTTP {status} from {url}"
                 )

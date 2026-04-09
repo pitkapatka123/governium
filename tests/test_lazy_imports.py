@@ -76,13 +76,30 @@ def test_handler_import_does_not_trigger_external_provider_import():
     is the production cold-start entry point and must not transitively
     pull in urllib3 / xml.etree via the provider modules. The
     erasure path's external sweep uses only the DynamoDB query API,
-    no provider imports."""
+    no provider imports.
+
+    Cycle-2 P2-3 (R08): widened the prefix from
+    ``contract_agent.data.external.providers`` to
+    ``contract_agent.data.external`` to match the agent-level test.
+    The earlier narrower check would have permitted a regression
+    that imported router.py / cache.py / budget.py at handler
+    module-top-level — all of which transitively drag in the cold-
+    start-expensive dependencies the lazy-import discipline was
+    written to prevent.
+
+    Allowlist exception: ``contract_agent.data.external.types`` is
+    a cheap pure-dataclass + string-constants module with no side
+    effects, no HTTP deps, and no urllib3 import. The handler's
+    erasure sweep can safely import it at module level without
+    touching cold-start budget."""
     script = (
         "import sys\n"
         "import contract_agent.handler\n"
         "leaked = sorted(\n"
         "    m for m in sys.modules\n"
-        "    if m.startswith('contract_agent.data.external.providers')\n"
+        "    if m.startswith('contract_agent.data.external')\n"
+        "    and m != 'contract_agent.data.external'\n"
+        "    and m != 'contract_agent.data.external.types'\n"
         ")\n"
         "if leaked:\n"
         "    raise SystemExit('LEAKED: ' + ','.join(leaked))\n"

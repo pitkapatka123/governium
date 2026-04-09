@@ -248,3 +248,66 @@ class TestBudgetConcurrency:
             f"Expected 5-6 successes, got {oks}. "
             f"All results: {results}"
         )
+
+    # ---------------------------------------------------------
+    # Cycle-2 T05-B — strict off-by-one boundary under serial
+    # access. The concurrency tests above tolerate moto's +1
+    # race window and so cannot catch a ``<`` vs ``<=`` flip in
+    # the DDB ConditionExpression. Exercising the exact boundary
+    # sequentially catches that regression cleanly.
+    # ---------------------------------------------------------
+
+    def test_session_counter_exact_boundary_single_threaded(
+        self, budget, dynamodb,
+    ):
+        """T05-B: calls 1..5 on limit=5 must succeed. Call 6 must
+        raise BudgetExhaustedError. Catches off-by-one regressions
+        in the ``external_count <= :limit`` / ``< :limit`` guard
+        that moto's concurrent-write race window masks in the
+        parallel test."""
+        from contract_agent.data.external.budget import (
+            BudgetExhaustedError,
+        )
+        # Pre-seed the session item so the test mirrors the production
+        # handler path (save_session runs before first external call).
+        dynamodb.Table(TABLE_NAME).put_item(Item={
+            "PK": "TENANT#t1",
+            "SK": "SESSION#boundary_test",
+            "messages": "[]",
+        })
+        for expected in range(1, 6):  # 1, 2, 3, 4, 5
+            got = budget.increment_session_external_count_atomic(
+                "t1", "boundary_test", limit=5,
+            )
+            assert got == expected, (
+                f"Expected counter to be {expected} after call {expected}, "
+                f"got {got}"
+            )
+        # The 6th call must fail — the condition expression rejects
+        # it because external_count is already at the limit.
+        with pytest.raises(BudgetExhaustedError) as exc_info:
+            budget.increment_session_external_count_atomic(
+                "t1", "boundary_test", limit=5,
+            )
+        assert exc_info.value.scope == "session"
+        assert exc_info.value.limit == 5
+        # Counter is still exactly 5 — the failed call did NOT bump it.
+        assert budget.get_session_external_count("t1", "boundary_test") == 5
+
+    def test_monthly_counter_exact_boundary_single_threaded(self, budget):
+        """T05-B companion for the monthly counter."""
+        from contract_agent.data.external.budget import (
+            BudgetExhaustedError,
+        )
+        for expected in range(1, 6):
+            got = budget.increment_tenant_monthly_budget_atomic(
+                "t1", limit=5, month_tag="2027-01",
+            )
+            assert got == expected
+        with pytest.raises(BudgetExhaustedError) as exc_info:
+            budget.increment_tenant_monthly_budget_atomic(
+                "t1", limit=5, month_tag="2027-01",
+            )
+        assert exc_info.value.scope == "tenant_monthly"
+        assert exc_info.value.limit == 5
+        assert budget.get_tenant_monthly_budget("t1", "2027-01") == 5

@@ -170,6 +170,14 @@ def build_external_search_audit_record(
     normalized_query = (query_en or "").strip()
     return {
         "type": "external_search",
+        # Cycle-2 P2-2 (R07): top-level status so downstream
+        # consumers (regulator verifier, internal compliance UI)
+        # don't have to reconstruct cache_hit + result_count +
+        # providers_failed into a single status label. Defaults to
+        # "unknown" if the caller built a provider_results dict
+        # without one — backwards compatible with the existing
+        # router paths which always forward response["status"].
+        "status": provider_results.get("status", "unknown"),
         "model": llm_client.resolve_main_model(),
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "standard": STANDARD,
