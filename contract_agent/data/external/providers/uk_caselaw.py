@@ -25,7 +25,12 @@ import json
 import logging
 from urllib.parse import urlencode
 
-from ..base import ExternalSearchProvider, AllowlistViolation
+from ..base import (
+    AllowlistViolation,
+    ExternalSearchProvider,
+    ProviderHttpError,
+    ProviderSizeExceeded,
+)
 from ..types import ExternalResult
 
 logger = logging.getLogger(__name__)
@@ -69,36 +74,34 @@ class UKCaselawProvider(ExternalSearchProvider):
         }
         url = f"{_BASE_URL}?{urlencode(params)}"
 
+        # _fetch_capped runs _validate_url (including DNS resolution
+        # + private-IP rejection per P0-1), enforces the 2 MiB
+        # response cap, and rejects HTTP >= 400. All failures collapse
+        # into a WARNING log and an empty result list — same fail-
+        # open-to-next-provider discipline as before.
         try:
-            self._validate_url(url)
-        except AllowlistViolation as e:
-            logger.warning("UK Caselaw allowlist violation: %s", e)
-            return []
-
-        try:
-            response = self._http.request(
-                "GET",
+            raw_bytes = self._fetch_capped(
                 url,
                 headers={
                     "Accept": "application/json",
                     "User-Agent": "Governium-ExternalSearch/1.0",
                 },
-                timeout=self._HTTP_TIMEOUT,
-                redirect=False,  # DEC-041: redirects are not followed.
             )
+        except AllowlistViolation as e:
+            logger.warning("UK Caselaw allowlist violation: %s", e)
+            return []
+        except ProviderSizeExceeded as e:
+            logger.warning("UK Caselaw response size cap exceeded: %s", e)
+            return []
+        except ProviderHttpError as e:
+            logger.warning("UK Caselaw HTTP error: %s", e)
+            return []
         except Exception as e:
             logger.warning("UK Caselaw request failed: %s", e)
             return []
 
-        status = getattr(response, "status", None)
-        if status is None or status >= 300:
-            logger.warning("UK Caselaw returned status=%s", status)
-            return []
-
         try:
-            raw = response.data
-            if isinstance(raw, bytes):
-                raw = raw.decode("utf-8", errors="replace")
+            raw = raw_bytes.decode("utf-8", errors="replace")
             payload = json.loads(raw)
         except (json.JSONDecodeError, TypeError, UnicodeDecodeError) as e:
             logger.warning("UK Caselaw JSON parse failed: %s", e)

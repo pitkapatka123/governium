@@ -8,9 +8,23 @@ Responsibilities (DEC-041, DEC-052, DEC-053):
       _validate_url() first. A compromised provider module cannot be
       coerced into calling the AWS metadata service or any other
       unauthorised host (SSRF defense).
+    - Resolve the validated hostname through DNS and reject any result
+      that maps to a private, loopback, link-local, reserved, or
+      multicast address (169.254.169.254 being the canonical AWS
+      metadata endpoint). This is the DEC-041 SSRF contract's second
+      line of defense: even if a future typo widens the allowlist to a
+      hostname with a dangling DNS record or an upstream DNS poisoning
+      attack succeeds, the resolution check catches it before the
+      HTTP request goes out.
     - Enforce the 8-second per-provider HTTP timeout via the
       _HTTP_TIMEOUT class attribute. Concrete providers MUST pass
       timeout=self._HTTP_TIMEOUT to every urllib3 request.
+    - Cap every provider response at _MAX_RESPONSE_BYTES (2 MiB) via
+      _fetch_capped() so a malicious upstream cannot blow Lambda
+      memory with a multi-GB payload before the 8-second timeout
+      kicks in. EUR-Lex XML parsing is particularly sensitive because
+      stdlib xml.etree.ElementTree is not robust against maliciously-
+      constructed XML; the byte cap is the primary defense.
     - Keep the method signature synchronous: search(query, top_k). The
       router runs concrete providers in a ThreadPoolExecutor so any
       asyncio would fork the codebase's mental model.
@@ -36,10 +50,15 @@ Cross-workstream note for the infra-engineer (DEC-044):
 """
 from __future__ import annotations
 
+import ipaddress
+import logging
+import socket
 from abc import ABC, abstractmethod
 from urllib.parse import urlsplit
 
 from .types import ExternalResult
+
+logger = logging.getLogger(__name__)
 
 
 class AllowlistViolation(ValueError):
@@ -47,10 +66,23 @@ class AllowlistViolation(ValueError):
     Raised when a provider tries to make an HTTP call to a URL that
     is not in its _ALLOWED_HOSTS allowlist, or when the URL fails any
     of the other hard checks (non-HTTPS, userinfo present, fragment
-    present, malformed). The router catches this and logs it as a
-    provider failure — the search as a whole continues with whatever
-    other providers are still alive.
+    present, malformed, or DNS resolution to a private/loopback/link-
+    local/reserved/multicast IP). The router catches this and logs it
+    as a provider failure — the search as a whole continues with
+    whatever other providers are still alive.
     """
+
+
+class ProviderHttpError(Exception):
+    """HTTP status >= 400 from a provider upstream. Caught inside
+    the provider's search() and converted to an empty result list."""
+
+
+class ProviderSizeExceeded(Exception):
+    """Upstream response body exceeded _MAX_RESPONSE_BYTES. Caught
+    inside the provider's search() and converted to an empty result
+    list. Logged at WARNING — a response this large is either a bug
+    upstream or a malicious actor trying to exhaust Lambda memory."""
 
 
 class ExternalSearchProvider(ABC):
@@ -81,6 +113,15 @@ class ExternalSearchProvider(ABC):
     # urllib3 request they make. The router also wraps each provider
     # future in an 8-second as_completed() slot for defense-in-depth.
     _HTTP_TIMEOUT: float = 8.0
+
+    # Hard per-provider response body cap. A malicious or misbehaving
+    # upstream that returns a multi-GB response would blow Lambda
+    # memory before the 8s timeout fires. 2 MiB is comfortably larger
+    # than any legitimate case-law or legislation search response
+    # (rerank threshold is 5 results with ~2 KB snippets) while small
+    # enough to fit inside the 128-MB Lambda memory budget without
+    # GC churn. See P0 audit fix for P1-3 (Security S04).
+    _MAX_RESPONSE_BYTES: int = 2 * 1024 * 1024
 
     @abstractmethod
     def search(
@@ -119,6 +160,29 @@ class ExternalSearchProvider(ABC):
                to fail loudly than silently send a request with a
                fragment the server ignores.
             5. Host cannot be empty.
+            6. DNS resolution for the host MUST NOT yield any private,
+               loopback, link-local, reserved, or multicast address.
+               This closes the DEC-041 SSRF gap caught by the audit:
+               an allowlisted hostname whose DNS record now points at
+               169.254.169.254 (AWS metadata service) or 10.x.x.x or
+               127.0.0.1 would otherwise be a free path into the
+               Lambda's IAM credentials. ALL addresses in the resolver
+               result set must be public — if any one is private, the
+               whole URL is rejected. This is stricter than "first
+               address wins" because DNS rebinding against TOCTOU can
+               shuffle the order between validation and connect.
+
+        Residual risk:
+            DNS rebinding between validation and the actual HTTP
+            connect is still possible when the upstream resolver has a
+            very short TTL (seconds). We accept this residual at the
+            Python layer because DEC-044 (infra egress allowlist on
+            the Security Group + NAT Gateway) is the defense-in-depth
+            backstop: the kernel's connect() call will be blocked by
+            the egress rule even if the DNS answer has flipped between
+            our getaddrinfo() and urllib3's resolution. If either
+            layer breaks the other still stops a compromised provider
+            from reaching the metadata service.
 
         Why class-level and not instance-level: the allowlist is a
         STATIC property of the provider. Storing it on an instance
@@ -158,8 +222,120 @@ class ExternalSearchProvider(ABC):
         # Exact-match against the class allowlist. We normalise to
         # lowercase here because the ALLOWED_HOSTS frozensets are
         # always lowercase (hostnames are case-insensitive).
-        if host.lower() not in cls._ALLOWED_HOSTS:
+        host_lower = host.lower()
+        if host_lower not in cls._ALLOWED_HOSTS:
             raise AllowlistViolation(
                 f"Host {host!r} not in allowlist for provider "
                 f"{cls._PROVIDER_NAME!r}: {url!r}"
             )
+
+        # DNS resolution + private-IP rejection. This is the second
+        # line of defense per the P0-1 audit finding.
+        try:
+            addrinfo = socket.getaddrinfo(host_lower, None)
+        except socket.gaierror as e:
+            raise AllowlistViolation(
+                f"DNS resolution failed for {host_lower}: {e}"
+            ) from e
+
+        for family, _type, _proto, _canonname, sockaddr in addrinfo:
+            if not sockaddr:
+                continue
+            addr_str = sockaddr[0]
+            try:
+                ip = ipaddress.ip_address(addr_str)
+            except ValueError:
+                # Unexpected address string — skip rather than treat
+                # as an unknown, but log it for ops visibility.
+                logger.warning(
+                    "DNS resolution for %s returned unparseable "
+                    "address %r — skipping",
+                    host_lower, addr_str,
+                )
+                continue
+            if (
+                ip.is_private
+                or ip.is_loopback
+                or ip.is_link_local
+                or ip.is_reserved
+                or ip.is_multicast
+                or ip.is_unspecified
+            ):
+                if ip.is_loopback:
+                    category = "loopback"
+                elif ip.is_link_local:
+                    category = "link-local"
+                elif ip.is_private:
+                    category = "private"
+                elif ip.is_multicast:
+                    category = "multicast"
+                elif ip.is_unspecified:
+                    category = "unspecified"
+                else:
+                    category = "reserved"
+                raise AllowlistViolation(
+                    f"Host {host_lower} resolves to disallowed IP "
+                    f"{ip} ({category}). Refusing to connect — "
+                    f"SSRF defense (DEC-041)."
+                )
+
+    def _fetch_capped(
+        self, url: str, headers: dict | None = None
+    ) -> bytes:
+        """
+        Perform a bounded-size HTTPS GET against ``url`` and return the
+        raw response bytes.
+
+        Semantics:
+            - _validate_url(url) runs first. AllowlistViolation
+              propagates up to the caller (provider's search()), which
+              catches it and returns [].
+            - Response body is read with an explicit size cap at
+              ``self._MAX_RESPONSE_BYTES + 1`` so oversize responses
+              are cut short before Lambda memory is exhausted. A
+              strict > comparison raises ProviderSizeExceeded.
+            - HTTP status >= 400 raises ProviderHttpError.
+            - Redirects are NOT followed (DEC-041: a 302 could be
+              used to smuggle a different host into the request
+              chain; provider code must construct URLs explicitly).
+            - Uses ``preload_content=False`` + ``response.read(N)``
+              so the cap is enforced at the byte level, not by
+              accumulating the full body first.
+            - On any transport failure (connection reset, TLS error,
+              socket timeout) the underlying exception propagates.
+
+        Concrete providers catch ProviderHttpError, ProviderSizeExceeded,
+        and any generic Exception from this method in their search()
+        try/except and return [] with a WARNING log line.
+        """
+        self._validate_url(url)
+        response = self._http.request(
+            "GET",
+            url,
+            headers=headers or {},
+            timeout=self._HTTP_TIMEOUT,
+            redirect=False,
+            preload_content=False,
+        )
+        try:
+            status = getattr(response, "status", None)
+            if status is None or status >= 400:
+                raise ProviderHttpError(
+                    f"HTTP {status} from {url}"
+                )
+            # Read up to cap + 1. If we get more than the cap we raise.
+            raw = response.read(self._MAX_RESPONSE_BYTES + 1)
+            if len(raw) > self._MAX_RESPONSE_BYTES:
+                raise ProviderSizeExceeded(
+                    f"Response exceeded {self._MAX_RESPONSE_BYTES} "
+                    f"bytes from {url}"
+                )
+            return raw
+        finally:
+            try:
+                response.release_conn()
+            except Exception:
+                # release_conn on a short-lived pool is best-effort.
+                # Don't let a pool bookkeeping issue mask the real
+                # response error.
+                pass

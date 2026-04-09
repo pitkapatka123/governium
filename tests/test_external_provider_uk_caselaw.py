@@ -1,7 +1,8 @@
 """
 Tests for contract_agent/data/external/providers/uk_caselaw.py.
 
-Covers happy path, 4xx/5xx, timeout, URL allowlist enforcement.
+Covers happy path, 4xx/5xx, timeout, URL allowlist enforcement,
+DNS-based SSRF defense (P0-1), and response size cap (P1-3).
 Uses MagicMock on the urllib3 PoolManager — no real HTTP.
 
 Run from project root:
@@ -10,6 +11,7 @@ Run from project root:
 from __future__ import annotations
 
 import json
+import socket
 from unittest.mock import MagicMock
 
 import pytest
@@ -18,10 +20,46 @@ from contract_agent.data.external.providers.uk_caselaw import UKCaselawProvider
 from contract_agent.data.external.base import AllowlistViolation
 
 
+@pytest.fixture(autouse=True)
+def _mock_dns(monkeypatch):
+    """Mock DNS resolution so tests are hermetic and do not depend on
+    live network access to resolve the allowlisted hostnames. The
+    returned tuple mimics socket.getaddrinfo's shape: a public IPv4
+    address that passes the private/loopback/link-local checks."""
+    def _fake_getaddrinfo(host, *args, **kwargs):
+        # Return a single public IPv4 result. 54.192.35.103 is the
+        # real CloudFront IP for caselaw.nationalarchives.gov.uk at
+        # the time of writing; any public IP would work.
+        return [(
+            socket.AF_INET,
+            socket.SOCK_STREAM,
+            6,
+            "",
+            ("54.192.35.103", 0),
+        )]
+    monkeypatch.setattr(
+        "contract_agent.data.external.base.socket.getaddrinfo",
+        _fake_getaddrinfo,
+    )
+
+
 def _mock_response(status: int, body: bytes | str):
+    """Build a mock urllib3 response that supports both the legacy
+    ``.data`` attribute (for old tests) and the new ``.read(N)``
+    streaming path used by ``_fetch_capped``. ``read(N)`` slices at
+    N so the size-cap guard in _fetch_capped triggers correctly
+    when oversize bodies are mocked."""
     r = MagicMock()
     r.status = status
-    r.data = body if isinstance(body, (bytes, str)) else json.dumps(body).encode()
+    body_bytes = body if isinstance(body, bytes) else (
+        body.encode("utf-8") if isinstance(body, str)
+        else json.dumps(body).encode()
+    )
+    r.data = body_bytes
+    r.read = MagicMock(side_effect=lambda n=None: (
+        body_bytes if n is None else body_bytes[:n]
+    ))
+    r.release_conn = MagicMock(return_value=None)
     return r
 
 
@@ -152,3 +190,23 @@ class TestUKCaselawAllowlist:
             UKCaselawProvider._validate_url(
                 "https://caselaw.nationalarchives.gov.uk/x#y"
             )
+
+
+class TestUKCaselawResponseSizeCap:
+    """P1-3 audit fix — 2 MiB response body cap per DEC-041 SSRF
+    defense-in-depth. A malicious upstream returning a 3 MB body
+    must be rejected by the size cap; the provider returns [] and
+    logs a warning."""
+
+    def test_response_size_cap_enforced(self, caplog):
+        import logging
+        oversize_body = b"x" * (3 * 1024 * 1024)  # 3 MiB > 2 MiB cap
+        http = MagicMock()
+        http.request.return_value = _mock_response(200, oversize_body)
+        provider = UKCaselawProvider(http=http)
+        with caplog.at_level(logging.WARNING):
+            assert provider.search("q") == []
+        assert any(
+            "size cap" in rec.message.lower()
+            for rec in caplog.records
+        )

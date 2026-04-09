@@ -48,7 +48,13 @@ class TestErasureRBAC:
         mock_pii.table.query.return_value = {"Items": []}
         mock_pii.delete_by_subject_ids.return_value = 0
         mock_pii_cls.return_value = mock_pii
-        mock_dynamo_cls.return_value = MagicMock()
+        mock_dynamo = MagicMock()
+        # P1-10: configure query explicitly so the external sweep
+        # sees a valid empty page instead of a MagicMock stub.
+        mock_dynamo.table.query.return_value = {
+            "Items": [], "LastEvaluatedKey": None,
+        }
+        mock_dynamo_cls.return_value = mock_dynamo
         mock_chroma.return_value = MagicMock()
 
         event = _make_erasure_event(role="admin")
@@ -67,7 +73,13 @@ class TestErasureRBAC:
         mock_pii.table.query.return_value = {"Items": []}
         mock_pii.delete_by_subject_ids.return_value = 0
         mock_pii_cls.return_value = mock_pii
-        mock_dynamo_cls.return_value = MagicMock()
+        mock_dynamo = MagicMock()
+        # P1-10: configure query explicitly so the external sweep
+        # sees a valid empty page instead of a MagicMock stub.
+        mock_dynamo.table.query.return_value = {
+            "Items": [], "LastEvaluatedKey": None,
+        }
+        mock_dynamo_cls.return_value = mock_dynamo
         mock_chroma.return_value = MagicMock()
 
         event = _make_erasure_event(role="tech_lead")
@@ -167,6 +179,11 @@ class TestErasureCrossStore:
 
         # Setup DynamoStore mock
         mock_dynamo = MagicMock()
+        # P1-10: configure .table.query so the external sweep
+        # sees an empty page.
+        mock_dynamo.table.query.return_value = {
+            "Items": [], "LastEvaluatedKey": None,
+        }
         mock_dynamo_cls.return_value = mock_dynamo
 
         # Setup ChromaDB mock — one collection with matching chunk
@@ -218,7 +235,12 @@ class TestErasureCrossStore:
         mock_pii.delete_by_subject_ids.return_value = 1
         mock_pii_cls.return_value = mock_pii
 
-        mock_dynamo_cls.return_value = MagicMock()
+        mock_dynamo = MagicMock()
+        # P1-10: configure .table.query explicitly.
+        mock_dynamo.table.query.return_value = {
+            "Items": [], "LastEvaluatedKey": None,
+        }
+        mock_dynamo_cls.return_value = mock_dynamo
 
         # ChromaDB works
         mock_chroma_client = MagicMock()
@@ -253,7 +275,14 @@ class TestErasureCrossStore:
         mock_pii.delete_by_subject_ids.side_effect = Exception("DynamoDB error")
         mock_pii_cls.return_value = mock_pii
 
-        mock_dynamo_cls.return_value = MagicMock()
+        mock_dynamo = MagicMock()
+        # Configure query to return an empty page so the defensive
+        # guards in _erasure_delete_external_artifacts don't log
+        # false-positive shape-drift warnings.
+        mock_dynamo.table.query.return_value = {
+            "Items": [], "LastEvaluatedKey": None,
+        }
+        mock_dynamo_cls.return_value = mock_dynamo
         mock_get_chroma.side_effect = Exception("EFS unavailable")
         mock_s3.delete_object.side_effect = Exception("S3 unavailable")
 
@@ -264,3 +293,156 @@ class TestErasureCrossStore:
         body = json.loads(result["body"])
         assert body["erased"] is False
         assert len(body["errors"]) > 0
+
+
+# =============================================================
+# P1-10 — external artifact sweep (EXTCACHE# + EXTBUDGET#)
+# =============================================================
+
+
+class TestErasureExternalArtifacts:
+    """P1-10 audit fix — GDPR Art.17 completeness requires that
+    EXTCACHE# and EXTBUDGET# items for a tenant are swept during
+    erasure. The cache entries contain NORMALIZED English queries
+    that may still reflect PII from the original Bulgarian question
+    (even after router scrubbing, pseudonym UUIDs can be derived
+    from the original entity).
+
+    Uses moto directly to create real EXTCACHE/EXTBUDGET items
+    and verify the sweep path actually deletes them."""
+
+    def test_external_sweep_deletes_extcache_and_extbudget(self):
+        """Seed a tenant partition with EXTCACHE# and EXTBUDGET#
+        items via the real store classes, run the erasure handler,
+        and verify every item is gone."""
+        import secrets
+        import boto3
+        from moto import mock_aws
+
+        with mock_aws():
+            resource = boto3.resource(
+                "dynamodb", region_name="eu-central-1"
+            )
+            TABLE_NAME = "governium-test-tenant-data"
+            resource.create_table(
+                TableName=TABLE_NAME,
+                KeySchema=[
+                    {"AttributeName": "PK", "KeyType": "HASH"},
+                    {"AttributeName": "SK", "KeyType": "RANGE"},
+                ],
+                AttributeDefinitions=[
+                    {"AttributeName": "PK", "AttributeType": "S"},
+                    {"AttributeName": "SK", "AttributeType": "S"},
+                ],
+                BillingMode="PAY_PER_REQUEST",
+            )
+            table = resource.Table(TABLE_NAME)
+
+            # Seed 3 EXTCACHE# items and 1 EXTBUDGET# item under
+            # PK=TENANT#tenant_abc (the tenant the erasure handler
+            # will target).
+            for i in range(3):
+                table.put_item(Item={
+                    "PK": "TENANT#tenant_abc",
+                    "SK": f"EXTCACHE#hash{i}",
+                    "results": "[]",
+                    "content_hmac": "stub",
+                    "hmac_key_version": "v1",
+                    "ttl": 999999999,
+                })
+            table.put_item(Item={
+                "PK": "TENANT#tenant_abc",
+                "SK": "EXTBUDGET#2026-04",
+                "count": 42,
+            })
+            # Seed an item under a DIFFERENT tenant that MUST survive.
+            table.put_item(Item={
+                "PK": "TENANT#other_tenant",
+                "SK": "EXTCACHE#leave_me_alone",
+                "results": "[]",
+                "content_hmac": "stub",
+                "hmac_key_version": "v1",
+                "ttl": 999999999,
+            })
+
+            # Build a real DynamoStore bound to the moto resource
+            # and substitute it via a factory patch.
+            from contract_agent.state.dynamo_store import DynamoStore
+            from contract_agent.handler import erasure_handler
+
+            real_store = DynamoStore(
+                TABLE_NAME, dynamodb_resource=resource,
+            )
+            # Skip the actual audit write (append_audit) since we
+            # don't have HMAC keys configured in this test — the
+            # erasure flow swallows audit failures.
+            original_append = real_store.append_audit
+            real_store.append_audit = MagicMock(return_value=None)
+
+            def _factory(table_name):
+                return real_store
+
+            with patch(
+                "contract_agent.handler.DYNAMODB_TABLE", TABLE_NAME,
+            ), patch(
+                "contract_agent.handler.DynamoStore",
+                side_effect=_factory,
+            ), patch(
+                "contract_agent.handler._get_chromadb_client",
+                return_value=MagicMock(
+                    get_collection=MagicMock(
+                        side_effect=Exception("no collection"),
+                    ),
+                ),
+            ), patch(
+                "contract_agent.handler._s3_client",
+            ), patch(
+                "contract_agent.handler.DynamoPiiStore",
+            ) as mock_pii_cls:
+                mock_pii = MagicMock()
+                mock_pii.table.query.return_value = {"Items": []}
+                mock_pii.delete_by_subject_ids.return_value = 0
+                mock_pii_cls.return_value = mock_pii
+
+                event = _make_erasure_event(
+                    tenant_id="tenant_abc", role="admin",
+                )
+                result = erasure_handler(event, None)
+
+            # Erasure succeeded.
+            assert result["statusCode"] == 200
+            body = json.loads(result["body"])
+            # All 4 target items should have been swept
+            # (3 EXTCACHE# + 1 EXTBUDGET#).
+            assert body["external_deleted"] == 4, (
+                f"Expected 4 external items swept, got "
+                f"{body['external_deleted']}. Body: {body}"
+            )
+
+            # Verify via direct DDB read: no EXTCACHE# or EXTBUDGET#
+            # items remain for tenant_abc.
+            from boto3.dynamodb.conditions import Key
+            remaining = table.query(
+                KeyConditionExpression=(
+                    Key("PK").eq("TENANT#tenant_abc")
+                    & Key("SK").begins_with("EXTCACHE#")
+                ),
+            )["Items"]
+            assert remaining == []
+
+            remaining_budget = table.query(
+                KeyConditionExpression=(
+                    Key("PK").eq("TENANT#tenant_abc")
+                    & Key("SK").begins_with("EXTBUDGET#")
+                ),
+            )["Items"]
+            assert remaining_budget == []
+
+            # Other tenant's item must survive (tenant isolation).
+            other = table.query(
+                KeyConditionExpression=(
+                    Key("PK").eq("TENANT#other_tenant")
+                    & Key("SK").begins_with("EXTCACHE#")
+                ),
+            )["Items"]
+            assert len(other) == 1

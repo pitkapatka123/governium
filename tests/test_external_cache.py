@@ -108,6 +108,42 @@ class TestCacheKeyDerivation:
         assert "-" in n
 
 
+class TestSeparatorInjectionDefense:
+    """P1-13 audit fix — DEC-045 preimage must not allow separator-
+    injection collisions. Length-prefixing each segment makes the
+    encoding unambiguous. Today tenant_ids are Cognito UUIDs so the
+    attack is not practical in production, but the invariant was
+    undefended."""
+
+    def test_separator_injection_does_not_collide(self):
+        k1 = build_cache_key("a|b", "c", "q", "en")
+        k2 = build_cache_key("a", "b|c", "q", "en")
+        k3 = build_cache_key("a", "b", "c|q", "en")
+        # All three must produce DIFFERENT hashes.
+        assert k1 != k2
+        assert k2 != k3
+        assert k1 != k3
+
+    def test_cache_key_golden_value(self):
+        """Lock the preimage format so accidental changes are caught.
+        The format is ``{len}:{value}`` per segment concatenated."""
+        import hashlib
+        key = build_cache_key("t", "p", "q", "en")
+        expected_preimage = "1:t1:p1:q2:en"
+        expected = hashlib.sha256(
+            expected_preimage.encode("utf-8")
+        ).hexdigest()
+        assert key == expected
+
+    def test_preimage_distinguishes_adjacent_segments(self):
+        """Extra belt-and-braces: segments of different lengths
+        that could otherwise pack differently don't collide."""
+        # "ab" + "c" should NOT equal "a" + "bc"
+        k1 = build_cache_key("ab", "c", "q", "en")
+        k2 = build_cache_key("a", "bc", "q", "en")
+        assert k1 != k2
+
+
 # =============================================================
 # DEC-042 — HMAC integrity
 # =============================================================

@@ -370,9 +370,12 @@ class TestSearchCap:
 
     def test_all_tools_available_with_zero_searches(self):
         """With no searches yet, all 4 always-available tools must be
-        returned.
+        returned. Restored the old structural invariants (T06+T07):
+        TOOL_DEFINITIONS has exactly 5 entries, every entry has a
+        non-empty description and input_schema, the 5th is the gated
+        external search tool.
 
-        Phase C note: TOOL_DEFINITIONS now has 5 entries (the 5th is
+        Phase C note: TOOL_DEFINITIONS has 5 entries (the 5th is
         search_external_case_law, DEC-047). That fifth entry is GATED by
         _should_offer_external_search and is dropped from the returned
         list unless (a) >=2 search_contract calls with LOW/NONE
@@ -391,6 +394,210 @@ class TestSearchCap:
         # Gated tool is dropped — the message is not a case-law question.
         assert "search_external_case_law" not in tool_names
         assert len(tools) == 4
+
+        # Structural invariants (restored from old coverage per P1-9
+        # audit fix T06+T07). These catch a regression where
+        # TOOL_DEFINITIONS was emptied or half-populated.
+        assert len(TOOL_DEFINITIONS) == 5, (
+            "TOOL_DEFINITIONS must contain exactly 5 entries. "
+            "If this fails, a tool was added or removed without "
+            "updating the test."
+        )
+        assert {t["name"] for t in TOOL_DEFINITIONS} == {
+            "determine_procedure",
+            "calculate_deadline",
+            "generate_notice",
+            "search_contract",
+            "search_external_case_law",
+        }
+        # Every entry has a non-empty description and input_schema.
+        for tool in TOOL_DEFINITIONS:
+            assert tool.get("description", "").strip(), (
+                f"{tool['name']} missing description"
+            )
+            assert tool.get("input_schema"), (
+                f"{tool['name']} missing input_schema"
+            )
+
+
+def _build_messages_with_n_low_confidence_searches(n: int) -> list:
+    """Helper for the P1-9 reachability test. Builds a messages list
+    that simulates n search_contract tool_use blocks on the assistant
+    side, each paired with a LOW-confidence tool_result so the
+    escalation gate's _max_confidence_seen() walker sees the LOW
+    signal."""
+    messages = [{"role": "user", "content": "case-law precedent question"}]
+    for i in range(n):
+        tu_id = f"srch_{i}"
+        messages.append({
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": tu_id,
+                    "name": "search_contract",
+                    "input": {"query": f"q{i}"},
+                },
+            ],
+        })
+        messages.append({
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": tu_id,
+                    "content": json.dumps({
+                        "results": [{"text": "snippet", "source": "doc.pdf"}],
+                        "confidence": "LOW",
+                        "result_count": 1,
+                    }),
+                },
+            ],
+        })
+    return messages
+
+
+class TestExternalSearchReachability:
+    """P1-9 audit fix — T06+T07 reachability.
+
+    The 5th tool (search_external_case_law) is not dead code. Under
+    the right preconditions (>=2 LOW searches + case-law keywords +
+    killswitches on) the gate opens and the tool is exposed in the
+    tool list. If a future refactor kills this path, the gate-open
+    tests below catch it before production."""
+
+    def test_search_external_case_law_reachable_under_gate_open(self, monkeypatch):
+        """Prove the 5th tool is reachable under at least one
+        well-defined combination of messages + user_message. Prevents
+        a silent dead-code regression."""
+        from contract_agent import config as cfg
+        monkeypatch.setattr(cfg, "EXTERNAL_SEARCH_ENABLED", "true")
+        monkeypatch.setattr(cfg, "EXTERNAL_PROVIDER_UK_CASELAW_ENABLED", "true")
+        monkeypatch.setattr(cfg, "EXTERNAL_PROVIDER_EURLEX_ENABLED", "true")
+        monkeypatch.setattr(cfg, "EXTERNAL_PROVIDER_UK_LEGISLATION_ENABLED", "true")
+        monkeypatch.setattr(cfg, "EXTERNAL_PROVIDER_UNCTAD_ENABLED", "true")
+        monkeypatch.setattr(cfg, "EXTERNAL_PROVIDER_WORLDBANK_ENABLED", "false")
+
+        messages = _build_messages_with_n_low_confidence_searches(2)
+        tools = _get_tools_for_call(
+            messages,
+            user_message="What is the precedent for arbitration court rulings?",
+        )
+        names = {t["name"] for t in tools}
+        assert "search_external_case_law" in names
+
+
+class TestDispatcherGateRecheck:
+    """P0-2 audit fix — Security S02.
+
+    The 5-condition escalation gate (DEC-047) is enforced both at
+    tool list construction time (_get_tools_for_call) AND at the
+    dispatcher (execute_tool). The second enforcement is defense-
+    in-depth: a prompt-injection attempt that smuggles a
+    search_external_case_law tool_use block into the messages
+    history on a turn where the gate was closed must be refused
+    BEFORE the router's HTTP layer is touched.
+    """
+
+    def test_gate_closed_dispatcher_refuses_execution(self):
+        """Direct call to execute_tool with zero prior searches and
+        an empty user_message: the gate is closed (condition #1
+        fails) so the dispatcher returns STATUS_GATE_CLOSED and
+        the router is never invoked."""
+        from contract_agent.agent import execute_tool
+        from contract_agent.data.external.types import STATUS_GATE_CLOSED
+
+        # Patch the router's search_external to assert it is NOT
+        # called. Use a sentinel that would raise if invoked.
+        with patch(
+            "contract_agent.data.external.router.search_external"
+        ) as mock_search:
+            result = execute_tool(
+                "search_external_case_law",
+                {"query": "case law"},
+                data_source=MagicMock(),
+                messages=[],
+                user_message="",
+            )
+            # Router was never called.
+            assert mock_search.call_count == 0
+
+        parsed = json.loads(result)
+        assert parsed["status"] == STATUS_GATE_CLOSED
+        assert parsed["results"] == []
+        assert "not available" in parsed["warning"].lower()
+
+    def test_gate_closed_smuggled_tool_use_block_refused(self):
+        """Prompt-injection smuggle path: the messages history
+        contains a FAKE assistant tool_use block for
+        search_external_case_law on a turn where the real gate
+        would be closed (the user message is not a case-law
+        question). The dispatcher refuses via the re-check."""
+        from contract_agent.agent import execute_tool
+        from contract_agent.data.external.types import STATUS_GATE_CLOSED
+
+        # Messages: user sends a NON-case-law question. An attacker
+        # somehow got Opus to emit a tool_use for search_external_case_law.
+        messages = [
+            {"role": "user", "content": "What's the weather today?"},
+        ]
+        with patch(
+            "contract_agent.data.external.router.search_external"
+        ) as mock_search:
+            result = execute_tool(
+                "search_external_case_law",
+                {"query": "something"},
+                data_source=MagicMock(),
+                messages=messages,
+                user_message="What's the weather today?",
+            )
+            assert mock_search.call_count == 0
+
+        parsed = json.loads(result)
+        assert parsed["status"] == STATUS_GATE_CLOSED
+
+    def test_gate_open_dispatcher_allows_execution(self, monkeypatch):
+        """Happy path: gate conditions all met → dispatcher proceeds
+        into the router. Verifies the gate re-check is not a hard
+        block on all external searches, only on gate-closed ones."""
+        from contract_agent.agent import execute_tool
+        from contract_agent import config as cfg
+
+        monkeypatch.setattr(cfg, "EXTERNAL_SEARCH_ENABLED", "true")
+        monkeypatch.setattr(cfg, "EXTERNAL_PROVIDER_UK_CASELAW_ENABLED", "true")
+        monkeypatch.setattr(cfg, "EXTERNAL_PROVIDER_EURLEX_ENABLED", "false")
+        monkeypatch.setattr(cfg, "EXTERNAL_PROVIDER_UK_LEGISLATION_ENABLED", "false")
+        monkeypatch.setattr(cfg, "EXTERNAL_PROVIDER_UNCTAD_ENABLED", "false")
+        monkeypatch.setattr(cfg, "EXTERNAL_PROVIDER_WORLDBANK_ENABLED", "false")
+
+        messages = _build_messages_with_n_low_confidence_searches(2)
+        with patch(
+            "contract_agent.data.external.router.search_external"
+        ) as mock_search:
+            mock_search.return_value = {
+                "status": "ok",
+                "results": [],
+                "result_count": 0,
+                "providers_queried": ["uk_caselaw"],
+                "providers_succeeded": ["uk_caselaw"],
+                "providers_failed": [],
+                "providers_skipped": [],
+                "cache_hit": False,
+            }
+            result = execute_tool(
+                "search_external_case_law",
+                {"query": "arbitration precedent"},
+                data_source=MagicMock(),
+                messages=messages,
+                user_message=(
+                    "What is the precedent for arbitration court rulings?"
+                ),
+            )
+            # Gate open → router IS called.
+            assert mock_search.call_count == 1
+
+        parsed = json.loads(result)
+        assert parsed["status"] == "ok"
 
 
 # =============================================================

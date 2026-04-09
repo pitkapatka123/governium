@@ -476,14 +476,34 @@ def _erasure_delete_external_artifacts(dynamo_store, tenant_id):
                     )
                     break
                 response = dynamo_store.table.query(**query_kwargs)
-                # Defensive: if the test mock or a malformed boto3
-                # response returns a non-dict or a non-list Items, treat
-                # as an empty page and stop. Same discipline as the
-                # existing Step A PII scan.
+                # P1-2 audit fix: response-shape drift from DynamoDB
+                # is possible in edge cases (connection errors, boto3
+                # version drift, malformed test mocks). We guard
+                # against non-dict responses and non-list Items
+                # fields. Note: Step A (_erasure_find_affected_files)
+                # does NOT have these guards — it trusts the boto3
+                # response shape. This function is stricter because
+                # the external artifact sweep is a newer addition
+                # with less field-tested call patterns. Both breaks
+                # are logged at WARNING so ops sees them during an
+                # actual shape-drift incident (the original F02
+                # silent-break was the audit finding).
                 if not isinstance(response, dict):
+                    logger.warning(
+                        "External erasure sweep aborted: DynamoDB "
+                        "response is not a dict, got %s for "
+                        "prefix=%s tenant=%s",
+                        type(response).__name__, sk_prefix, tenant_id,
+                    )
                     break
                 items = response.get("Items", [])
                 if not isinstance(items, list):
+                    logger.warning(
+                        "External erasure sweep aborted: 'Items' "
+                        "field is not a list, got %s for prefix=%s "
+                        "tenant=%s",
+                        type(items).__name__, sk_prefix, tenant_id,
+                    )
                     break
                 for item in items:
                     try:

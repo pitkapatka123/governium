@@ -246,6 +246,55 @@ def _cross_check_bypass(rounds, **kwargs):
     return {"contradictions": [], "scope_warning": False}
 
 
+def _extract_external_tool_result(call_args_list) -> dict | None:
+    """P0-4 + P0-5 audit fix: inspect what the router actually wrote
+    into the tool_result message sent back into Bedrock, not what
+    the final scripted response said.
+
+    Walks every mock_invoke call, every messages argument, every
+    message's content list, and returns the LATEST tool_result
+    block whose content parses as a JSON dict with a ``status``
+    field (the canonical shape of a search_external_case_law
+    response). Returns None if no such block exists.
+
+    The check on the ``status`` field is the discriminator between
+    search_contract results (which have ``confidence`` but not
+    ``status``) and search_external_case_law results (which always
+    have ``status``)."""
+    latest_tool_result = None
+    for call in call_args_list:
+        messages = None
+        if len(call.args) >= 1 and isinstance(call.args[0], list):
+            messages = call.args[0]
+        else:
+            messages = call.kwargs.get("messages")
+        if not messages:
+            continue
+        for msg in messages:
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") != "tool_result":
+                    continue
+                raw = block.get("content", "")
+                if isinstance(raw, list):
+                    # Bedrock can nest content as a list of blocks.
+                    # Flatten to a string.
+                    raw = json.dumps(raw, default=str)
+                if not isinstance(raw, str):
+                    continue
+                try:
+                    parsed = json.loads(raw)
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if isinstance(parsed, dict) and "status" in parsed:
+                    latest_tool_result = parsed
+    return latest_tool_result
+
+
 # ---------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------
@@ -324,6 +373,38 @@ class TestObrasconBenchmark:
         # Metadata must record that the external tool was called.
         assert "search_external_case_law" in metadata["tools_called"]
 
+        # ---- P0-5 audit fix: non-tautological assertion ----
+        # The previous version of this test only asserted the final
+        # scripted response text, which is controlled by the mock
+        # and therefore trivially passed. The new assertion inspects
+        # the tool_result message the ROUTER actually emitted into
+        # the Bedrock invoke payload. If the router dropped the
+        # citation, mangled the title, misserialized the result,
+        # or never produced a real tool_result, THIS is the check
+        # that catches it.
+        tool_result = _extract_external_tool_result(mock_invoke.call_args_list)
+        assert tool_result is not None, (
+            "Router did not emit a search_external_case_law tool_result "
+            "into any Bedrock invoke payload"
+        )
+        # The router's output must have the canonical status...
+        assert tool_result.get("status") in ("ok", "cache_hit"), (
+            f"Unexpected router status: {tool_result.get('status')}"
+        )
+        # ...and the result payload (flattened to a string) must
+        # carry the canonical case name and citation. This bypasses
+        # the wrapped <untrusted_external_source> tags by searching
+        # the JSON blob.
+        tool_result_blob = json.dumps(tool_result, default=str, ensure_ascii=False)
+        assert "Obrascon Huarte Lain" in tool_result_blob, (
+            f"Router's tool_result did not contain the canonical case "
+            f"name. Content: {tool_result_blob[:500]}"
+        )
+        assert "[2014] EWHC 1028" in tool_result_blob, (
+            f"Router's tool_result did not contain the canonical "
+            f"citation. Content: {tool_result_blob[:500]}"
+        )
+
     @patch("contract_agent.data.reranker.check_cross_contradictions", side_effect=_cross_check_bypass)
     @patch("contract_agent.data.reranker.rerank_results", side_effect=_reranker_bypass)
     @patch("contract_agent.agent.llm_client.invoke")
@@ -370,9 +451,37 @@ class TestObrasconBenchmark:
 
         # Must say "temporarily unavailable" per the fail-closed contract.
         assert "temporarily unavailable" in response_text.lower()
-        # Must NOT invent the famous citation.
-        assert "Obrascon" not in response_text
+        # Must NOT invent the famous citation — DEC-019 / DEC-050
+        # enforcement. The agent must not fabricate case-law
+        # citations from training memory under the fail-closed path.
+        assert "Obrascon" not in response_text, (
+            "Agent fabricated the Obrascon citation from training "
+            "memory under fail-closed path. DEC-019 / DEC-050 violation."
+        )
         assert "[2014] EWHC 1028" not in response_text
+
+        # ---- P0-4 audit fix: non-tautological assertion ----
+        # Inspect the router's ACTUAL tool_result payload. The
+        # router must emit STATUS_ALL_PROVIDERS_FAILED — NOT an
+        # ok-with-empty-results silent shim. Without this check
+        # the test would pass even if the router regressed to
+        # "return STATUS_OK with an empty list when everything
+        # fails".
+        from contract_agent.data.external.types import (
+            STATUS_ALL_PROVIDERS_FAILED,
+        )
+        tool_result = _extract_external_tool_result(mock_invoke.call_args_list)
+        assert tool_result is not None, (
+            "Router did not emit a search_external_case_law tool_result "
+            "— cannot verify fail-closed contract without the payload"
+        )
+        assert tool_result.get("status") == STATUS_ALL_PROVIDERS_FAILED, (
+            f"Router did not emit STATUS_ALL_PROVIDERS_FAILED on the "
+            f"fail-closed path. Got status={tool_result.get('status')!r}"
+        )
+        assert tool_result.get("results") == [], (
+            f"Router emitted non-empty results on the fail-closed path"
+        )
 
     @patch("contract_agent.data.reranker.check_cross_contradictions", side_effect=_cross_check_bypass)
     @patch("contract_agent.data.reranker.rerank_results", side_effect=_reranker_bypass)

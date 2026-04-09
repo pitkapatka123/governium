@@ -261,7 +261,9 @@ def _validate_tool_input(tool_name: str, tool_input: dict) -> str | None:
 def execute_tool(tool_name: str, tool_input: dict, data_source,
                  project_context: str = "",
                  tenant_id: str = "",
-                 session_id: str = "") -> str:
+                 session_id: str = "",
+                 messages: list | None = None,
+                 user_message: str = "") -> str:
     # Validate input schema before execution
     validation_error = _validate_tool_input(tool_name, tool_input)
     if validation_error:
@@ -302,6 +304,47 @@ def execute_tool(tool_name: str, tool_input: dict, data_source,
 
         return json.dumps(response_data, ensure_ascii=False, default=str)
     elif tool_name == "search_external_case_law":
+        # P0-2 audit fix (Security S02): re-enforce the 5-condition
+        # DEC-047 escalation gate HERE, at the dispatcher, before
+        # calling into the router. The gate is ALSO enforced at tool
+        # list construction time (_get_tools_for_call) — this is
+        # defense-in-depth. If a compromised prompt or a malicious
+        # tool_use block smuggled past _get_tools_for_call reaches
+        # execute_tool, we refuse it without firing the router.
+        #
+        # Why check here instead of relying on _get_tools_for_call:
+        # the tool list filter drops search_external_case_law from
+        # the tools parameter sent on the NEXT Bedrock call, but
+        # that does not stop a tool_use block that is ALREADY in
+        # the current response from being dispatched. A prompt
+        # injection that successfully coerces Opus into emitting a
+        # tool_use block for search_external_case_law on a turn
+        # where the gate should have been closed would otherwise
+        # reach the router unchecked. The router's killswitch and
+        # budget counters would still fire, but the 5-condition
+        # gate contract would be broken.
+        if not _should_offer_external_search(messages or [], user_message or ""):
+            logger.warning(
+                "search_external_case_law invoked but escalation gate "
+                "is closed (possible prompt-injection smuggling). "
+                "Rejecting without calling the router."
+            )
+            from .data.external.types import STATUS_GATE_CLOSED
+            return json.dumps({
+                "status": STATUS_GATE_CLOSED,
+                "results": [],
+                "result_count": 0,
+                "providers_queried": [],
+                "providers_succeeded": [],
+                "providers_failed": [],
+                "providers_skipped": [],
+                "cache_hit": False,
+                "warning": (
+                    "External case-law search is not available for this "
+                    "turn. Do not retry."
+                ),
+            }, ensure_ascii=False)
+
         # DEC-053: lazy import of the external search router so
         # `import contract_agent.agent` does not transitively import
         # urllib3, xml.etree, or the provider modules. Cold-start
@@ -335,7 +378,9 @@ def execute_tool(tool_name: str, tool_input: dict, data_source,
 def execute_tool_with_retry(tool_name: str, tool_input: dict, data_source,
                            project_context: str = "",
                            tenant_id: str = "",
-                           session_id: str = "") -> str:
+                           session_id: str = "",
+                           messages: list | None = None,
+                           user_message: str = "") -> str:
     """Execute tool with retries. On final failure, return safe error (no internal details)."""
     for attempt in range(TOOL_RETRIES + 1):
         try:
@@ -344,6 +389,8 @@ def execute_tool_with_retry(tool_name: str, tool_input: dict, data_source,
                 project_context=project_context,
                 tenant_id=tenant_id,
                 session_id=session_id,
+                messages=messages,
+                user_message=user_message,
             )
         except Exception as e:
             # Log full error internally but never expose internals to the model (H-02)
@@ -908,11 +955,16 @@ def _run_tool_loop(response, messages, system_prompt, data_source,
             tb_name = _block_get(tb, "name")
             tb_input = _block_get(tb, "input") or {}
             tb_id = _block_get(tb, "id")
+            # P0-2: pass messages + user_message to the dispatcher so
+            # the search_external_case_law branch can re-check the
+            # escalation gate before firing the router.
             result = execute_tool_with_retry(
                 tb_name, tb_input, data_source,
                 project_context=project_context,
                 tenant_id=tenant_id,
                 session_id=session_id,
+                messages=messages,
+                user_message=user_message,
             )
             tool_results.append({
                 "type": "tool_result",

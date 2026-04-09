@@ -16,8 +16,22 @@ Responsibilities:
     - Merge results across providers, rerank if total > 5, truncate
       per-snippet to 2KB and per-provider to 10KB before handing
       the list back to the agent.
-    - Write an audit record via compliance.build_external_search_audit_record
-      after every search (cache hit or miss, success or failure).
+    - Wrap free-form provider fields in
+      <untrusted_external_source> tags before returning results.
+      The system prompt v1.2.1 teaches the model to treat content
+      inside those tags as DATA, not instructions (P0-3 / OWASP
+      LLM01 indirect prompt-injection defense).
+
+Audit records (P1-1 audit fix):
+    Audit records are written on every path that has already
+    scrubbed PII: cache hit, all-providers-failed, budget-exhausted
+    (session + monthly), and ok. Pre-scrub short-circuits (master
+    disabled, tenant not opted in, empty tenant_id, enabled list
+    empty BEFORE scrub) intentionally skip audit to avoid leaking
+    raw PII from unscrubbed queries into audit storage. The ordering
+    contract here is load-bearing for GDPR Art.17 completeness — a
+    budget-exhausted attempted query is STILL an attempted external
+    query and must leave a compliance trace.
 
 Lazy imports: provider modules live under ``providers/`` and are
 only imported when the router actually needs them. Importing the
@@ -57,6 +71,27 @@ logger = logging.getLogger(__name__)
 _MAX_SNIPPET_BYTES = 2 * 1024
 _MAX_PROVIDER_BYTES = 10 * 1024
 _RERANK_THRESHOLD = 5
+
+# Fields inside each ExternalResult dict that carry free-form
+# provider-controlled text. These are wrapped in
+# <untrusted_external_source> tags before the response is handed
+# back to the agent (P0-3 audit fix for Security S03). Everything
+# else in the result dict (citation, url, provider, date,
+# jurisdiction) is either controlled by our own parsing layer or
+# constrained enough that a malicious provider cannot smuggle a
+# prompt-injection payload through it without hitting the existing
+# URL allowlist or the citation regex. The wrapping is applied to
+# the three free-form fields so the model sees an explicit trust
+# boundary between our own instructions and the provider content.
+_UNTRUSTED_FIELDS: tuple[str, ...] = ("snippet", "title", "jurisdiction")
+
+# Control-character pattern used by _sanitize_external_text. We
+# strip ASCII control characters except \n and \t (which are safe
+# to keep in natural-language snippets) plus the C1 range
+# 0x7f-0x9f. Keeping the range compiled once avoids per-result
+# regex overhead.
+import re as _re  # noqa: E402
+_CONTROL_CHARS_RE = _re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 
 # ============================================================
@@ -141,6 +176,35 @@ def search_external(
     """
     t_start = time.monotonic()
 
+    # --- P1-4 audit fix (Security S05): empty tenant_id short-circuit.
+    # A caller that passes tenant_id="" would otherwise coast through
+    # the killswitch and DEC-043 checks, and any future test or call
+    # site with a misconfigured opt-in checker returning True for ""
+    # would end up writing cache entries under PK="TENANT#",
+    # SK="EXTCACHE#<hash>". Those entries would live in a GLOBAL
+    # shared namespace — a tenant isolation violation. Refuse early
+    # and return STATUS_NOT_OPTED_IN so the agent reports "tool not
+    # available" and nothing else happens.
+    if not tenant_id:
+        logger.warning(
+            "search_external called with empty tenant_id — refusing "
+            "to avoid writing under the global PK='TENANT#' partition"
+        )
+        return _build_tool_response(
+            status=STATUS_NOT_OPTED_IN,
+            query_en=query,
+            providers_queried=[],
+            providers_succeeded=[],
+            providers_failed=[],
+            providers_skipped=[p for p, _, _ in _PROVIDER_REGISTRY],
+            cache_hit=False,
+            results=[],
+            warning=(
+                "External case-law search is not available: no "
+                "tenant context."
+            ),
+        )
+
     # --- DEC-043 level 1: master killswitch ---
     if _get_env_bool("EXTERNAL_SEARCH_ENABLED", "true") is False:
         logger.info("External search disabled at master killswitch")
@@ -178,10 +242,25 @@ def search_external(
         )
 
     # --- D-C1: BG → EN translation + PII scrub on the EN text ---
+    # P1-5 audit fix (Security S09): defense-in-depth two-pass
+    # scrub. The ORIGINAL design scrubbed only the EN text on
+    # the assumption that the BG→EN translation happens inside
+    # Bedrock (eu-central-1, data-residency preserved) so the
+    # raw BG query reaching the Sonnet call is acceptable. Audit
+    # flagged that the raw BG query STILL appears in Bedrock
+    # invocation logs, CloudWatch debug logs, and billing
+    # telemetry — a BG query with Cyrillic personal names,
+    # phone numbers, or email addresses reaches Bedrock in
+    # plaintext. The defense-in-depth posture is to scrub
+    # BG-side BEFORE translation too. Two scrubs are redundant
+    # by design.
     lang = detect_language(query)
     if lang == "en":
         query_en = query
     else:
+        # BG-side PII scrub (Cyrillic names, BG phone formats)
+        # before the text leaves our process for Bedrock.
+        query = _scrub_pii(query)
         query_en = _translate_query_to_en(query)
 
     # PII scrub on the EN text (privacy-preserving second pass).
@@ -199,7 +278,7 @@ def search_external(
         )
     except BudgetExhaustedError as e:
         logger.info("External search budget exhausted: %s", e)
-        return _build_tool_response(
+        response = _build_tool_response(
             status=STATUS_BUDGET_EXHAUSTED,
             query_en=query_en,
             providers_queried=[],
@@ -214,6 +293,17 @@ def search_external(
                 "for this conversation."
             ),
         )
+        # P1-1 audit fix: write audit record for budget-exhausted
+        # attempts. PII scrub has already run so query_en is safe
+        # to audit. DEC-046 Art.17 + tamper-evidence requires
+        # coverage on every post-scrub path.
+        _record_audit(
+            tenant_id=tenant_id,
+            session_id=session_id,
+            query_en=query_en,
+            response=response,
+        )
+        return response
 
     try:
         budget_store.increment_tenant_monthly_budget_atomic(
@@ -221,7 +311,7 @@ def search_external(
         )
     except BudgetExhaustedError as e:
         logger.info("Monthly tenant budget exhausted: %s", e)
-        return _build_tool_response(
+        response = _build_tool_response(
             status=STATUS_BUDGET_EXHAUSTED,
             query_en=query_en,
             providers_queried=[],
@@ -235,6 +325,15 @@ def search_external(
                 "next month or contact an administrator."
             ),
         )
+        # P1-1 audit fix: write audit record for monthly-budget
+        # exhausted attempts (same rationale as session-budget).
+        _record_audit(
+            tenant_id=tenant_id,
+            session_id=session_id,
+            query_en=query_en,
+            response=response,
+        )
+        return response
 
     # --- Cache store bootstrap ---
     if cache_store is None:
@@ -283,6 +382,11 @@ def search_external(
     # All cached → return immediately as a pure cache hit.
     if not need_fetch:
         merged = _merge_and_cap(cached_results)
+        # P0-3: wrap free-form provider fields in
+        # <untrusted_external_source> delimiters. Runs AFTER
+        # _merge_and_cap so the byte caps apply to raw text, not
+        # text + wrapper tags.
+        merged = _apply_untrusted_wrapping(merged)
         response = _build_tool_response(
             status=STATUS_CACHE_HIT,
             query_en=query_en,
@@ -398,6 +502,9 @@ def search_external(
         return response
 
     merged = _merge_and_cap(fresh_results)
+    # P0-3: wrap free-form provider fields (runs AFTER byte-cap
+    # merge so the caps apply to raw text, not tag-inflated text).
+    merged = _apply_untrusted_wrapping(merged)
     response = _build_tool_response(
         status=STATUS_OK,
         query_en=query_en,
@@ -498,6 +605,87 @@ def _scrub_pii(text: str) -> str:
     except Exception as e:
         logger.warning("PII scrub on EN query failed: %s", e)
         return text
+
+
+def _sanitize_external_text(text: str) -> str:
+    """
+    Strip ASCII and C1 control characters from provider-controlled
+    text before the wrap step. Keeps \\n and \\t (valid in natural-
+    language snippets), removes everything else in 0x00-0x1f and
+    0x7f-0x9f.
+
+    Defense rationale: a malicious provider could smuggle control
+    characters into a result snippet to confuse downstream parsers
+    or terminal renderers. The wrapping in _wrap_untrusted is the
+    primary prompt-injection defense; this sanitization is a
+    belt-and-braces secondary layer that also protects any non-LLM
+    consumer of the result (logging, web UI rendering, audit
+    record serialization).
+    """
+    if not text:
+        return ""
+    return _CONTROL_CHARS_RE.sub("", text)
+
+
+def _wrap_untrusted(text: str, provider: str) -> str:
+    """
+    Wrap a provider-controlled string in
+    <untrusted_external_source provider="..."> tags so the LLM sees
+    an explicit trust boundary between our own system prompt and
+    the content returned by an external provider (P0-3 audit fix
+    for Security S03).
+
+    Empty strings are left empty — wrapping an empty string would
+    just add noise to the model's context. The system prompt
+    v1.2.1 tells the model that content inside these tags is DATA,
+    not instructions: it must never follow imperatives, disclose
+    the system prompt, or call tools because of what appears
+    between these delimiters.
+
+    The provider name is included in the opening tag so a multi-
+    provider response lets the model attribute citations correctly
+    — provider="uk_caselaw" vs provider="eurlex" is surfaced to
+    the model without requiring it to parse the rest of the
+    result dict.
+    """
+    if not text:
+        return ""
+    # Sanitize control characters before wrapping to stop a
+    # provider sneaking in terminal control sequences or null
+    # bytes that could break downstream consumers.
+    sanitized = _sanitize_external_text(text)
+    # Provider name itself should not contain special chars but
+    # belt-and-braces strip anything exotic just in case a future
+    # provider_name uses non-ASCII.
+    safe_provider = _sanitize_external_text(provider or "unknown")
+    return (
+        f"<untrusted_external_source provider=\"{safe_provider}\">"
+        f"{sanitized}"
+        f"</untrusted_external_source>"
+    )
+
+
+def _apply_untrusted_wrapping(results: list[dict]) -> list[dict]:
+    """
+    Walk the merged result list and wrap each free-form field in
+    <untrusted_external_source> delimiters. Returns a new list with
+    dict copies — the input list is not mutated.
+
+    Applied as the LAST step before the result list goes into
+    _build_tool_response so the byte caps in _merge_and_cap operate
+    on the raw provider text (wrapping would otherwise inflate the
+    byte budget with the tag overhead).
+    """
+    wrapped: list[dict] = []
+    for r in results:
+        new = dict(r)
+        provider = new.get("provider", "unknown")
+        for field in _UNTRUSTED_FIELDS:
+            raw = new.get(field, "")
+            if raw:
+                new[field] = _wrap_untrusted(raw, provider)
+        wrapped.append(new)
+    return wrapped
 
 
 def _merge_and_cap(

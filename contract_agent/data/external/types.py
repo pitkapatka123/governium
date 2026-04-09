@@ -83,3 +83,11 @@ STATUS_ALL_PROVIDERS_FAILED = "all_providers_failed"
 STATUS_BUDGET_EXHAUSTED = "budget_exhausted"
 STATUS_DISABLED = "disabled"
 STATUS_NOT_OPTED_IN = "not_opted_in"
+# P0-2 audit fix: dispatcher-level gate rejection. Returned by
+# agent.execute_tool when the 5-condition escalation gate is closed
+# for the current turn but the model emits a tool_use block for
+# search_external_case_law anyway (e.g. via prompt injection
+# smuggling a fake tool invocation into the messages history). The
+# router is NEVER called on this path — the dispatcher short-circuits
+# and the LLM is instructed via the system prompt to NOT retry.
+STATUS_GATE_CLOSED = "gate_closed"

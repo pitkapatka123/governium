@@ -96,15 +96,36 @@ def build_cache_key(
     """
     Derive the SHA-256 cache key for a single provider's result set.
 
-    The preimage is ``{tenant_id}|{provider_name}|{normalised}|{lang}``
-    encoded as UTF-8. tenant_id being in the preimage is the DEC-045
-    defense-in-depth guarantee: even if a future refactor reuses this
-    key outside a per-tenant partition, tenants cannot collide.
+    DEC-045 preimage format (P1-13 audit fix): each segment is
+    length-prefixed as ``{len}:{value}`` and the four segments
+    are concatenated. tenant_id being in the preimage is the
+    defense-in-depth guarantee: even if a future refactor reuses
+    this key outside a per-tenant partition, tenants cannot
+    collide.
+
+    The ORIGINAL format used raw ``|`` separators
+    (``tenant|provider|query|lang``). That format was vulnerable
+    to separator-injection collisions: an adversarial tenant_id
+    containing ``|`` could collide with a different tenant +
+    provider combination. Today tenant_ids come from Cognito
+    UUIDs so this is not exploitable in production, but the
+    invariant was undefended. Length-prefixing each segment
+    makes the encoding unambiguous: parsing tenant_id="a|b",
+    provider="c" yields "1:a|b1:c..." vs tenant_id="a",
+    provider="b|c" yielding "1:a3:b|c..." — different hashes,
+    no collision.
+
+    Note: this change INVALIDATES any existing cache entries
+    because the hash format has changed. Acceptable because
+    (a) Phase C just shipped and production cache is empty,
+    (b) the 14-day TTL would age entries out anyway, (c) a
+    cache miss is a graceful fail-open — the router re-fetches.
 
     Returns the 64-character hex digest.
     """
     normalised = normalise_query(query_en)
-    preimage = f"{tenant_id}|{provider_name}|{normalised}|{language_tag}"
+    parts = [tenant_id, provider_name, normalised, language_tag]
+    preimage = "".join(f"{len(p)}:{p}" for p in parts)
     return hashlib.sha256(preimage.encode("utf-8")).hexdigest()
 
 

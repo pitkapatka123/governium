@@ -4,6 +4,7 @@ Tests for contract_agent/data/external/providers/uk_legislation.py.
 from __future__ import annotations
 
 import json
+import socket
 from unittest.mock import MagicMock
 
 import pytest
@@ -12,6 +13,20 @@ from contract_agent.data.external.base import AllowlistViolation
 from contract_agent.data.external.providers.uk_legislation import (
     UKLegislationProvider,
 )
+
+
+@pytest.fixture(autouse=True)
+def _mock_dns(monkeypatch):
+    """Hermetic DNS: resolve every allowlisted host to a public IP."""
+    def _fake_getaddrinfo(host, *args, **kwargs):
+        return [(
+            socket.AF_INET, socket.SOCK_STREAM, 6, "",
+            ("93.184.216.34", 0),
+        )]
+    monkeypatch.setattr(
+        "contract_agent.data.external.base.socket.getaddrinfo",
+        _fake_getaddrinfo,
+    )
 
 
 def _mock(status=200, data=None):
@@ -29,7 +44,12 @@ def _mock(status=200, data=None):
         }).encode()
     r = MagicMock()
     r.status = status
-    r.data = data
+    body_bytes = data if isinstance(data, bytes) else data.encode()
+    r.data = body_bytes
+    r.read = MagicMock(side_effect=lambda n=None: (
+        body_bytes if n is None else body_bytes[:n]
+    ))
+    r.release_conn = MagicMock(return_value=None)
     return r
 
 
@@ -66,3 +86,17 @@ class TestUKLegislation:
     def test_allowlist_rejects_other_host(self):
         with pytest.raises(AllowlistViolation):
             UKLegislationProvider._validate_url("https://other.example/x")
+
+    def test_response_size_cap_enforced(self, caplog):
+        """P1-3: 3 MiB body rejected by 2 MiB cap."""
+        import logging
+        oversize_body = b"x" * (3 * 1024 * 1024)
+        http = MagicMock()
+        http.request.return_value = _mock(200, oversize_body)
+        provider = UKLegislationProvider(http=http)
+        with caplog.at_level(logging.WARNING):
+            assert provider.search("q") == []
+        assert any(
+            "size cap" in rec.message.lower()
+            for rec in caplog.records
+        )

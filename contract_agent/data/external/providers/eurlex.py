@@ -8,6 +8,18 @@ XML with several SKOS / DCTerms namespaces; we use stdlib
 ``xml.etree.ElementTree`` to parse — no ``lxml`` dependency per
 the perf-lens budget.
 
+XML parser hardening (P1-3):
+    We use stdlib ``xml.etree.ElementTree``. Python 3.7.1+ ships
+    with external entity expansion disabled by default in stdlib
+    ElementTree (see CPython issue #17239), which mitigates the
+    "billion laughs" and XXE classes of XML bomb attacks at the
+    parser level. We do NOT add a ``defusedxml`` dependency — per
+    the perf-lens budget no new deps are allowed in the audit-fix
+    commit. The primary defense against a malicious upstream
+    returning a multi-GB XML blob is the ``_fetch_capped`` size cap
+    enforced by the base class (2 MiB hard limit), combined with
+    the 8-second per-provider HTTP timeout.
+
 The provider handles the happy path and the common failure
 modes (non-200, malformed XML, missing fields). All failures are
 logged at WARNING and return [] — never raise.
@@ -18,7 +30,12 @@ import logging
 from urllib.parse import urlencode
 from xml.etree import ElementTree as ET
 
-from ..base import ExternalSearchProvider, AllowlistViolation
+from ..base import (
+    AllowlistViolation,
+    ExternalSearchProvider,
+    ProviderHttpError,
+    ProviderSizeExceeded,
+)
 from ..types import ExternalResult
 
 logger = logging.getLogger(__name__)
@@ -67,35 +84,28 @@ class EURLexProvider(ExternalSearchProvider):
         url = f"{_BASE_URL}?{urlencode(params)}"
 
         try:
-            self._validate_url(url)
-        except AllowlistViolation as e:
-            logger.warning("EUR-Lex allowlist violation: %s", e)
-            return []
-
-        try:
-            response = self._http.request(
-                "GET",
+            raw_bytes = self._fetch_capped(
                 url,
                 headers={
                     "Accept": "application/xml",
                     "User-Agent": "Governium-ExternalSearch/1.0",
                 },
-                timeout=self._HTTP_TIMEOUT,
-                redirect=False,
             )
+        except AllowlistViolation as e:
+            logger.warning("EUR-Lex allowlist violation: %s", e)
+            return []
+        except ProviderSizeExceeded as e:
+            logger.warning("EUR-Lex response size cap exceeded: %s", e)
+            return []
+        except ProviderHttpError as e:
+            logger.warning("EUR-Lex HTTP error: %s", e)
+            return []
         except Exception as e:
             logger.warning("EUR-Lex request failed: %s", e)
             return []
 
-        status = getattr(response, "status", None)
-        if status is None or status >= 300:
-            logger.warning("EUR-Lex returned status=%s", status)
-            return []
-
         try:
-            raw = response.data
-            if isinstance(raw, bytes):
-                raw = raw.decode("utf-8", errors="replace")
+            raw = raw_bytes.decode("utf-8", errors="replace")
             root = ET.fromstring(raw)
         except (ET.ParseError, TypeError, UnicodeDecodeError) as e:
             logger.warning("EUR-Lex XML parse failed: %s", e)

@@ -15,7 +15,12 @@ import json
 import logging
 from urllib.parse import urlencode
 
-from ..base import ExternalSearchProvider, AllowlistViolation
+from ..base import (
+    AllowlistViolation,
+    ExternalSearchProvider,
+    ProviderHttpError,
+    ProviderSizeExceeded,
+)
 from ..types import ExternalResult
 
 logger = logging.getLogger(__name__)
@@ -48,35 +53,30 @@ class UKLegislationProvider(ExternalSearchProvider):
         url = f"{_BASE_URL}?{urlencode(params)}"
 
         try:
-            self._validate_url(url)
-        except AllowlistViolation as e:
-            logger.warning("UK Legislation allowlist violation: %s", e)
-            return []
-
-        try:
-            response = self._http.request(
-                "GET",
+            raw_bytes = self._fetch_capped(
                 url,
                 headers={
                     "Accept": "application/json",
                     "User-Agent": "Governium-ExternalSearch/1.0",
                 },
-                timeout=self._HTTP_TIMEOUT,
-                redirect=False,
             )
+        except AllowlistViolation as e:
+            logger.warning("UK Legislation allowlist violation: %s", e)
+            return []
+        except ProviderSizeExceeded as e:
+            logger.warning(
+                "UK Legislation response size cap exceeded: %s", e
+            )
+            return []
+        except ProviderHttpError as e:
+            logger.warning("UK Legislation HTTP error: %s", e)
+            return []
         except Exception as e:
             logger.warning("UK Legislation request failed: %s", e)
             return []
 
-        status = getattr(response, "status", None)
-        if status is None or status >= 300:
-            logger.warning("UK Legislation returned status=%s", status)
-            return []
-
         try:
-            raw = response.data
-            if isinstance(raw, bytes):
-                raw = raw.decode("utf-8", errors="replace")
+            raw = raw_bytes.decode("utf-8", errors="replace")
             payload = json.loads(raw)
         except (json.JSONDecodeError, TypeError, UnicodeDecodeError) as e:
             logger.warning("UK Legislation JSON parse failed: %s", e)
