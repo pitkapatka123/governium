@@ -106,6 +106,80 @@ CLASSIFIER_MODEL_ANTHROPIC = "claude-sonnet-4-6"
 # know which key to use.
 AUDIT_HMAC_KEY_VERSION = "v1"
 
+# ---- Phase C — External case-law search escalation (DEC-041..DEC-053) ----
+# The external search subsystem is gated by a 3-level killswitch hierarchy
+# (DEC-043): master → per-provider → tenant opt-in. All three must be true
+# for an external search to fire. Defaults below mirror the DEC-043
+# decision: external search is enabled at the master level for dev/test,
+# all 4 v1 providers are on, World Bank is DORMANT per D-C2 (Schrems II
+# cross-border transfer deferral until Legal sign-off).
+#
+# Env-var strings kept raw ("true"/"false") so the router can call
+# _get_env_bool() at call time and pick up a runtime Lambda env var
+# override without a config reload. This matches the LLM_PROVIDER
+# killswitch pattern (DEC-038).
+EXTERNAL_SEARCH_ENABLED = os.environ.get("EXTERNAL_SEARCH_ENABLED", "true")
+EXTERNAL_PROVIDER_UK_CASELAW_ENABLED = os.environ.get(
+    "EXTERNAL_PROVIDER_UK_CASELAW_ENABLED", "true"
+)
+EXTERNAL_PROVIDER_EURLEX_ENABLED = os.environ.get(
+    "EXTERNAL_PROVIDER_EURLEX_ENABLED", "true"
+)
+EXTERNAL_PROVIDER_UK_LEGISLATION_ENABLED = os.environ.get(
+    "EXTERNAL_PROVIDER_UK_LEGISLATION_ENABLED", "true"
+)
+EXTERNAL_PROVIDER_UNCTAD_ENABLED = os.environ.get(
+    "EXTERNAL_PROVIDER_UNCTAD_ENABLED", "true"
+)
+# World Bank is DORMANT per D-C2. Default "false". Flip to "true" via
+# env var only AFTER Legal signs off on the cross-border transfer
+# assessment. The provider module is present and tested so a single
+# env var flip is all that is needed to activate.
+EXTERNAL_PROVIDER_WORLDBANK_ENABLED = os.environ.get(
+    "EXTERNAL_PROVIDER_WORLDBANK_ENABLED", "false"
+)
+
+# Per-session and per-tenant budgets (DEC-051). The per-session cap is
+# independent of MAX_SEARCHES in agent.py — 4 internal + 3 external is
+# the designed worst case per user turn. The tenant monthly budget is
+# the billing circuit breaker for misconfigured integrations.
+MAX_EXTERNAL_SEARCHES = 3
+EXTERNAL_PROVIDER_MONTHLY_BUDGET = 200
+
+# Cache TTL and wall-clock budget (D-C-perf-A, D-C-perf-B).
+# 14 days was chosen over 7 (security hyper-cautious) and 30 (original
+# spec, poison window too long). 30 seconds is the total wall clock for
+# translation + fan-out + parsing per user question; 8 seconds is the
+# per-provider timeout enforced by ExternalSearchProvider._HTTP_TIMEOUT.
+EXTERNAL_CACHE_TTL_DAYS = 14
+EXTERNAL_SEARCH_TOTAL_BUDGET_SECONDS = 30
+
+# External-cache HMAC key version (DEC-042, DEC-035 pattern). Separate
+# secret from the audit HMAC key to reduce blast radius: a leak of one
+# key does not compromise the other. Rotation procedure mirrors
+# AUDIT_HMAC_KEY_VERSION.
+EXTERNAL_CACHE_HMAC_KEY_VERSION = "v1"
+
+# NOTE for infra-engineer (DEC-044): cross-workstream network-layer
+# egress allowlist. The Lambda's NAT Gateway route, Security Group
+# egress rules, and (optional) AWS Network Firewall allowlist MUST
+# permit outbound HTTPS to EXACTLY these hostnames, and no others:
+#
+#   - caselaw.nationalarchives.gov.uk  (UK Caselaw, ACTIVE)
+#   - publications.europa.eu           (EUR-Lex, ACTIVE)
+#   - www.legislation.gov.uk           (UK Legislation, ACTIVE)
+#   - investmentpolicy.unctad.org      (UNCTAD, ACTIVE)
+#   - search.worldbank.org             (World Bank, DORMANT — DO NOT add
+#                                       to the NAT allowlist until the
+#                                       EXTERNAL_PROVIDER_WORLDBANK_ENABLED
+#                                       killswitch is also flipped)
+#
+# This is defense-in-depth ON TOP of the per-provider _ALLOWED_HOSTS
+# allowlist enforced in Python at call time (DEC-041). If the Python
+# layer breaks, the network layer still stops exfiltration. If the
+# network layer breaks, the Python layer still stops it. Both layers
+# exist so either can catch a compromise of the other.
+
 # ---- AWS region ----
 # All Governium infrastructure is in eu-central-1. Hardcoded because
 # it will never change — data residency is a compliance requirement.
@@ -364,6 +438,132 @@ def _load_audit_hmac_key_from_env() -> bytes:
     except Exception as e:
         raise RuntimeError(
             f"AUDIT_HMAC_KEY is not valid base64. Error: {e}"
+        ) from e
+
+
+# ============================================================
+# External-cache HMAC key — Secrets Manager integration (DEC-042)
+# ============================================================
+# Parallel to get_audit_hmac_key() above. The external-search cache
+# uses a SEPARATE HMAC key from the audit trail so a leak of one does
+# not compromise the other (blast-radius reduction, DEC-042).
+#
+# Key storage:
+#   Lambda mode: governium-{env}/external-cache-hmac-key/{version}
+#   Local mode:  EXTERNAL_CACHE_HMAC_KEY env var (base64)
+#
+# Fail-closed (DEC-020):
+#   No fallback. No auto-generated random key. A missing key raises
+#   RuntimeError so the router degrades to all_providers_failed rather
+#   than writing unsigned cache entries that a future read would reject.
+# ============================================================
+
+_cached_external_cache_hmac_key = None
+
+
+def get_external_cache_hmac_key() -> bytes:
+    """
+    Return the active external-cache HMAC key as raw bytes.
+
+    Local mode:  reads EXTERNAL_CACHE_HMAC_KEY (base64) from environment.
+    Lambda mode: fetches from Secrets Manager on first call, caches thereafter.
+
+    Raises RuntimeError in lambda mode if Secrets Manager is unreachable
+    (DEC-020). Raises RuntimeError in local mode if the env var is
+    unset — never auto-generates a key.
+    """
+    global _cached_external_cache_hmac_key
+    if _cached_external_cache_hmac_key is not None:
+        return _cached_external_cache_hmac_key
+
+    if RUNTIME == "lambda":
+        _cached_external_cache_hmac_key = _fetch_external_cache_hmac_key_from_sm(
+            EXTERNAL_CACHE_HMAC_KEY_VERSION
+        )
+    else:
+        _cached_external_cache_hmac_key = _load_external_cache_hmac_key_from_env()
+
+    return _cached_external_cache_hmac_key
+
+
+def get_external_cache_hmac_key_for_version(version: str) -> bytes:
+    """
+    Return a specific historical version of the external-cache HMAC key.
+
+    Verifier path for cache entries written under an old key version.
+    Mirrors get_audit_hmac_key_for_version(). Does NOT use the cache —
+    each version has distinct bytes.
+
+    Raises RuntimeError on any failure (fail closed, DEC-020).
+    """
+    if RUNTIME == "lambda":
+        return _fetch_external_cache_hmac_key_from_sm(version)
+
+    if version != EXTERNAL_CACHE_HMAC_KEY_VERSION:
+        raise RuntimeError(
+            f"Local mode cannot verify external-cache entries signed "
+            f"with key version '{version}' — only the active version "
+            f"'{EXTERNAL_CACHE_HMAC_KEY_VERSION}' is available via "
+            f"EXTERNAL_CACHE_HMAC_KEY env var. Run verification in "
+            f"lambda mode against Secrets Manager."
+        )
+    return _load_external_cache_hmac_key_from_env()
+
+
+def _fetch_external_cache_hmac_key_from_sm(version: str) -> bytes:
+    """
+    Fetch a versioned external-cache HMAC key from AWS Secrets Manager.
+
+    Secret: governium-{env}/external-cache-hmac-key/{version}
+    JSON body: {"key": "<base64-encoded 32-byte key>"}
+
+    DEC-020: Fail closed.
+    """
+    import base64
+    import boto3
+
+    secret_name = f"governium-{ENVIRONMENT}/external-cache-hmac-key/{version}"
+    try:
+        client = boto3.client("secretsmanager", region_name=AWS_REGION)
+        response = client.get_secret_value(SecretId=secret_name)
+        secret = json.loads(response["SecretString"])
+        return base64.b64decode(secret["key"])
+    except Exception as e:
+        logger.error(
+            "Failed to fetch secret '%s' from Secrets Manager: %s",
+            secret_name, e,
+        )
+        raise RuntimeError(
+            f"Failed to fetch external-cache HMAC key from Secrets "
+            f"Manager (secret: {secret_name}). External search cannot "
+            f"sign or verify cache entries. Error: {e}"
+        ) from e
+
+
+def _load_external_cache_hmac_key_from_env() -> bytes:
+    """
+    Load external-cache HMAC key from EXTERNAL_CACHE_HMAC_KEY env var
+    (local mode only). Same base64 convention as AUDIT_HMAC_KEY.
+    Raises RuntimeError on missing / malformed input — fail closed.
+    """
+    import base64
+
+    raw = os.environ.get("EXTERNAL_CACHE_HMAC_KEY", "")
+    if not raw:
+        raise RuntimeError(
+            "EXTERNAL_CACHE_HMAC_KEY not set in environment. "
+            "Generate a key with `python -c \"import secrets, base64; "
+            "print(base64.b64encode(secrets.token_bytes(32)).decode())\"` "
+            "and add it to your .env file. "
+            "Auto-generation is intentionally disabled (DEC-020) — a "
+            "silent random key would produce cache entries no future "
+            "verifier could validate."
+        )
+    try:
+        return base64.b64decode(raw)
+    except Exception as e:
+        raise RuntimeError(
+            f"EXTERNAL_CACHE_HMAC_KEY is not valid base64. Error: {e}"
         ) from e
 
 

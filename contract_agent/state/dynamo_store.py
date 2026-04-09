@@ -37,6 +37,12 @@ logger = logging.getLogger(__name__)
 SESSION_TTL_HOURS = 24
 AUDIT_TTL_DAYS = 90
 
+# External-search cache entries: 14 days (D-C-perf-A decision). Not 7
+# (security hyper-cautious, too much re-fetching), not 30 (original spec,
+# poison window too long). Attribute name "ttl" matches the existing
+# convention shared with sessions and audit records.
+EXTERNAL_CACHE_TTL_SECONDS = 14 * 86400
+
 
 class DynamoStore:
     """DynamoDB-backed session/audit store for production Lambda runtime.
@@ -309,3 +315,162 @@ class DynamoStore:
             **consent_data,
         }
         self.table.put_item(Item=item)
+
+    # ============================================================
+    # External case-law search — cache + budget CRUD (Phase C)
+    # Ref: DEC-041..DEC-053. The shapes are documented in detail in
+    # contract_agent/data/external/cache.py and budget.py. The
+    # methods below are thin adapters that keep DynamoStore as the
+    # single DynamoDB surface the handler layer deals with — the
+    # router modules can also use their own ExternalCacheStore /
+    # ExternalBudgetStore classes, this is just the equivalent surface
+    # on DynamoStore so existing callers that already hold a
+    # DynamoStore instance do not need a second adapter.
+    # ============================================================
+
+    def get_external_cache_entry(self, tenant_id, cache_key):
+        """Low-level get for PK=TENANT#{id}, SK=EXTCACHE#{cache_key}.
+
+        Returns the raw item dict or None. Does NOT verify HMAC — that
+        is the responsibility of ExternalCacheStore which knows the
+        key version and the verification contract."""
+        try:
+            response = self.table.get_item(Key={
+                "PK": f"TENANT#{tenant_id}",
+                "SK": f"EXTCACHE#{cache_key}",
+            })
+            return response.get("Item")
+        except Exception as e:
+            logger.warning(
+                "External cache read failed for tenant=%s key=%s: %s",
+                tenant_id, cache_key, e,
+            )
+            return None
+
+    def put_external_cache_entry(
+        self, tenant_id, cache_key, provider, results_json,
+        content_hmac, hmac_key_version,
+    ):
+        """Low-level put for an external-cache item.
+
+        ``results_json`` is a string; ``content_hmac`` is the hex digest
+        signed by the external-cache HMAC key; ``hmac_key_version`` is
+        the version stamp (currently "v1"). TTL is applied here using
+        EXTERNAL_CACHE_TTL_SECONDS."""
+        now = datetime.now(timezone.utc)
+        ttl = int(now.timestamp()) + EXTERNAL_CACHE_TTL_SECONDS
+        self.table.put_item(Item={
+            "PK": f"TENANT#{tenant_id}",
+            "SK": f"EXTCACHE#{cache_key}",
+            "tenant_id": tenant_id,
+            "provider": provider,
+            "results": results_json,
+            "content_hmac": content_hmac,
+            "hmac_key_version": hmac_key_version,
+            "cached_at": now.isoformat(),
+            "ttl": ttl,
+        })
+
+    def get_tenant_monthly_budget(self, tenant_id, month_tag):
+        """Read the monthly count for EXTBUDGET#{YYYY-MM}. Returns 0
+        on miss or read error. Fail-open on read errors — the router
+        falls through to the atomic increment which will fail closed
+        on write if DynamoDB is unreachable."""
+        try:
+            response = self.table.get_item(Key={
+                "PK": f"TENANT#{tenant_id}",
+                "SK": f"EXTBUDGET#{month_tag}",
+            })
+            item = response.get("Item")
+            if item is None:
+                return 0
+            raw = item.get("month_count", 0)
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                return 0
+        except Exception as e:
+            logger.warning(
+                "Monthly budget read failed for tenant=%s tag=%s: %s",
+                tenant_id, month_tag, e,
+            )
+            return 0
+
+    def increment_tenant_monthly_budget_atomic(
+        self, tenant_id, month_tag, limit,
+    ):
+        """Atomically ADD 1 to EXTBUDGET#{tag} with a ConditionExpression
+        refusing the increment when the cap is hit. Returns the post-
+        increment count. Caller (router) catches the
+        ConditionalCheckFailedException and returns a budget-exhausted
+        structured tool response."""
+        response = self.table.update_item(
+            Key={
+                "PK": f"TENANT#{tenant_id}",
+                "SK": f"EXTBUDGET#{month_tag}",
+            },
+            UpdateExpression="ADD month_count :one",
+            ConditionExpression=(
+                "attribute_not_exists(month_count) OR month_count < :limit"
+            ),
+            ExpressionAttributeValues={":one": 1, ":limit": limit},
+            ReturnValues="UPDATED_NEW",
+        )
+        new_val = response.get("Attributes", {}).get("month_count", 0)
+        try:
+            return int(new_val)
+        except (TypeError, ValueError):
+            return 0
+
+    def get_session_external_count(self, tenant_id, session_id):
+        """Read external_count attribute on a session item. Returns 0
+        when the session or the attribute is missing."""
+        try:
+            response = self.table.get_item(
+                Key={
+                    "PK": f"TENANT#{tenant_id}",
+                    "SK": f"SESSION#{session_id}",
+                },
+                ProjectionExpression="external_count",
+            )
+            item = response.get("Item")
+            if item is None:
+                return 0
+            raw = item.get("external_count", 0)
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                return 0
+        except Exception as e:
+            logger.warning(
+                "Session external_count read failed for tenant=%s "
+                "session=%s: %s",
+                tenant_id, session_id, e,
+            )
+            return 0
+
+    def increment_session_external_count_atomic(
+        self, tenant_id, session_id, limit,
+    ):
+        """Atomically ADD 1 to external_count on the session item with
+        a ConditionExpression refusing the write at the cap. Returns
+        the post-increment count. Caller handles
+        ConditionalCheckFailedException."""
+        response = self.table.update_item(
+            Key={
+                "PK": f"TENANT#{tenant_id}",
+                "SK": f"SESSION#{session_id}",
+            },
+            UpdateExpression="ADD external_count :one",
+            ConditionExpression=(
+                "attribute_not_exists(external_count) "
+                "OR external_count < :limit"
+            ),
+            ExpressionAttributeValues={":one": 1, ":limit": limit},
+            ReturnValues="UPDATED_NEW",
+        )
+        new_val = response.get("Attributes", {}).get("external_count", 0)
+        try:
+            return int(new_val)
+        except (TypeError, ValueError):
+            return 0

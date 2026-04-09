@@ -160,9 +160,14 @@ def lambda_handler(event, context):
         data_source = ContractSource(book_type_filter=book_type)
 
     # H-01: wrap handle_message in try/except for graceful degradation
+    # Phase C: thread tenant_id + session_id so search_external_case_law
+    # can route tenant-scoped cache keys and budget counters.
     try:
         response_text, messages, metadata = handle_message(
-            user_message, messages, data_source, contract_context=contract_context
+            user_message, messages, data_source,
+            contract_context=contract_context,
+            tenant_id=tenant_id if RUNTIME == "lambda" else "",
+            session_id=session_id,
         )
     except Exception as e:
         logger.error("handle_message failed: %s", e, exc_info=True)
@@ -424,6 +429,89 @@ def _erasure_delete_s3_objects(tenant_id, files_affected):
     return s3_deleted, errors
 
 
+def _erasure_delete_external_artifacts(dynamo_store, tenant_id):
+    """Step C2 (DEC-046): Delete external-search cache entries and
+    budget counters for a tenant. Scans the tenant's partition for
+    items whose SK begins with ``EXTCACHE#`` or ``EXTBUDGET#`` and
+    deletes each one.
+
+    Why this runs between S3 delete (Step C) and PII mapping delete
+    (Step D): same discipline as the rest of the flow — data first,
+    mappings last. External-search cache entries contain NORMALIZED
+    English queries that may still reflect PII from the original
+    Bulgarian question (even after the router's scrub, a UUID
+    placeholder is derived from the original entity). Per GDPR Art.17
+    completeness, they must be swept in the same erasure transaction.
+
+    Returns ``(deleted, errors)``. Partial failure does NOT fail the
+    erasure — we log and continue, matching the existing error
+    handling discipline (e.g. Step C S3 failures).
+    """
+    from boto3.dynamodb.conditions import Key
+
+    deleted = 0
+    errors = []
+    for sk_prefix in ("EXTCACHE#", "EXTBUDGET#"):
+        query_kwargs = {
+            "KeyConditionExpression": (
+                Key("PK").eq(f"TENANT#{tenant_id}")
+                & Key("SK").begins_with(sk_prefix)
+            ),
+            "ProjectionExpression": "PK, SK",
+        }
+        max_pages = 100
+        page = 0
+        try:
+            while True:
+                page += 1
+                if page > max_pages:
+                    logger.error(
+                        "Erasure external sweep exceeded %d pages for "
+                        "prefix=%s tenant=%s",
+                        max_pages, sk_prefix, tenant_id,
+                    )
+                    errors.append(
+                        f"External {sk_prefix} scan incomplete: exceeded "
+                        f"{max_pages} page limit"
+                    )
+                    break
+                response = dynamo_store.table.query(**query_kwargs)
+                # Defensive: if the test mock or a malformed boto3
+                # response returns a non-dict or a non-list Items, treat
+                # as an empty page and stop. Same discipline as the
+                # existing Step A PII scan.
+                if not isinstance(response, dict):
+                    break
+                items = response.get("Items", [])
+                if not isinstance(items, list):
+                    break
+                for item in items:
+                    try:
+                        dynamo_store.table.delete_item(
+                            Key={"PK": item["PK"], "SK": item["SK"]}
+                        )
+                        deleted += 1
+                    except Exception as e:
+                        logger.warning(
+                            "Erasure external delete failed for %s: %s",
+                            item.get("SK", "unknown"), e,
+                        )
+                        errors.append(
+                            f"External delete {item.get('SK', 'unknown')}: {e}"
+                        )
+                last_key = response.get("LastEvaluatedKey")
+                if not last_key:
+                    break
+                query_kwargs["ExclusiveStartKey"] = last_key
+        except Exception as e:
+            logger.error(
+                "Erasure external sweep failed for prefix=%s tenant=%s: %s",
+                sk_prefix, tenant_id, e, exc_info=True,
+            )
+            errors.append(f"External {sk_prefix} scan: {e}")
+    return deleted, errors
+
+
 # ============================================================
 # SQS-triggered ingestion handler
 # Ref: Whitepaper Section 4.1 ingestion flow, Phase 2 task list
@@ -592,7 +680,18 @@ def erasure_handler(event, context):
 
     API route: DELETE /gdpr/erase/{subject_id}
 
-    Deletes across: PII mappings (DynamoDB), chunks (ChromaDB), source files (S3).
+    Deletion ordering (same discipline as DEC-026 — data first, mappings last):
+        Step A: find affected files from PII mappings
+        Step B: delete ChromaDB chunks containing this subject
+        Step C: delete S3 source documents
+        Step C2 (DEC-046): delete external-search cache entries
+                (SK begins_with "EXTCACHE#") and monthly budget
+                counters (SK begins_with "EXTBUDGET#") for the tenant.
+                Partial failures log and continue — matches the Step C
+                error-handling discipline.
+        Step D: delete PII mappings LAST (so lookup path survives until
+                data is gone)
+        Step E: append the erasure audit record
 
     PHASE 5 GAP: CloudWatch log scrubbing is NOT implemented here. The whitepaper
     erasure flow (Section 9) includes "scrub CloudWatch logs" but this requires
@@ -605,7 +704,7 @@ def erasure_handler(event, context):
       event["requestContext"]["authorizer"]["tenant_id"]
       event["requestContext"]["authorizer"]["role"]
 
-    Ref: Whitepaper Section 9, Phase 5 #24.
+    Ref: Whitepaper Section 9, Phase 5 #24, DEC-046.
     Handler string for Terraform: contract_agent.handler.erasure_handler
     """
     # ---- Extract and validate subject_id ----
@@ -650,6 +749,14 @@ def erasure_handler(event, context):
     s3_deleted, step_c_errors = _erasure_delete_s3_objects(tenant_id, files_affected)
     errors.extend(step_c_errors)
 
+    # Step C2 (DEC-046): Delete external-search cache entries and
+    # monthly budget counters. Partial failure is NOT fatal — log and
+    # continue (matches Step C discipline).
+    external_deleted, step_c2_errors = _erasure_delete_external_artifacts(
+        dynamo_store, tenant_id
+    )
+    errors.extend(step_c2_errors)
+
     # Step D: Delete PII mappings LAST (H-04: preserve lookup path until data is gone)
     mappings_deleted = 0
     try:
@@ -667,6 +774,7 @@ def erasure_handler(event, context):
             "mappings_deleted": mappings_deleted,
             "chunks_deleted": chunks_deleted,
             "s3_deleted": s3_deleted,
+            "external_deleted": external_deleted,
             "errors": errors,
         })
     except Exception as e:
@@ -674,7 +782,8 @@ def erasure_handler(event, context):
         errors.append(f"Audit record: {e}")
 
     # ---- Return result ----
-    if errors and mappings_deleted == 0 and chunks_deleted == 0 and s3_deleted == 0:
+    if (errors and mappings_deleted == 0 and chunks_deleted == 0
+            and s3_deleted == 0 and external_deleted == 0):
         return {
             "statusCode": 500,
             "body": json.dumps({
@@ -693,6 +802,7 @@ def erasure_handler(event, context):
             "chunks_deleted": chunks_deleted,
             "files_affected": files_affected,
             "s3_deleted": s3_deleted,
+            "external_deleted": external_deleted,
             "errors": errors,
         }, ensure_ascii=False),
     }

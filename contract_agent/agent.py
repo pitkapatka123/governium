@@ -13,6 +13,12 @@ logger = logging.getLogger(__name__)
 MAX_TOOL_LOOP = 10
 MAX_HISTORY = 10
 MAX_SEARCHES = 4
+# DEC-051: per-turn cap on external case-law searches. Independent of
+# MAX_SEARCHES. Worst case is 4 internal search_contract + 3 external
+# search_external_case_law = 7 tool calls per user turn. The two caps
+# are enforced in separate helpers so a future change to one does not
+# accidentally affect the other.
+MAX_EXTERNAL_SEARCHES = 3
 TOOL_RETRIES = 2
 RETRY_DELAY = 1.0
 API_TIMEOUT = 120.0  # seconds — Anthropic API call timeout (H-03)
@@ -63,6 +69,41 @@ _KEYWORDS_BG = frozenset([
     "инженер", "фидик", "договор", "право", "задължение", "щети",
     "неустойка", "гаранция", "дефект", "застраховка", "подизпълнител",
     "проект", "чертеж", "спецификация",
+])
+
+# ============================================================
+# Case-law question detection (DEC-049)
+#
+# The escalation gate for search_external_case_law only fires on
+# questions that are CLEARLY about case law / precedent / tribunal
+# awards / public legislation — not on every query that got LOW
+# confidence from search_contract. A user asking "what was the
+# weather on site last Tuesday" does not need us to spin up a
+# parallel fan-out to UK courts and UNCTAD, even if search_contract
+# returns nothing.
+#
+# WHY keyword-based, not LLM-based (DEC-049):
+#   - Zero latency (no extra Sonnet call per user question)
+#   - Zero cost
+#   - Zero LLM judgment variance — deterministic gate
+#   - Mirrors the DEC-019 philosophy: prefer code-level detection
+#     over prompt-level instructions for things that matter.
+#
+# WHY bilingual: the product serves BG engineers who may ask a
+# case-law question in either language. The translation layer runs
+# AFTER this gate fires, so the gate itself has to recognise BG.
+# ============================================================
+
+_CASELAW_KEYWORDS_EN = frozenset([
+    "case law", "precedent", "judgment", "judgement", "tribunal",
+    "arbitration award", "arbitration", "court", "ewhc", "ewca", "uksc",
+    "icc award", "icc", "icsid", "dispute board", "dispute adjudication",
+    "appeal", "ruling", "jurisprudence", "decision", "cited",
+])
+
+_CASELAW_KEYWORDS_BG = frozenset([
+    "съдебна практика", "прецедент", "решение", "арбитраж",
+    "съд", "обжалване", "присъда", "тълкуване", "юриспруденция",
 ])
 
 # Bilingual error returned when the agent produces a response without
@@ -160,7 +201,38 @@ TOOL_DEFINITIONS = [
             },
             "required": ["query"]
         }
-    }
+    },
+    {
+        "name": "search_external_case_law",
+        "description": (
+            "Search public legal databases for construction-contract case "
+            "law, international engineering precedent, and tribunal awards. "
+            "Covers UK courts (EWHC, EWCA, UKSC), EU legislation and CJEU "
+            "decisions, UK legislation, and international investment "
+            "arbitration (ICSID, UNCITRAL). ONLY use this tool when the "
+            "client's own ingested contract does not answer the question "
+            "and the question is about case law or precedent rather than "
+            "the client's specific contract. This tool is only available "
+            "on the current turn when the system's escalation gate has "
+            "decided it is needed — if it is not in your tool list, it is "
+            "not available."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "Case-law search query. Describe the legal issue "
+                        "in your own words; the system will translate to "
+                        "English and scrub PII before querying external "
+                        "databases."
+                    ),
+                }
+            },
+            "required": ["query"],
+        },
+    },
 ]
 
 
@@ -175,6 +247,7 @@ def _validate_tool_input(tool_name: str, tool_input: dict) -> str | None:
         "calculate_deadline": ["event_date", "clause"],
         "generate_notice": ["classification"],
         "search_contract": ["query"],
+        "search_external_case_law": ["query"],
     }
     required = schemas.get(tool_name)
     if required is None:
@@ -186,7 +259,9 @@ def _validate_tool_input(tool_name: str, tool_input: dict) -> str | None:
 
 
 def execute_tool(tool_name: str, tool_input: dict, data_source,
-                 project_context: str = "") -> str:
+                 project_context: str = "",
+                 tenant_id: str = "",
+                 session_id: str = "") -> str:
     # Validate input schema before execution
     validation_error = _validate_tool_input(tool_name, tool_input)
     if validation_error:
@@ -226,17 +301,50 @@ def execute_tool(tool_name: str, tool_input: dict, data_source,
             response_data["warning"] = "CONTRADICTIONS DETECTED between search results. Verify before answering."
 
         return json.dumps(response_data, ensure_ascii=False, default=str)
+    elif tool_name == "search_external_case_law":
+        # DEC-053: lazy import of the external search router so
+        # `import contract_agent.agent` does not transitively import
+        # urllib3, xml.etree, or the provider modules. Cold-start
+        # preservation — the first external search call pays the
+        # ~200ms import cost; every warm call inside the same Lambda
+        # container is free.
+        query = tool_input.get("query", "").strip()
+        if not query:
+            return json.dumps({
+                "status": "ok",
+                "results": [],
+                "result_count": 0,
+                "providers_queried": [],
+                "providers_succeeded": [],
+                "providers_failed": [],
+                "providers_skipped": [],
+                "cache_hit": False,
+                "warning": "Empty external search query — nothing to do.",
+            })
+        from .data.external.router import search_external
+        response_data = search_external(
+            tenant_id=tenant_id or "",
+            query=query,
+            session_id=session_id or "",
+        )
+        return json.dumps(response_data, ensure_ascii=False, default=str)
     else:
         return json.dumps({"error": f"Unknown tool: {tool_name}"})
 
 
 def execute_tool_with_retry(tool_name: str, tool_input: dict, data_source,
-                           project_context: str = "") -> str:
+                           project_context: str = "",
+                           tenant_id: str = "",
+                           session_id: str = "") -> str:
     """Execute tool with retries. On final failure, return safe error (no internal details)."""
     for attempt in range(TOOL_RETRIES + 1):
         try:
-            return execute_tool(tool_name, tool_input, data_source,
-                                project_context=project_context)
+            return execute_tool(
+                tool_name, tool_input, data_source,
+                project_context=project_context,
+                tenant_id=tenant_id,
+                session_id=session_id,
+            )
         except Exception as e:
             # Log full error internally but never expose internals to the model (H-02)
             logger.error("Tool '%s' attempt %d/%d failed: %s",
@@ -317,15 +425,46 @@ _DISCLAIMER = (
     "Този документ е чернова и изисква преглед и одобрение от упълномощено лице."
 )
 
-def _stamp_disclaimer(text: str) -> str:
+# D-C4: When the response contains citations from the external case-law
+# search layer, the Art.50 stamp is widened to reflect that the final
+# text draws on TWO distinct source types:
+#   1. AI-assisted commentary over the client's own documents
+#   2. Authoritative citations from public legal databases
+# The disclaimer text names both so the reader knows which paragraphs
+# are AI synthesis vs which are verbatim external citations. The
+# per-provider model resolution via llm_client.resolve_main_model()
+# is preserved verbatim per DEC-039 — under the killswitch the stamp
+# still shows the actually-invoked model ID.
+_DISCLAIMER_WITH_EXTERNAL = (
+    "\n\n---\n"
+    "⚠️ [AI-ASSISTED DOCUMENT WITH EXTERNAL LEGAL CITATIONS] — "
+    "Генерирано с AI съгласно EU AI Act Чл.50 | "
+    "Модел: {model} | {timestamp}\n"
+    "Този отговор съчетава AI-асистиран коментар върху документите на клиента "
+    "с цитати от публични правни бази данни. Цитатите (имена на дела, "
+    "препратки, публично достъпни статути) произхождат от външни източници и "
+    "не са продукт на AI. Документът е чернова и изисква преглед и одобрение "
+    "от упълномощено лице."
+)
+
+def _stamp_disclaimer(text: str, includes_external_citations: bool = False) -> str:
     """Art.50 compliance — append AI disclosure to every response. No exceptions.
 
     Model ID is resolved per-provider at call time via llm_client.resolve_main_model()
     so that under the killswitch (LLM_PROVIDER=anthropic) the stamp reflects the
-    actually-invoked model name, not the Bedrock inference profile ID.
+    actually-invoked model name, not the Bedrock inference profile ID (DEC-039).
+
+    D-C4: when ``includes_external_citations`` is True the stamp text is
+    widened to name both sources (AI-assisted commentary + external
+    case-law citations). This does not change the model-resolution
+    contract — the {model} field still calls resolve_main_model().
     """
     from datetime import datetime, timezone
-    return text + _DISCLAIMER.format(
+    template = (
+        _DISCLAIMER_WITH_EXTERNAL if includes_external_citations
+        else _DISCLAIMER
+    )
+    return text + template.format(
         model=llm_client.resolve_main_model(),
         timestamp=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     )
@@ -407,33 +546,312 @@ def _sanitize_messages(messages: list) -> list:
     return cleaned
 
 
-def _get_tools_for_call(messages):
+# ============================================================
+# External case-law escalation gate (DEC-047, DEC-048, DEC-049)
+# ============================================================
+
+_CONFIDENCE_ORDER = {"NONE": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3}
+_CONFIDENCE_REVERSE = {v: k for k, v in _CONFIDENCE_ORDER.items()}
+
+
+def _max_confidence_seen(messages: list) -> str:
+    """
+    Walk tool_result blocks from search_contract calls in the
+    conversation and return the MAXIMUM confidence label observed.
+    Returns "NONE" when no search results have been captured yet.
+
+    DEC-048: the escalation gate reads the existing
+    ``search_contract`` result's ``confidence`` field — no schema
+    change. The walker pairs assistant search_contract tool_use
+    blocks with the subsequent user tool_result blocks by tool_use_id
+    and parses the JSON content to extract ``confidence``.
+
+    Confidence labels (matches contract_agent.data.reranker):
+        HIGH > MEDIUM > LOW > NONE
+    """
+    # Build a map of tool_use_id -> tool_name for search_contract calls.
+    search_ids: set[str] = set()
+    for msg in messages:
+        if msg.get("role") != "assistant":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if _block_get(block, "name") == "search_contract":
+                tu_id = _block_get(block, "id")
+                if tu_id:
+                    search_ids.add(tu_id)
+
+    # Walk tool_result blocks and collect confidence labels for those ids.
+    best = 0
+    saw_any = False
+    for msg in messages:
+        if msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") != "tool_result":
+                continue
+            if block.get("tool_use_id") not in search_ids:
+                continue
+            raw = block.get("content", "{}")
+            try:
+                data = json.loads(raw) if isinstance(raw, str) else raw
+            except (json.JSONDecodeError, TypeError):
+                continue
+            conf = (data or {}).get("confidence", "NONE") if isinstance(data, dict) else "NONE"
+            if conf not in _CONFIDENCE_ORDER:
+                continue
+            saw_any = True
+            val = _CONFIDENCE_ORDER[conf]
+            if val > best:
+                best = val
+
+    if not saw_any:
+        return "NONE"
+    return _CONFIDENCE_REVERSE[best]
+
+
+def _is_case_law_question(user_message: str) -> bool:
+    """
+    DEC-049: bilingual keyword match for case-law questions. No LLM
+    call. Returns True when any entry from _CASELAW_KEYWORDS_EN or
+    _CASELAW_KEYWORDS_BG is present in the lowercased message.
+
+    The helper is deliberately lenient on the positive side — a
+    user who mentions "arbitration" once gets an escalation pass
+    because the cost of a false positive is one wasted provider
+    call, while the cost of a false negative is the agent
+    answering a case-law question from training memory, which
+    is forbidden by DEC-019.
+    """
+    if not user_message:
+        return False
+    lower = user_message.lower()
+    for kw in _CASELAW_KEYWORDS_EN:
+        if kw in lower:
+            return True
+    for kw in _CASELAW_KEYWORDS_BG:
+        if kw in lower:
+            return True
+    return False
+
+
+def _count_external_calls(messages: list) -> int:
+    """
+    DEC-051: mirror of _count_search_calls for the external tool.
+    Returns how many ``search_external_case_law`` tool_use blocks
+    appear in assistant messages for this turn.
+    """
+    count = 0
+    for msg in messages:
+        if msg.get("role") != "assistant":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if _block_get(block, "name") == "search_external_case_law":
+                count += 1
+    return count
+
+
+def _has_successful_external_results(messages: list) -> bool:
+    """
+    D-C4: return True iff at least one search_external_case_law call
+    on this turn produced a successful result set. "Successful" means
+    the router returned status ``ok`` or ``cache_hit`` AND result_count > 0.
+
+    Used by the Art.50 stamp to decide between the narrow AI-only
+    disclaimer and the wider disclaimer that also names external
+    citations. A failed external search (all_providers_failed,
+    budget_exhausted, disabled, not_opted_in) does NOT widen the
+    stamp — no citations were produced, so the narrower disclosure
+    is accurate.
+    """
+    external_ids: set[str] = set()
+    for msg in messages:
+        if msg.get("role") != "assistant":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if _block_get(block, "name") == "search_external_case_law":
+                tu_id = _block_get(block, "id")
+                if tu_id:
+                    external_ids.add(tu_id)
+
+    if not external_ids:
+        return False
+
+    for msg in messages:
+        if msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") != "tool_result":
+                continue
+            if block.get("tool_use_id") not in external_ids:
+                continue
+            raw = block.get("content", "{}")
+            try:
+                data = json.loads(raw) if isinstance(raw, str) else raw
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            if data.get("status") in ("ok", "cache_hit") and int(data.get("result_count", 0) or 0) > 0:
+                return True
+    return False
+
+
+def _any_external_provider_enabled() -> bool:
+    """
+    Cheap check: is at least ONE per-provider killswitch enabled?
+    When all 5 are disabled the external tool is useless so the gate
+    drops it. Mirrors the decision logic in the router so the gate
+    and the router agree on reality.
+    """
+    from . import config
+    defaults = {
+        "EXTERNAL_PROVIDER_UK_CASELAW_ENABLED": "true",
+        "EXTERNAL_PROVIDER_EURLEX_ENABLED": "true",
+        "EXTERNAL_PROVIDER_UK_LEGISLATION_ENABLED": "true",
+        "EXTERNAL_PROVIDER_UNCTAD_ENABLED": "true",
+        "EXTERNAL_PROVIDER_WORLDBANK_ENABLED": "false",
+    }
+    import os
+    for env_name, default in defaults.items():
+        raw = getattr(config, env_name, None)
+        if raw is None:
+            raw = os.environ.get(env_name, default)
+        if str(raw).strip().lower() in ("true", "1", "yes", "on"):
+            return True
+    return False
+
+
+def _should_offer_external_search(
+    messages: list, user_message: str
+) -> bool:
+    """
+    DEC-047: the 5-condition gate for exposing search_external_case_law
+    in the tool list. All five must be true:
+
+      1. ``_count_search_calls(messages) >= 2`` — the agent has
+         already done at least two internal searches this turn.
+      2. ``_max_confidence_seen(messages)`` is LOW or NONE — the
+         internal search did not find a high-confidence answer.
+      3. ``_is_case_law_question(user_message)`` is True — the
+         question is clearly about precedent / tribunal / court
+         decisions rather than a clause in the client's own contract.
+      4. ``config.EXTERNAL_SEARCH_ENABLED`` is truthy — the master
+         killswitch permits external search.
+      5. At least one per-provider killswitch is enabled.
+
+    All five conditions are enforced AT the gate, not inside the
+    router. Reason: the tool is dropped from the tool list entirely
+    when the gate says no, which prevents the model from seeing a
+    tool it cannot use (no audit-log pollution, no "not-yet" error
+    round-trips, no token waste).
+    """
+    from . import config
+    import os
+
+    if _count_search_calls(messages) < 2:
+        return False
+
+    max_conf = _max_confidence_seen(messages)
+    if max_conf not in ("NONE", "LOW"):
+        return False
+
+    if not _is_case_law_question(user_message):
+        return False
+
+    master = getattr(config, "EXTERNAL_SEARCH_ENABLED", None)
+    if master is None:
+        master = os.environ.get("EXTERNAL_SEARCH_ENABLED", "true")
+    if str(master).strip().lower() not in ("true", "1", "yes", "on"):
+        return False
+
+    if not _any_external_provider_enabled():
+        return False
+
+    return True
+
+
+def _get_tools_for_call(messages, user_message: str = ""):
     """
     Return the tool definitions to send with the next API call.
 
-    Search cap (MAX_SEARCHES=4): after search_contract has been called 4
-    times in this invocation, remove it from the available tools. The model
-    physically cannot call it a 5th time.
+    Two independent caps:
 
-    WHY 4 searches:
-      4 is the sweet spot from the original design: (1) direct hit,
-      (2) broader context, (3) scope check, (4) cross-reference.
-      Each additional search adds ~1000 tokens to context AND triggers
-      a full context re-send to the Anthropic API. At Opus pricing,
-      18 searches means the system prompt + full history is sent 5-6
-      times, each time larger — costs compound from ~$3 to ~$6+ per session.
+    1. Search cap (MAX_SEARCHES=4): after search_contract has been
+       called 4 times, remove it from the available tools.
+
+       WHY 4 searches:
+         4 is the sweet spot from the original design: (1) direct hit,
+         (2) broader context, (3) scope check, (4) cross-reference.
+         Each additional search adds ~1000 tokens to context AND
+         triggers a full context re-send to the Anthropic API. At
+         Opus pricing, 18 searches means the system prompt + full
+         history is sent 5-6 times, each time larger — costs compound
+         from ~$3 to ~$6+ per session.
+
+    2. External case-law escalation (DEC-047): the
+       search_external_case_law tool is DROPPED from the tool list
+       unless _should_offer_external_search returns True. It is
+       also dropped once MAX_EXTERNAL_SEARCHES external calls have
+       been made on this turn (DEC-051).
+
+    Caps are independent: hitting the search cap does not disable
+    the external tool, and vice versa. Both can fire in the same
+    turn — worst case: 4 internal + 3 external = 7 tool calls.
+
+    The ``user_message`` argument is passed through from the call
+    site so the escalation gate can inspect the query for case-law
+    keywords. When called from legacy test fixtures that do not
+    pass user_message, the gate falls through to False (no external
+    tool exposed) which is the safe default.
 
     This does NOT affect determine_procedure, calculate_deadline, or
-    generate_notice — only search_contract is capped.
+    generate_notice — only search_contract and
+    search_external_case_law are capped.
     """
+    tools = list(TOOL_DEFINITIONS)
+
+    # Internal search cap (MAX_SEARCHES=4)
     search_count = _count_search_calls(messages)
     if search_count >= MAX_SEARCHES:
         logger.info(
-            "SEARCH CAP: %d searches reached, removing search_contract from available tools",
+            "SEARCH CAP: %d searches reached, removing search_contract "
+            "from available tools",
             search_count,
         )
-        return [t for t in TOOL_DEFINITIONS if t["name"] != "search_contract"]
-    return TOOL_DEFINITIONS
+        tools = [t for t in tools if t["name"] != "search_contract"]
+
+    # External escalation gate + per-turn external cap (DEC-047, DEC-051)
+    external_count = _count_external_calls(messages)
+    if external_count >= MAX_EXTERNAL_SEARCHES:
+        logger.info(
+            "EXTERNAL SEARCH CAP: %d external calls reached, removing "
+            "search_external_case_law from available tools",
+            external_count,
+        )
+        tools = [t for t in tools if t["name"] != "search_external_case_law"]
+    elif not _should_offer_external_search(messages, user_message):
+        tools = [t for t in tools if t["name"] != "search_external_case_law"]
+
+    return tools
 
 
 _TIER_RE = re.compile(r"TIER[\s:\-—]{0,20}([1-4])", re.IGNORECASE)
@@ -464,13 +882,21 @@ def _extract_tier(response_text: str) -> str:
 
 
 def _run_tool_loop(response, messages, system_prompt, data_source,
-                   tool_loop_count, project_context=""):
+                   tool_loop_count, project_context="",
+                   user_message: str = "",
+                   tenant_id: str = "",
+                   session_id: str = ""):
     """Run the standard tool execution loop. Returns (final_response, updated_tool_loop_count).
 
     The ``response`` argument is the Anthropic-format dict returned by
     llm_client.invoke(). Content blocks are accessed via _block_get so
     both dict responses (Bedrock / Anthropic SDK.model_dump()) and
     MagicMock fixtures in legacy tests continue to work.
+
+    ``user_message`` is threaded through so _get_tools_for_call can
+    consult the escalation gate. ``tenant_id`` and ``session_id`` are
+    threaded through so search_external_case_law can be routed to the
+    external router with the correct tenant scope and budget counter.
     """
     while _block_get(response, "stop_reason") == "tool_use" and tool_loop_count < MAX_TOOL_LOOP:
         tool_loop_count += 1
@@ -482,8 +908,12 @@ def _run_tool_loop(response, messages, system_prompt, data_source,
             tb_name = _block_get(tb, "name")
             tb_input = _block_get(tb, "input") or {}
             tb_id = _block_get(tb, "id")
-            result = execute_tool_with_retry(tb_name, tb_input, data_source,
-                                             project_context=project_context)
+            result = execute_tool_with_retry(
+                tb_name, tb_input, data_source,
+                project_context=project_context,
+                tenant_id=tenant_id,
+                session_id=session_id,
+            )
             tool_results.append({
                 "type": "tool_result",
                 "tool_use_id": tb_id,
@@ -496,8 +926,8 @@ def _run_tool_loop(response, messages, system_prompt, data_source,
         # Sanitize before every API call to prevent 400 errors
         messages[:] = _sanitize_messages(messages)
 
-        # Cap search_contract at MAX_SEARCHES — other tools remain available
-        tools = _get_tools_for_call(messages)
+        # Cap search_contract at MAX_SEARCHES, filter external tool via escalation gate
+        tools = _get_tools_for_call(messages, user_message)
 
         response = llm_client.invoke(
             model=llm_client.resolve_main_model(),
@@ -510,13 +940,22 @@ def _run_tool_loop(response, messages, system_prompt, data_source,
 
     return response, tool_loop_count
 
-def handle_message(user_message: str, messages: list, data_source, contract_context: str = "") -> tuple:
+def handle_message(user_message: str, messages: list, data_source,
+                   contract_context: str = "",
+                   tenant_id: str = "",
+                   session_id: str = "") -> tuple:
     """
     Stateless message handler.
     Takes user message + conversation history + data source.
     Returns (response_text, updated_messages, metadata) where metadata
     contains tier, tools_called, and prompt_version for audit records.
     Does NOT mutate the input list — works on a copy.
+
+    Phase C: ``tenant_id`` and ``session_id`` are threaded through so the
+    external case-law search tool can route tenant-scoped cache keys and
+    budget counters. Both default to empty strings for legacy test
+    fixtures — the external router treats empty tenant_id as a sentinel
+    and returns not_opted_in without doing any DynamoDB work.
     """
     # --- Empty message guard ---
     # Anthropic API rejects empty user messages with 400. Catch it early
@@ -559,7 +998,7 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
         max_tokens=4096,
         timeout=API_TIMEOUT,
         system=system_prompt,
-        tools=_get_tools_for_call(messages),
+        tools=_get_tools_for_call(messages, user_message),
         messages=messages,
     )
 
@@ -567,6 +1006,9 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
     response, tool_loop_count = _run_tool_loop(
         response, messages, system_prompt, data_source, tool_loop_count,
         project_context=contract_context,
+        user_message=user_message,
+        tenant_id=tenant_id,
+        session_id=session_id,
     )
 
     # ENFORCEMENT: If agent didn't use EVENT workflow and searched < 4 times,
@@ -593,13 +1035,16 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
             max_tokens=4096,
             timeout=API_TIMEOUT,
             system=system_prompt,
-            tools=_get_tools_for_call(messages),
+            tools=_get_tools_for_call(messages, user_message),
             messages=messages,
         )
 
         response, tool_loop_count = _run_tool_loop(
             response, messages, system_prompt, data_source, tool_loop_count,
             project_context=contract_context,
+            user_message=user_message,
+            tenant_id=tenant_id,
+            session_id=session_id,
         )
 
     search_count = _count_search_calls(messages)
@@ -638,7 +1083,7 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
                     max_tokens=4096,
                     timeout=API_TIMEOUT,
                     system=system_prompt,
-                    tools=_get_tools_for_call(messages),
+                    tools=_get_tools_for_call(messages, user_message),
                     messages=messages,
                 )
 
@@ -646,6 +1091,9 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
                 response, tool_loop_count = _run_tool_loop(
                     response, messages, system_prompt, data_source,
                     tool_loop_count, project_context=contract_context,
+                    user_message=user_message,
+                    tenant_id=tenant_id,
+                    session_id=session_id,
                 )
                 logger.debug("Cross-check: %d contradictions, scope_warning=%s", len(contradictions), scope_warning)
 
@@ -674,7 +1122,10 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
             user_message,
         )
         response_text = _ZERO_SEARCH_ERROR
-        response_text = _stamp_disclaimer(response_text)
+        # Blocked responses by definition did not produce external
+        # citations — the block fires before any tool call — so the
+        # narrow disclaimer is the right one.
+        response_text = _stamp_disclaimer(response_text, includes_external_citations=False)
         messages.append({"role": "assistant", "content": [{"type": "text", "text": response_text}]})
         metadata = {
             "tier": "BLOCKED",
@@ -690,7 +1141,11 @@ def handle_message(user_message: str, messages: list, data_source, contract_cont
         response_text = "[No response]"
 
     # Art.50 — hardcoded disclaimer. Cannot be bypassed by the LLM.
-    response_text = _stamp_disclaimer(response_text)
+    # D-C4: widen the disclaimer when this turn produced external citations.
+    includes_external = _has_successful_external_results(messages)
+    response_text = _stamp_disclaimer(
+        response_text, includes_external_citations=includes_external,
+    )
 
     messages.append({"role": "assistant", "content": final_content})
 

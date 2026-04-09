@@ -136,3 +136,50 @@ def _hmac_content(text: str) -> str:
     secret prevents post-hoc recomputation by an attacker."""
     key = config.get_audit_hmac_key()
     return hmac.new(key, text.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def build_external_search_audit_record(
+    provider_results: dict,
+    session_id: str,
+    tenant_id: str,
+    query_en: str = "",
+) -> dict:
+    """
+    Build an audit record for a single external case-law search
+    invocation (Phase C / DEC-046).
+
+    This runs at the router's end — regardless of whether the search
+    hit the cache, failed across all providers, or returned results.
+    The purpose is tamper-evident evidence that a specific tenant, on
+    a specific session, triggered an external-database query at a
+    specific time with a specific normalized English query.
+
+    HMAC scope note:
+        query_content_hmac uses the AUDIT HMAC key (DEC-034), NOT
+        the external-cache HMAC key (DEC-042). The two keys have
+        different purposes: the audit key proves "Governium the
+        Lambda produced this audit line", the cache key proves
+        "the cache payload has not been tampered with". Conflating
+        them collapses the blast-radius boundary.
+
+    Model field resolution uses llm_client.resolve_main_model() for
+    consistency with build_audit_record (DEC-039), so under the
+    killswitch the record accurately names which provider was
+    active when the external search fired.
+    """
+    normalized_query = (query_en or "").strip()
+    return {
+        "type": "external_search",
+        "model": llm_client.resolve_main_model(),
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "standard": STANDARD,
+        "session_id": session_id,
+        "tenant_id": tenant_id,
+        "providers_queried": list(provider_results.get("providers_queried", [])),
+        "providers_succeeded": list(provider_results.get("providers_succeeded", [])),
+        "providers_failed": list(provider_results.get("providers_failed", [])),
+        "cache_hit": bool(provider_results.get("cache_hit", False)),
+        "result_count": int(provider_results.get("result_count", 0) or 0),
+        "query_content_hmac": _hmac_content(normalized_query),
+        "hmac_key_version": config.AUDIT_HMAC_KEY_VERSION,
+    }

@@ -369,10 +369,28 @@ class TestSearchCap:
         assert "search_contract" in tool_names
 
     def test_all_tools_available_with_zero_searches(self):
-        """With no searches yet, all 4 tools must be available."""
+        """With no searches yet, all 4 always-available tools must be
+        returned.
+
+        Phase C note: TOOL_DEFINITIONS now has 5 entries (the 5th is
+        search_external_case_law, DEC-047). That fifth entry is GATED by
+        _should_offer_external_search and is dropped from the returned
+        list unless (a) >=2 search_contract calls with LOW/NONE
+        confidence, (b) the user message contains case-law keywords,
+        and (c) the master + per-provider killswitches are on. A bare
+        "hello" message fails (b) so the gate filters the external
+        tool out — the other 4 always-available tools remain.
+        """
         messages = [{"role": "user", "content": "hello"}]
         tools = _get_tools_for_call(messages)
-        assert len(tools) == len(TOOL_DEFINITIONS)
+        tool_names = {t["name"] for t in tools}
+        assert "determine_procedure" in tool_names
+        assert "calculate_deadline" in tool_names
+        assert "generate_notice" in tool_names
+        assert "search_contract" in tool_names
+        # Gated tool is dropped — the message is not a case-law question.
+        assert "search_external_case_law" not in tool_names
+        assert len(tools) == 4
 
 
 # =============================================================
