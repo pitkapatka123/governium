@@ -2,15 +2,34 @@
 Tests for erasure_handler in handler.py — GDPR Art.17 right to erasure.
 
 Verifies RBAC enforcement, cross-store deletion, partial failure handling,
-and audit trail creation.
+audit trail creation, and HMAC tamper-evidence on audit records.
 
 Run from project root:
     python -m pytest tests/test_erasure_handler.py -v
 """
 
 import json
+import secrets
 import pytest
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch, MagicMock, ANY
+
+import contract_agent.config as _cfg
+
+
+# ---- HMAC key fixture ----
+# erasure_handler -> _hmac_content -> get_audit_hmac_key().
+# Without a key, every erasure test that reaches Step E would fail trying
+# to read AUDIT_HMAC_KEY from the environment. Install a known test key
+# for the duration of every test in this module (same pattern as test_handler.py).
+_TEST_HMAC_KEY = secrets.token_bytes(32)
+
+
+@pytest.fixture(autouse=True)
+def _install_test_hmac_key(monkeypatch):
+    _cfg._cached_audit_hmac_key = None
+    monkeypatch.setattr(_cfg, "get_audit_hmac_key", lambda: _TEST_HMAC_KEY)
+    yield
+    _cfg._cached_audit_hmac_key = None
 
 
 # ---- Helpers ----
@@ -446,3 +465,95 @@ class TestErasureExternalArtifacts:
                 ),
             )["Items"]
             assert len(other) == 1
+
+
+# =============================================================
+# HMAC tamper-evidence on erasure audit records
+# =============================================================
+
+
+class TestErasureAuditHMAC:
+    """Erasure audit records must carry content_hmac + hmac_key_version
+    matching the tamper-evidence pattern in compliance.build_audit_record
+    and compliance.build_external_search_audit_record. Without HMAC, a
+    tamperer with DynamoDB write access could forge a fake 'we deleted
+    the data' record."""
+
+    @patch("contract_agent.handler._get_chromadb_client")
+    @patch("contract_agent.handler.DynamoPiiStore")
+    @patch("contract_agent.handler.DynamoStore")
+    @patch("contract_agent.handler._s3_client")
+    def test_erasure_audit_record_has_hmac(self, mock_s3, mock_dynamo_cls,
+                                           mock_pii_cls, mock_chroma):
+        """Erasure audit records must have HMAC tamper-evidence
+        matching the pattern in compliance.build_audit_record."""
+        from contract_agent.handler import erasure_handler
+
+        mock_pii = MagicMock()
+        mock_pii.table.query.return_value = {"Items": []}
+        mock_pii.delete_by_subject_ids.return_value = 0
+        mock_pii_cls.return_value = mock_pii
+
+        mock_dynamo = MagicMock()
+        mock_dynamo.table.query.return_value = {
+            "Items": [], "LastEvaluatedKey": None,
+        }
+        mock_dynamo_cls.return_value = mock_dynamo
+        mock_chroma.return_value = MagicMock()
+
+        event = _make_erasure_event(role="admin")
+        result = erasure_handler(event, None)
+        assert result["statusCode"] == 200
+
+        # Extract the audit record from the DynamoDB mock
+        mock_dynamo.append_audit.assert_called_once()
+        audit_args = mock_dynamo.append_audit.call_args
+        # append_audit(tenant_id, "erasure", {audit_dict})
+        audit = audit_args[0][2]
+
+        assert "content_hmac" in audit, (
+            "Erasure audit record must include content_hmac for tamper evidence"
+        )
+        assert len(audit["content_hmac"]) == 64, (
+            "content_hmac must be a 64-char SHA-256 hex digest"
+        )
+        assert "hmac_key_version" in audit, (
+            "Erasure audit record must include hmac_key_version for key rotation"
+        )
+        assert audit["hmac_key_version"] == "v1"
+
+    @patch("contract_agent.handler._get_chromadb_client")
+    @patch("contract_agent.handler.DynamoPiiStore")
+    @patch("contract_agent.handler.DynamoStore")
+    @patch("contract_agent.handler._s3_client")
+    def test_erasure_hmac_is_deterministic(self, mock_s3, mock_dynamo_cls,
+                                           mock_pii_cls, mock_chroma):
+        """The same erasure (same subject_id + tenant_id) must produce
+        the same HMAC, proving it is derived from identity fields, not
+        random or timestamp-based."""
+        from contract_agent.handler import erasure_handler
+
+        hmacs = []
+        for _ in range(2):
+            mock_pii = MagicMock()
+            mock_pii.table.query.return_value = {"Items": []}
+            mock_pii.delete_by_subject_ids.return_value = 0
+            mock_pii_cls.return_value = mock_pii
+
+            mock_dynamo = MagicMock()
+            mock_dynamo.table.query.return_value = {
+                "Items": [], "LastEvaluatedKey": None,
+            }
+            mock_dynamo_cls.return_value = mock_dynamo
+            mock_chroma.return_value = MagicMock()
+
+            event = _make_erasure_event(
+                subject_id="subj-uuid-123", tenant_id="tenant_abc", role="admin"
+            )
+            erasure_handler(event, None)
+            audit = mock_dynamo.append_audit.call_args[0][2]
+            hmacs.append(audit["content_hmac"])
+
+        assert hmacs[0] == hmacs[1], (
+            "HMAC must be deterministic for the same identity fields"
+        )

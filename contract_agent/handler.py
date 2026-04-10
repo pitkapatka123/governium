@@ -10,6 +10,7 @@ import boto3
 from contract_agent.config import (
     RUNTIME, DYNAMODB_TABLE, S3_BUCKET, S3_BUCKET_OWNER, PII_TABLE,
     EFS_MOUNT_PATH, AWS_REGION, S3_CLIENT_CONFIG, today_iso,
+    AUDIT_HMAC_KEY_VERSION,
 )
 # NOTE: This import creates a dependency chain: handler → upload_validator → ingest.
 # If ingest.py fails to import (e.g., missing chromadb/sentence-transformers),
@@ -26,7 +27,7 @@ from contract_agent.data.pii import DynamoPiiStore
 from contract_agent.state import get_store
 from contract_agent.state.local_store import LocalStore
 from contract_agent.state.dynamo_store import DynamoStore
-from contract_agent.compliance import decorate_output, build_audit_record
+from contract_agent.compliance import decorate_output, build_audit_record, _hmac_content
 from contract_agent.prompts.system_prompt import PROMPT_VERSION
 
 logger = logging.getLogger(__name__)
@@ -785,8 +786,17 @@ def erasure_handler(event, context):
         logger.error("Erasure step D (PII delete) failed: %s", e, exc_info=True)
         errors.append(f"PII mapping deletion: {e}")
 
-    # Step E: Audit the erasure
+    # Step E: Audit the erasure (with HMAC tamper-evidence, matching
+    # the pattern in compliance.build_audit_record / build_external_search_audit_record)
     try:
+        # HMAC scope: deterministic JSON of the erasure's key identity fields.
+        # A verifier re-derives the HMAC from (subject_id, tenant_id, action)
+        # to confirm the record was written by the legitimate Lambda.
+        _erasure_hmac_content = json.dumps({
+            "subject_id": subject_id,
+            "tenant_id": tenant_id,
+            "action": "erasure",
+        })
         dynamo_store.append_audit(tenant_id, "erasure", {
             "action": "gdpr_erasure",
             "subject_id": subject_id,
@@ -796,6 +806,8 @@ def erasure_handler(event, context):
             "s3_deleted": s3_deleted,
             "external_deleted": external_deleted,
             "errors": errors,
+            "content_hmac": _hmac_content(_erasure_hmac_content),
+            "hmac_key_version": AUDIT_HMAC_KEY_VERSION,
         })
     except Exception as e:
         logger.error("Erasure step E (audit) failed: %s", e, exc_info=True)

@@ -16,10 +16,14 @@ What these tests verify:
 """
 
 import json
-from unittest.mock import patch
+import pytest
+from unittest.mock import patch, MagicMock
 
 from contract_agent.data.reranker import (
     _build_rerank_prompt,
+    _sanitize_input,
+    _CROSS_CHECK_BASE,
+    check_cross_contradictions,
     rerank_results,
 )
 
@@ -142,3 +146,85 @@ def test_rerank_results_returns_scored_results_not_unverified():
 
     # Verify llm_client.invoke was actually called (not short-circuited)
     mock_llm.invoke.assert_called_once()
+
+
+# =============================================================
+# _sanitize_input — type coercion coverage
+# =============================================================
+
+
+@pytest.mark.parametrize("input_val,expected", [
+    (None, ""),
+    (42, "42"),
+    ([1, 2], "[1, 2]"),
+    ("normal text", "normal text"),
+])
+def test_sanitize_input_coerces_non_string(input_val, expected):
+    """_sanitize_input must handle None, int, list without raising."""
+    result = _sanitize_input(input_val)
+    assert result == expected
+
+
+# =============================================================
+# _CROSS_CHECK_BASE — format-string correctness
+# =============================================================
+
+
+def test_build_cross_check_prompt_does_not_raise():
+    """_CROSS_CHECK_BASE must format without KeyError, same class
+    of bug that _RERANK_BASE had before commit 5e763ab."""
+    result = _CROSS_CHECK_BASE.format(context="test context")
+    assert isinstance(result, str)
+    assert "contradictions" in result
+
+
+# =============================================================
+# check_cross_contradictions — end-to-end with mocked LLM
+# =============================================================
+
+
+def test_check_cross_contradictions_parses_llm_response():
+    """check_cross_contradictions must call the LLM and parse the response,
+    not silently return empty on every call."""
+    mock_response = {
+        "content": [{"type": "text", "text": json.dumps({
+            "contradictions": [
+                {"chunks": [0, 1], "description": "Test contradiction"}
+            ],
+            "scope_warning": False,
+        })}],
+        "stop_reason": "end_turn",
+    }
+
+    search_rounds = [
+        ("query 1", [{"source": "doc1.pdf", "text": "Clause A says X", "llm_relevance": "RELEVANT"}]),
+        ("query 2", [{"source": "doc2.pdf", "text": "Clause B says Y", "llm_relevance": "RELEVANT"}]),
+    ]
+
+    with patch("contract_agent.data.reranker.llm_client") as mock_llm:
+        mock_llm.invoke.return_value = mock_response
+        mock_llm.resolve_classifier_model.return_value = "test-model"
+
+        result = check_cross_contradictions(search_rounds, project_context="test project")
+
+    assert "contradictions" in result
+    assert len(result["contradictions"]) == 1
+    assert result["contradictions"][0]["description"] == "Test contradiction"
+    assert mock_llm.invoke.call_count == 1
+
+
+def test_check_cross_contradictions_failure_returns_empty():
+    """When the LLM call fails, check_cross_contradictions must return
+    empty contradictions, not raise."""
+    search_rounds = [
+        ("q1", [{"source": "a.pdf", "text": "X"}]),
+        ("q2", [{"source": "b.pdf", "text": "Y"}]),
+    ]
+
+    with patch("contract_agent.data.reranker.llm_client") as mock_llm:
+        mock_llm.invoke.side_effect = Exception("LLM down")
+        mock_llm.resolve_classifier_model.return_value = "test-model"
+
+        result = check_cross_contradictions(search_rounds, project_context="test")
+
+    assert result == {"contradictions": [], "scope_warning": False}
