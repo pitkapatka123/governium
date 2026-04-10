@@ -13,8 +13,17 @@ _SANITIZE_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')  # control chars
 _MAX_QUERY_LEN = 2000
 
 
-def _sanitize_input(text: str, max_len: int = _MAX_QUERY_LEN) -> str:
-    """Strip control characters and truncate to prevent prompt injection."""
+def _sanitize_input(text, max_len: int = _MAX_QUERY_LEN) -> str:
+    """Strip control characters and truncate to prevent prompt injection.
+
+    Defensive: coerces non-string input to str. The callers
+    (_build_rerank_prompt, check_cross_contradictions) receive query
+    values from _collect_search_results which SHOULD be strings, but
+    the Bedrock dict response format can produce None or list values
+    in edge cases where tool_result content parsing fails silently.
+    """
+    if not isinstance(text, str):
+        text = str(text) if text is not None else ""
     text = _SANITIZE_RE.sub('', text)
     return text[:max_len]
 
