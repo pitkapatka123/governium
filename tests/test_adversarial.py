@@ -330,12 +330,31 @@ class TestZeroSearchBlockIntegration:
         assert _ZERO_SEARCH_ERROR in response_text
         assert "clause 8.1" not in response_text
 
+    @patch("contract_agent.data.reranker.llm_client")
     @patch("contract_agent.agent.llm_client.invoke")
-    def test_search_cap_enforced_at_max(self, mock_invoke):
+    def test_search_cap_enforced_at_max(self, mock_invoke, mock_reranker_llm):
         """
         After MAX_SEARCHES search_contract calls, the tool is removed.
         The model physically cannot call it again.
+
+        The reranker's llm_client is patched separately so its invoke()
+        calls do not consume agent-level mock responses. Before the
+        reranker format-string fix (P0 bug where unescaped JSON braces
+        in _RERANK_BASE caused KeyError), the reranker always crashed
+        before reaching llm_client.invoke(), so this isolation was not
+        needed. Now that the reranker works, its calls must be isolated.
         """
+        # Make the reranker's LLM mock return a valid reranker response
+        # so it doesn't interfere with the agent-level search cap test.
+        mock_reranker_llm.resolve_classifier_model.return_value = "eu.anthropic.claude-sonnet-4-6"
+        mock_reranker_llm.invoke.return_value = {
+            "id": "msg_rerank", "type": "message", "role": "assistant",
+            "model": "eu.anthropic.claude-sonnet-4-6",
+            "content": [{"type": "text", "text": '{"scores": [{"index": 0, "relevance": "RELEVANT", "reason": "match"}], "contradictions": []}'}],
+            "stop_reason": "end_turn", "stop_sequence": None,
+            "usage": {"input_tokens": 10, "output_tokens": 20},
+        }
+
         # Build a sequence of responses:
         # First MAX_SEARCHES responses are tool_use (search_contract)
         # Then final response is text

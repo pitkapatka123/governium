@@ -31,14 +31,14 @@ Given a user query and a list of document chunks, do two things:
 2. Check if any chunks CONTRADICT each other (different values for the same parameter, conflicting statements about the same topic).
 
 Respond with ONLY a JSON object, no markdown, no code fences:
-{
+{{
   "scores": [
-    {"index": 0, "relevance": "RELEVANT", "reason": "one sentence"}
+    {{"index": 0, "relevance": "RELEVANT", "reason": "one sentence"}}
   ],
   "contradictions": [
-    {"chunks": [0, 2], "description": "Chunk 0 says 100 MWp, chunk 2 says 17 MWp for total project capacity"}
+    {{"chunks": [0, 2], "description": "Chunk 0 says 100 MWp, chunk 2 says 17 MWp for total project capacity"}}
   ]
-}"""
+}}"""
 
 
 def _build_rerank_prompt(project_context: str = "") -> str:
