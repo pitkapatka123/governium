@@ -1,8 +1,22 @@
 // Callback.jsx — OAuth 2.0 authorization-code callback handler.
 //
-// The Cognito Hosted UI redirects here as `#/callback?code=...`. We read the
-// code from the query string, hand it to `useAuth().handleCallback()`, and
-// either bounce to `/` on success or show an error with a retry link.
+// The Cognito Hosted UI redirects here as `#/callback?code=...&state=...`.
+//
+// Security order-of-operations (P0, do not reorder):
+//   1. Read `code` + `state` + `error` from the URL search params.
+//   2. **Immediately** scrub the URL (`navigate(pathname, { replace: true })`)
+//      so the `code` does not:
+//        (a) sit in the browser history across back/forward navigations,
+//        (b) get double-submitted if the user reloads the callback page,
+//        (c) leak into a screenshot / screen-share / analytics beacon.
+//   3. Handle an OAuth `error=...` short-circuit.
+//   4. Reject if `code` or `state` is missing.
+//   5. Compare `state` against `sessionStorage.governium_auth_state`. On
+//      mismatch, set failed and STOP — do NOT call `handleCallback`. This
+//      is the RFC 6749 §10.12 anti-CSRF invariant.
+//   6. On match, remove the stored state (one-shot) and call
+//      `handleCallback(code, state)` which runs the token exchange, JWT
+//      validation, and nonce check (see `useAuth.js`).
 //
 // Accessibility: the live region (`aria-live="polite"`) announces status
 // changes to screen readers so blind users know whether the sign-in
@@ -21,32 +35,59 @@ export default function Callback() {
   useEffect(() => {
     const params = new URLSearchParams(location.search);
     const code = params.get('code');
-    const errParam = params.get('error');
-    if (errParam) {
-      setStatus(`Sign-in failed: ${errParam}`);
+    const state = params.get('state');
+    const errorCode = params.get('error');
+
+    // Step 2: scrub BEFORE anything else that could fail. Even if the
+    // exchange errors out, we want the code out of the URL bar.
+    if (code || errorCode) {
+      navigate(location.pathname, { replace: true });
+    }
+
+    if (errorCode) {
       setFailed(true);
+      setStatus(`Sign-in failed: ${errorCode}`);
       return;
     }
-    if (!code) {
-      setStatus('No authorization code in callback URL.');
+    if (!code || !state) {
       setFailed(true);
+      setStatus('Missing code or state — aborting');
       return;
     }
+
+    const storedState = sessionStorage.getItem('governium_auth_state');
+    if (!storedState || state !== storedState) {
+      setFailed(true);
+      setStatus('State mismatch — possible CSRF, aborting');
+      return;
+    }
+    // One-shot: remove the state after successful comparison so a later
+    // replay with the same `code` (which Cognito would reject anyway)
+    // cannot revalidate.
+    sessionStorage.removeItem('governium_auth_state');
+
     let cancelled = false;
-    handleCallback(code).then((ok) => {
-      if (cancelled) return;
-      if (ok) {
-        setStatus('Signed in. Redirecting…');
-        navigate('/', { replace: true });
-      } else {
-        setStatus('Sign-in failed. Please try again.');
+    handleCallback(code, state)
+      .then((ok) => {
+        if (cancelled) return;
+        if (ok) {
+          setStatus('Signed in. Redirecting…');
+          navigate('/', { replace: true });
+        } else {
+          setFailed(true);
+          setStatus('Sign-in failed. Please try again.');
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
         setFailed(true);
-      }
-    });
+        setStatus(`Sign-in failed: ${err.message || String(err)}`);
+      });
     return () => {
       cancelled = true;
     };
-  }, [handleCallback, location.search, navigate]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   return (
     <main

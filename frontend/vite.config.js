@@ -1,3 +1,4 @@
+/// <reference types="vitest" />
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
@@ -29,6 +30,22 @@ export default defineConfig({
         chunkFileNames: 'assets/[name]-[hash].js',
         assetFileNames: 'assets/[name]-[hash][extname]',
       },
+    },
+  },
+  // Vitest configuration. `environment: 'jsdom'` gives the sanitize tests a
+  // real DOM (DOMPurify requires it) and the useAuth tests a window with
+  // `crypto.subtle` / `sessionStorage`. `env` seeds the Vite env vars that
+  // useAuth.js captures into module-level consts at load time — without
+  // these, the Cognito config is empty strings and tests fail.
+  test: {
+    environment: 'jsdom',
+    globals: false,
+    setupFiles: [],
+    env: {
+      VITE_COGNITO_USER_POOL_ID: 'eu-central-1_TESTPOOL',
+      VITE_COGNITO_CLIENT_ID: 'test-client-id',
+      VITE_COGNITO_DOMAIN: 'test.auth.eu-central-1.amazoncognito.com',
+      VITE_COGNITO_REGION: 'eu-central-1',
     },
   },
 });

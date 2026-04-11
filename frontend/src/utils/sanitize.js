@@ -25,7 +25,12 @@ import DOMPurify from 'dompurify';
 // Extremely tight allowlist. Anything beyond these tags and attributes is
 // stripped. If the backend starts emitting new safe markup, extend here and
 // audit both sides.
-const ALLOWED_TAGS = [
+//
+// EXPORTED as a named const so the allowlist-drift test in
+// `sanitize.test.js` can assert that forbidden tags (svg, math, iframe,
+// object, embed, form, input, button, style, meta, link, img) never sneak
+// in via a future PR.
+export const ALLOWED_TAGS = [
   'a',
   'b',
   'blockquote',
@@ -103,8 +108,13 @@ const BASE_CONFIG = {
   ALLOWED_ATTR,
   FORBID_TAGS,
   FORBID_ATTR,
-  // Block data: and vbscript: URIs; allow http/https/mailto.
-  ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto):|#|\/)/i,
+  // Block data:, vbscript:, javascript:, and protocol-relative URIs.
+  // Allowed: http(s):, mailto:, in-page fragment (#...), and same-origin
+  // absolute paths (/foo) — but NOT `//evil.com` which the browser would
+  // resolve to the current page's scheme + a foreign host. We express
+  // that as: `/` followed by anything other than another `/`, OR `/`
+  // alone (bare path).
+  ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto):|#|\/(?!\/))/i,
   // Do not allow `javascript:` anywhere.
   ALLOW_UNKNOWN_PROTOCOLS: false,
   // Strip DOM-clobbering "id" / "name" that could collide with globals.
@@ -131,10 +141,59 @@ function ensureLinkHook() {
   _hookInstalled = true;
 }
 
+// --- DEC-050: user-visible trust boundary for external-provider content ---
+//
+// Backend search tools wrap attacker-influenced text (title, snippet, URL,
+// citation, provider, section) in `<untrusted_external_source provider="...">
+// ... </untrusted_external_source>` delimiters before handing it to the LLM.
+// That wrapping is a PROMPT-INJECTION defense: the model is instructed to
+// treat the wrapped content as data, not instructions.
+//
+// The model, being helpful, will often faithfully echo that wrapper back
+// into its reply. Without the transform below, the end user would see the
+// raw XML tags in their chat — ugly, and it obscures the fact that the
+// content came from outside the Governium trust boundary.
+//
+// This transform converts each wrapped block into a Markdown blockquote
+// with a "⚠ External source (<provider>):" label, which:
+//   1. Gives the user a visual cue that the content is not first-party.
+//   2. Is a proper Markdown construct that sanitizeAiText+react-markdown
+//      render safely as a blockquote (no injection surface of its own).
+//   3. Is applied BEFORE DOMPurify.sanitize, so any closing angle bracket
+//      smuggled inside the wrapper body is still subject to the allowlist.
+//
+// Provider name is validated against the same regex the backend enforces
+// (`^[a-z0-9_]+$`). A wrapper without `provider="..."` or with a provider
+// that fails the regex renders as "External source (unknown)" — we never
+// interpolate untrusted attribute text into the output.
+const _UNTRUSTED_WRAPPER_RE = /<untrusted_external_source(?:\s+provider="([^"]*)")?>([\s\S]*?)<\/untrusted_external_source>/gi;
+const _PROVIDER_NAME_RE = /^[a-z0-9_]+$/;
+
+function replaceUntrustedWrapper(rawContent) {
+  if (typeof rawContent !== 'string') return '';
+  return rawContent.replace(_UNTRUSTED_WRAPPER_RE, (_match, rawProvider, body) => {
+    const provider =
+      rawProvider && _PROVIDER_NAME_RE.test(rawProvider) ? rawProvider : 'unknown';
+    const quoted = body
+      .trim()
+      .split('\n')
+      .map((line) => `> ${line}`)
+      .join('\n');
+    return `\n\n> **⚠ External source (${provider}):**\n${quoted}\n\n`;
+  });
+}
+
 /**
  * Sanitise a block of AI-generated text that is about to be handed to
  * react-markdown. Returns a plain string. A null / undefined / non-string
  * input returns an empty string — we never pass raw objects to the renderer.
+ *
+ * Transform order (do not reorder):
+ *   1. `replaceUntrustedWrapper` — DEC-050 visual trust boundary. Happens
+ *      FIRST so that if the transform itself is ever bypassed (e.g. a
+ *      malformed wrapper that doesn't match the regex), the raw text still
+ *      falls through to DOMPurify and is sanitised as normal markdown.
+ *   2. `DOMPurify.sanitize` — OWASP LLM02/LLM06 defense (compliance #63).
  *
  * @param {string} text - AI-generated markdown/plain text
  * @returns {string} sanitised text with unsafe HTML stripped
@@ -149,7 +208,8 @@ export function sanitizeAiText(text) {
     }
   }
   ensureLinkHook();
-  return DOMPurify.sanitize(text, BASE_CONFIG);
+  const withTrustBoundary = replaceUntrustedWrapper(text);
+  return DOMPurify.sanitize(withTrustBoundary, BASE_CONFIG);
 }
 
 /**
