@@ -12,6 +12,9 @@
 # This pattern catches all of them recursively.
 .env
 .env.*
+# Exception: .env.example is a committed template with placeholder values
+# (no secrets). It documents which VITE_* env vars the frontend reads.
+!frontend/.env.example
 *.pem
 *.key
 secrets/

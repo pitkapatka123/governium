@@ -3,8 +3,35 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+
+    <!--
+      CSP DEFENSE IN DEPTH (whitepaper #79).
+      The authoritative CSP is set via CloudFront Response Headers Policy
+      (Phase 2 infra). The meta tag below is a fallback so the rules still
+      apply when the SPA is served from anywhere other than production
+      (preview builds, `vite preview`, local `vite dev` inside CI). If the
+      two headers diverge, the HTTP header wins — any directive in the meta
+      tag can only become MORE restrictive at the CloudFront edge.
+      See frontend/docs/SECURITY_HEADERS.md for the authoritative policy.
+
+      Notes:
+        - 'style-src' includes 'unsafe-inline' because Tailwind ships
+          JIT-compiled style tags at build time. We cannot use a nonce here
+          because the bundle is pre-rendered at build time, not per-request.
+        - 'connect-src' allows the Cognito auth domain pattern and the
+          dev api subdomain so the Hosted UI token exchange works.
+        - 'frame-ancestors' is set both here (defensive) and at the
+          CloudFront edge (authoritative).
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' https://api-dev.governium.ai https://*.auth.eu-central-1.amazoncognito.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'; upgrade-insecure-requests"
+    />
+    <meta name="referrer" content="strict-origin-when-cross-origin" />
     <meta name="ai-generated-content" content="true" />
     <meta name="ai-act-standard" content="EU-AI-ACT-ART50" />
+    <meta name="theme-color" content="#111827" />
+
     <title>Governium — Contract Management Platform</title>
     <link
       rel="icon"
@@ -13,6 +40,12 @@
     />
   </head>
   <body class="bg-white dark:bg-gray-900">
+    <noscript>
+      <div style="padding:2rem;text-align:center;font-family:sans-serif">
+        Governium requires JavaScript to run. Please enable JavaScript and
+        reload this page.
+      </div>
+    </noscript>
     <div id="root"></div>
     <script type="module" src="./src/main.jsx"></script>
   </body>
