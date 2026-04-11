@@ -63,6 +63,12 @@ export const ALLOWED_TAGS = [
   'ul',
 ];
 
+// Note: `class` is present in the allowlist but every surviving class
+// attribute is put through `isDangerousClass` in the
+// `afterSanitizeAttributes` hook below, which strips any class string
+// containing clickjacking-capable Tailwind utility names (`fixed`,
+// `absolute`, `z-*`, `inset-*`, `w-screen`, etc.). Benign classes like
+// `text-red-500` survive.
 const ALLOWED_ATTR = ['href', 'title', 'lang', 'dir', 'class'];
 
 // Forbid anything that could execute script. Enumerating explicit forbids is
@@ -126,16 +132,68 @@ const BASE_CONFIG = {
   KEEP_CONTENT: true,
 };
 
+// --- Clickjacking class-name defense (P2-C3) ------------------------------
+//
+// The markdown → HTML pipeline outputs `class` attributes on code blocks
+// and on some tables (syntax theming, utility classes from remark-gfm).
+// We keep `class` in ALLOWED_ATTR so that benign styling survives, but we
+// post-filter any class string that contains Tailwind utilities capable
+// of turning an ordinary element into a full-viewport overlay. An attacker
+// who smuggled `<div class="fixed inset-0 z-50 w-screen h-screen">` into
+// AI output could otherwise mount a clickjack surface on top of the chat.
+//
+// This is a conservative allowlist-by-denylist: any class token matching
+// any of these patterns causes the WHOLE `class` attribute to be
+// stripped. That is loud and simple. If it turns out to be too aggressive
+// in practice, the fallback is to strip `class` from the allowlist
+// entirely — the AI never needs to style its own output; we style via
+// markdown + our own CSS.
+const _CLICKJACK_CLASS_PATTERNS = [
+  /(^|\s)fixed(\s|$)/i,
+  /(^|\s)absolute(\s|$)/i,
+  /(^|\s)sticky(\s|$)/i,
+  /(^|\s)z-\d+(\s|$)/i,
+  /(^|\s)inset-/i,
+  /(^|\s)top-/i,
+  /(^|\s)left-/i,
+  /(^|\s)bottom-/i,
+  /(^|\s)right-/i,
+  /(^|\s)w-screen(\s|$)/i,
+  /(^|\s)h-screen(\s|$)/i,
+  /(^|\s)min-w-screen(\s|$)/i,
+  /(^|\s)min-h-screen(\s|$)/i,
+];
+
+// Exported so sanitize.test.js can assert the list stays in sync with
+// whatever Tailwind considers clickjack-capable if the stack ever moves.
+export function isDangerousClass(classValue) {
+  if (!classValue || typeof classValue !== 'string') return false;
+  return _CLICKJACK_CLASS_PATTERNS.some((pattern) => pattern.test(classValue));
+}
+
 // One-time hook: force any surviving <a> element to open in a new tab with
-// noopener noreferrer. This mitigates reverse-tabnabbing even on URLs we allow.
-// The hook is attached on module import and runs for every sanitize() call.
+// noopener noreferrer, AND strip dangerous class attributes. This mitigates
+// reverse-tabnabbing on allowed URLs and clickjacking on AI-authored class
+// strings. The hook is attached on module import and runs for every
+// sanitize() call.
 let _hookInstalled = false;
 function ensureLinkHook() {
   if (_hookInstalled || typeof DOMPurify.addHook !== 'function') return;
   DOMPurify.addHook('afterSanitizeAttributes', (node) => {
+    // Anti-tabnabbing on every anchor, regardless of original attributes.
     if (node.tagName === 'A') {
       node.setAttribute('target', '_blank');
       node.setAttribute('rel', 'noopener noreferrer');
+    }
+    // Clickjack defense on every class attribute (P2-C3).
+    if (
+      typeof node.hasAttribute === 'function' &&
+      node.hasAttribute('class')
+    ) {
+      const classValue = node.getAttribute('class');
+      if (isDangerousClass(classValue)) {
+        node.removeAttribute('class');
+      }
     }
   });
   _hookInstalled = true;

@@ -7,26 +7,19 @@
     <!--
       CSP DEFENSE IN DEPTH (whitepaper #79).
       The authoritative CSP is set via CloudFront Response Headers Policy
-      (Phase 2 infra). The meta tag below is a fallback so the rules still
-      apply when the SPA is served from anywhere other than production
-      (preview builds, `vite preview`, local `vite dev` inside CI). If the
-      two headers diverge, the HTTP header wins — any directive in the meta
-      tag can only become MORE restrictive at the CloudFront edge.
-      See frontend/docs/SECURITY_HEADERS.md for the authoritative policy.
+      (Phase 2 infra). A secondary CSP meta tag is injected into the PROD
+      built `dist/index.html` by the `csp-prod-only` Vite plugin in
+      `vite.config.js` — it intentionally does NOT appear in this source
+      template so that `vite dev` and `vite preview` can run with HMR and
+      local websockets without tripping a `script-src 'self'` block.
+      See frontend/docs/SECURITY_HEADERS.md for the authoritative policy
+      and the split rationale.
 
-      Notes:
-        - 'style-src' includes 'unsafe-inline' because Tailwind ships
-          JIT-compiled style tags at build time. We cannot use a nonce here
-          because the bundle is pre-rendered at build time, not per-request.
-        - 'connect-src' allows the Cognito auth domain pattern and the
-          dev api subdomain so the Hosted UI token exchange works.
-        - 'frame-ancestors' is set both here (defensive) and at the
-          CloudFront edge (authoritative).
+      Note: `frame-ancestors` and `upgrade-insecure-requests` are
+      DELIBERATELY omitted from the meta tag — they are ignored by browsers
+      in meta tags per the CSP spec. Both live ONLY in the CloudFront
+      response-headers policy.
     -->
-    <meta
-      http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' https://api-dev.governium.ai https://*.auth.eu-central-1.amazoncognito.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'; upgrade-insecure-requests"
-    />
     <meta name="referrer" content="strict-origin-when-cross-origin" />
     <meta name="ai-generated-content" content="true" />
     <meta name="ai-act-standard" content="EU-AI-ACT-ART50" />

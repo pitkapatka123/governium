@@ -10,7 +10,13 @@
 //     2.1.2 No Keyboard Trap).
 //   - The mobile-header brand string ("Governium") is marked up as a landmark
 //     so screen readers can reach it from the rotor.
-import { useState, useEffect } from 'react';
+//
+// Phase 4 perf (FE-Fix-2 / P03):
+//   - /tos, /privacy, /login, /callback are lazy-loaded. Normal chat users
+//     visit them rarely or never, so shipping them in the initial bundle is
+//     cold-start tax for the common case. Each becomes its own small chunk
+//     that only downloads when the user navigates to the route.
+import { useState, useEffect, lazy, Suspense } from 'react';
 import { HashRouter, Routes, Route } from 'react-router-dom';
 import { ChatProvider } from './context/ChatContext';
 import Sidebar from './components/Sidebar';
@@ -18,11 +24,13 @@ import ChatArea from './components/ChatArea';
 import InputBar from './components/InputBar';
 import Footer from './components/Footer';
 import SkipToMainContent from './components/SkipToMainContent';
-import Login from './components/Login';
-import Callback from './components/Callback';
-import TermsOfService from './pages/TermsOfService';
-import PrivacyPolicy from './pages/PrivacyPolicy';
 import { useChat } from './hooks/useChat';
+
+// Lazy routes — these are not on the hot path for the chat experience.
+const TermsOfService = lazy(() => import('./pages/TermsOfService'));
+const PrivacyPolicy = lazy(() => import('./pages/PrivacyPolicy'));
+const Login = lazy(() => import('./components/Login'));
+const Callback = lazy(() => import('./components/Callback'));
 
 function ChatLayout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -120,14 +128,16 @@ export default function App() {
     <HashRouter>
       <SkipToMainContent />
       <ChatProvider>
-        <Routes>
-          <Route path="/" element={<ChatLayout />} />
-          <Route path="/tos" element={<LegalPageShell><TermsOfService /></LegalPageShell>} />
-          <Route path="/privacy" element={<LegalPageShell><PrivacyPolicy /></LegalPageShell>} />
-          <Route path="/login" element={<LegalPageShell><Login /></LegalPageShell>} />
-          <Route path="/callback" element={<LegalPageShell><Callback /></LegalPageShell>} />
-          <Route path="*" element={<ChatLayout />} />
-        </Routes>
+        <Suspense fallback={null}>
+          <Routes>
+            <Route path="/" element={<ChatLayout />} />
+            <Route path="/tos" element={<LegalPageShell><TermsOfService /></LegalPageShell>} />
+            <Route path="/privacy" element={<LegalPageShell><PrivacyPolicy /></LegalPageShell>} />
+            <Route path="/login" element={<LegalPageShell><Login /></LegalPageShell>} />
+            <Route path="/callback" element={<LegalPageShell><Callback /></LegalPageShell>} />
+            <Route path="*" element={<ChatLayout />} />
+          </Routes>
+        </Suspense>
       </ChatProvider>
     </HashRouter>
   );

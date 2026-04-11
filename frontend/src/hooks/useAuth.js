@@ -20,14 +20,25 @@
 //     short-lived challenges, not bearer credentials, so an XSS that reads
 //     them mid-flow gains nothing that a concurrent XSS couldn't do via the
 //     in-flight redirect. We never persist the ID token itself.
+//   - Cross-component auth state propagation via React 18
+//     `useSyncExternalStore`. Module-level `_listeners` set is notified on
+//     every `_idToken` mutation, so sibling components that call `useAuth()`
+//     independently all observe the same authentication state (previous
+//     design had each hook create its own `useState` snapshot, so sibling
+//     components never saw login/logout from each other).
+//   - User-visible error strings come from a whitelist (`AUTH_ERROR_STRINGS`)
+//     so a reflected Cognito error cannot phish the user with attacker-
+//     controlled prose. React text interpolation already escapes HTML, but
+//     the attacker could still smuggle a plausible "Call 1-800-SCAM" message
+//     into the view. The whitelist closes that.
 //
 // Compliance context:
 //   - #80 (Session Cookies): Cognito Hosted UI issues HttpOnly session
 //     cookies in its own domain; our SPA never touches them.
 //   - #65 (CORS): API Gateway will be configured to accept governium.ai.
-//   - #79 (CSP): the Hosted UI origin
-//     (`https://*.auth.eu-central-1.amazoncognito.com`) must be in
-//     `connect-src` for both the token exchange and the JWKS fetch.
+//   - #79 (CSP): the Cognito auth domain must be in `connect-src` for both
+//     the token exchange and the JWKS fetch. The exact domain is templated
+//     into the CSP at build time via the `csp-prod-only` Vite plugin.
 //
 // Configuration comes from Vite env vars compiled into the bundle. Nothing
 // here is secret — the Cognito public client has no client secret when the
@@ -37,7 +48,7 @@
 // and sends the user back through the Hosted UI. The long-term answer is a
 // backend `/auth/refresh` endpoint that exchanges a refresh token from an
 // HttpOnly cookie and returns a new ID token. Phase 5.
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 
 const USER_POOL_ID = import.meta.env.VITE_COGNITO_USER_POOL_ID || '';
@@ -50,6 +61,53 @@ const REGION = import.meta.env.VITE_COGNITO_REGION || 'eu-central-1';
 // to survive component unmount/remount via a persistence layer.
 let _idToken = null;
 let _expiresAt = 0;
+
+// --- External store (useSyncExternalStore) -------------------------------
+//
+// Every component that calls `useAuth()` subscribes through
+// `useSyncExternalStore`, so a login / logout / token expiry in one part
+// of the tree triggers a re-render in every consumer. Without this, each
+// hook instance owned its own `useState(isAuthenticated)` initialised from
+// `_idToken` at mount time, and sibling components stayed stale forever.
+//
+// The listener set is populated by React itself via the subscribe callback
+// passed to `useSyncExternalStore`; we never call these callbacks ourselves
+// except via `_notifyAuthChange` after mutating `_idToken` / `_expiresAt`.
+const _listeners = new Set();
+
+function _notifyAuthChange() {
+  // Snapshot the set before iterating in case a listener unsubscribes
+  // synchronously during notification (React can batch these).
+  for (const listener of Array.from(_listeners)) {
+    try {
+      listener();
+    } catch {
+      // Listener errors must not break the notification loop for the
+      // other subscribers. React owns these callbacks; if one throws,
+      // the framework will surface it the next time the component
+      // commits.
+    }
+  }
+}
+
+function _subscribeAuth(listener) {
+  _listeners.add(listener);
+  return () => {
+    _listeners.delete(listener);
+  };
+}
+
+// P2-C2: the session validity check used to rely on the invariant
+// `_idToken !== null && Date.now() < _expiresAt`, which only worked
+// because `_expiresAt = 0` makes the comparison false. Wrap in a named
+// helper so the invariant is obvious and `_expiresAt > 0` is explicit.
+function _isSessionValid() {
+  return _idToken !== null && _expiresAt > 0 && Date.now() < _expiresAt;
+}
+
+function _getAuthSnapshot() {
+  return _isSessionValid();
+}
 
 // Lazy-initialised remote JWKS. `createRemoteJWKSet` returns a function that
 // caches the key set and rotates on `kid` misses, which is what we want: one
@@ -74,6 +132,15 @@ export function __resetAuthForTests() {
   _idToken = null;
   _expiresAt = 0;
   _jwks = null;
+  // Clear subscribers too so a test that leaks a listener from the
+  // previous run doesn't see phantom notifications.
+  _listeners.clear();
+}
+
+// Test-only accessor for `_isSessionValid` so the unit test can pin the
+// invariant without touching module internals.
+export function __isSessionValidForTests() {
+  return _isSessionValid();
 }
 
 function redirectUri() {
@@ -85,6 +152,75 @@ function redirectUri() {
 
 function cognitoConfigured() {
   return Boolean(USER_POOL_ID && CLIENT_ID && DOMAIN);
+}
+
+// --- Error-string whitelist (S11) -----------------------------------------
+//
+// The raw error messages that come back from `fetch` / `jose` / Cognito are
+// attacker-adjacent — a malicious IdP or a forged token exchange response
+// could set the message to arbitrary prose ("Call 1-800-SCAM to recover your
+// account"). React's text interpolation escapes HTML so there is no XSS,
+// but a phishing lure rendered verbatim in the Login / Callback UI is still
+// bad UX and arguably a compliance issue. We map every error we set into
+// user-state through a fixed whitelist and log the raw original to
+// `console.warn` for developer debugging only.
+//
+// Keys are i18n-ready — when we ship a proper message catalogue the left
+// column becomes the message key.
+export const AUTH_ERROR_STRINGS = {
+  invalid_grant: 'Sign-in link expired. Please try again.',
+  access_denied: 'Sign-in was denied.',
+  server_error: 'Authentication server unavailable. Please try again later.',
+  temporarily_unavailable: 'Authentication temporarily unavailable.',
+  state_mismatch: 'Sign-in integrity check failed. Please try again.',
+  nonce_mismatch: 'Sign-in replay check failed. Please try again.',
+  token_validation_failed: 'Sign-in token validation failed. Please try again.',
+  token_expired: 'Sign-in token already expired. Please try again.',
+  missing_code_or_state: 'Sign-in link is incomplete. Please try again.',
+  token_exchange_failed: 'Could not complete sign-in. Please try again.',
+  not_configured: 'Sign-in is not configured for this deployment.',
+  unknown: 'Sign-in failed. Please try again.',
+};
+
+// Keyword map used to detect an error key inside a free-form Error.message
+// without trusting the text itself. The detection is defensive — if none of
+// the keywords match we fall back to `unknown`.
+const _ERROR_KEYWORDS = [
+  ['invalid_grant', ['invalid_grant', 'invalid grant']],
+  ['access_denied', ['access_denied', 'access denied']],
+  ['server_error', ['server_error', 'server error']],
+  ['temporarily_unavailable', ['temporarily_unavailable', 'temporarily unavailable']],
+  ['state_mismatch', ['state_mismatch', 'state mismatch', 'csrf']],
+  ['nonce_mismatch', ['nonce_mismatch', 'nonce mismatch', 'replay', 'nonce']],
+  ['token_expired', ['token expired', 'already expired', 'expired']],
+  ['missing_code_or_state', ['missing authorization code', 'missing code', 'missing nonce']],
+  ['token_exchange_failed', ['token exchange', 'pkce verifier missing', 'missing id_token']],
+  ['token_validation_failed', ['token_use', 'signature verification', 'jwt', 'validation']],
+  ['not_configured', ['cognito is not configured', 'not configured']],
+];
+
+export function mapAuthError(err) {
+  // Accept a raw key directly (useful when we know the error code).
+  if (typeof err === 'string' && AUTH_ERROR_STRINGS[err]) {
+    return AUTH_ERROR_STRINGS[err];
+  }
+  let text = '';
+  if (typeof err === 'string') {
+    text = err;
+  } else if (err && typeof err.message === 'string') {
+    text = err.message;
+  }
+  if (text) {
+    const lower = text.toLowerCase();
+    for (const [key, keywords] of _ERROR_KEYWORDS) {
+      for (const keyword of keywords) {
+        if (lower.includes(keyword)) {
+          return AUTH_ERROR_STRINGS[key];
+        }
+      }
+    }
+  }
+  return AUTH_ERROR_STRINGS.unknown;
 }
 
 // --- PKCE primitives (RFC 7636) -------------------------------------------
@@ -190,12 +326,19 @@ async function exchangeCodeForToken(code, state) {
   // Always clear the one-shot verifier, even on failure.
   sessionStorage.removeItem(verifierKey);
   if (!response.ok) {
+    // Note: we deliberately do NOT surface the raw Cognito error body to
+    // the user. The text is logged for developer debugging only; the
+    // user-visible message is routed through `mapAuthError`.
     const text = await response.text().catch(() => '');
-    throw new Error(text || `Token exchange failed (${response.status})`);
+    if (text) {
+      // eslint-disable-next-line no-console
+      console.warn('[useAuth] token_exchange raw error:', text);
+    }
+    throw new Error(`token_exchange_failed (${response.status})`);
   }
   const data = await response.json();
   if (!data.id_token) {
-    throw new Error('Cognito response missing id_token');
+    throw new Error('token_exchange_failed: missing id_token');
   }
   return data;
 }
@@ -224,19 +367,23 @@ function clearAllAuthStorage() {
 }
 
 export function useAuth() {
-  const [isAuthenticated, setIsAuthenticated] = useState(
-    () => _idToken !== null && Date.now() < _expiresAt
+  const isAuthenticated = useSyncExternalStore(
+    _subscribeAuth,
+    _getAuthSnapshot,
+    _getAuthSnapshot // SSR snapshot; not used, but required for React 18.
   );
   const [error, setError] = useState(null);
 
   // Periodically check expiry so we flip to unauthenticated when the token
-  // lapses instead of waiting for the next API call to fail.
+  // lapses instead of waiting for the next API call to fail. Notifying all
+  // subscribers is critical — otherwise sibling components would keep
+  // rendering as "authenticated" until their own re-render.
   useEffect(() => {
     const t = setInterval(() => {
       if (_idToken && Date.now() >= _expiresAt) {
         _idToken = null;
         _expiresAt = 0;
-        setIsAuthenticated(false);
+        _notifyAuthChange();
       }
     }, 30_000);
     return () => clearInterval(t);
@@ -244,14 +391,16 @@ export function useAuth() {
 
   const login = useCallback(async () => {
     if (!cognitoConfigured()) {
-      setError('Cognito is not configured. Set VITE_COGNITO_* env vars.');
+      setError(AUTH_ERROR_STRINGS.not_configured);
       return;
     }
     try {
       const url = await buildLoginUrl();
       window.location.href = url;
     } catch (err) {
-      setError(err.message || String(err));
+      // eslint-disable-next-line no-console
+      console.warn('[useAuth] login raw error:', err);
+      setError(mapAuthError(err));
     }
   }, []);
 
@@ -259,7 +408,7 @@ export function useAuth() {
     _idToken = null;
     _expiresAt = 0;
     clearAllAuthStorage();
-    setIsAuthenticated(false);
+    _notifyAuthChange();
     if (cognitoConfigured()) {
       window.location.href = buildLogoutUrl();
     }
@@ -285,8 +434,9 @@ export function useAuth() {
    *   7. `_expiresAt` is taken from `payload.exp * 1000`, NOT from
    *      `data.expires_in`, because `exp` is signed by Cognito and
    *      `expires_in` is untrusted metadata.
-   *   8. On ANY validation failure: in-memory token is cleared, error is
-   *      set, and `isAuthenticated` is NOT flipped to true.
+   *   8. On ANY validation failure: in-memory token is cleared, all
+   *      transient auth storage is wiped (including `governium_auth_nonce`
+   *      — see N1), and `isAuthenticated` is NOT flipped to true.
    */
   const handleCallback = useCallback(async (code, state) => {
     setError(null);
@@ -308,28 +458,37 @@ export function useAuth() {
 
       if (payload.token_use !== 'id') {
         throw new Error(
-          `Expected id_token, got token_use=${payload.token_use}`
+          `token_validation_failed: expected id_token, got token_use=${payload.token_use}`
         );
       }
       if (payload.nonce !== storedNonce) {
-        throw new Error('Nonce mismatch — possible replay attack');
+        throw new Error('nonce_mismatch — possible replay attack');
       }
       if (!payload.exp || payload.exp * 1000 <= Date.now()) {
-        throw new Error('Token already expired');
+        throw new Error('token_expired: token already expired');
       }
 
       _idToken = data.id_token;
       _expiresAt = payload.exp * 1000;
       // One-shot nonce: remove after successful validation.
       sessionStorage.removeItem('governium_auth_nonce');
-      setIsAuthenticated(true);
+      _notifyAuthChange();
       return true;
     } catch (err) {
-      // Failure invariant: never keep a partially-accepted token.
+      // Failure invariant: never keep a partially-accepted token, and
+      // never leave transient auth storage behind. N1: the previous
+      // implementation cleared `_idToken` and `_expiresAt` on failure but
+      // did not clear `governium_auth_nonce`, so a retry would inherit the
+      // stale nonce from the previous attempt.
       _idToken = null;
       _expiresAt = 0;
-      setError(err.message || String(err));
-      setIsAuthenticated(false);
+      clearAllAuthStorage();
+      // Log raw error for developer debugging, surface whitelisted string
+      // to the user (S11).
+      // eslint-disable-next-line no-console
+      console.warn('[useAuth] handleCallback raw error:', err);
+      setError(mapAuthError(err));
+      _notifyAuthChange();
       return false;
     }
   }, []);
@@ -350,6 +509,6 @@ export function useAuth() {
  * the API client a React hook consumer.
  */
 export function getIdToken() {
-  if (!_idToken || Date.now() >= _expiresAt) return null;
+  if (!_isSessionValid()) return null;
   return _idToken;
 }

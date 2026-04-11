@@ -18,10 +18,37 @@ image protocols). This doc is the single source of truth for those values.
 verbatim; any divergence is a bug to file against this doc first, not against
 the Terraform.
 
-The same CSP also lives as a `<meta http-equiv="Content-Security-Policy">`
-tag in `frontend/index.html` as defense-in-depth. When the HTTP header and
-the meta tag disagree, **the HTTP header wins**. Treat the meta tag as a
-local-dev / preview fallback.
+A **subset** of the CSP is also injected as a `<meta http-equiv="Content-Security-Policy">`
+tag into the **production built** `dist/index.html` by the `csp-prod-only`
+Vite plugin in `vite.config.js`. The meta tag is defense-in-depth only: the
+authoritative CSP is the HTTP response header set at the CloudFront edge.
+When the HTTP header and the meta tag disagree, **the HTTP header wins**.
+
+The meta tag is **only** present in production builds (`command === 'build'`).
+It does NOT appear in `index.html` source and is not injected by `vite dev` /
+`vite preview`, because a strict `script-src 'self'` in dev would block
+Vite HMR and the WebSocket client.
+
+### Directives NOT in the meta tag (and why)
+
+Per the CSP spec, the following directives are **ignored by browsers when
+set via `<meta>` tags** — they only take effect as HTTP response headers:
+
+- `frame-ancestors` — live ONLY in the CloudFront response headers policy.
+- `upgrade-insecure-requests` — live ONLY in the CloudFront response headers policy.
+
+Do not add these to the meta-tag CSP in `vite.config.js`; they do nothing
+there and clutter the policy.
+
+### Cognito domain templating (S12)
+
+`connect-src` used to include the wildcard
+`https://*.auth.eu-central-1.amazoncognito.com`. As of FE-Fix-2 the
+`csp-prod-only` Vite plugin templates the exact domain from
+`VITE_COGNITO_DOMAIN` at build time. If the env var is missing at build,
+the plugin logs a warning and falls back to the wildcard so a preview build
+still loads — infra-engineer must ensure `VITE_COGNITO_DOMAIN` is plumbed
+into every production build.
 
 ---
 

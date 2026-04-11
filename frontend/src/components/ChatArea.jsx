@@ -15,10 +15,19 @@ import EmptyState from './EmptyState';
 export default function ChatArea({ isLoading, error, retry, onSend }) {
   const { messages } = useChatContext();
   const bottomRef = useRef(null);
+  // P06: track previous message count. The old effect fired on every
+  // `isLoading` flip and on every `messages` reference change, which
+  // caused a smooth-scroll animation during streaming updates and on
+  // typing-indicator toggles. Now we only scroll when the transcript
+  // actually grows.
+  const prevLenRef = useRef(messages.length);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, isLoading]);
+    if (messages.length > prevLenRef.current) {
+      bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+    prevLenRef.current = messages.length;
+  }, [messages.length]);
 
   if (messages.length === 0 && !isLoading) {
     return <EmptyState onSend={onSend} />;

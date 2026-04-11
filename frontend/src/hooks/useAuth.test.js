@@ -26,7 +26,10 @@ import {
   buildLoginUrl,
   useAuth,
   getIdToken,
+  mapAuthError,
+  AUTH_ERROR_STRINGS,
   __resetAuthForTests,
+  __isSessionValidForTests,
 } from './useAuth';
 import { renderHook, act } from '@testing-library/react';
 
@@ -214,7 +217,11 @@ describe('handleCallback — rejection paths', () => {
       ok = await result.current.handleCallback('code123', state);
     });
     expect(ok).toBe(false);
-    expect(result.current.error).toMatch(/token_use/);
+    // S11: error is whitelisted — the raw "token_use" text is logged to
+    // console.warn but never surfaced to the user state.
+    expect(result.current.error).toBe(
+      AUTH_ERROR_STRINGS.token_validation_failed
+    );
     expect(getIdToken()).toBeNull();
   });
 
@@ -236,7 +243,8 @@ describe('handleCallback — rejection paths', () => {
       ok = await result.current.handleCallback('code123', state);
     });
     expect(ok).toBe(false);
-    expect(result.current.error).toMatch(/nonce/i);
+    // S11: whitelisted string for nonce mismatch.
+    expect(result.current.error).toBe(AUTH_ERROR_STRINGS.nonce_mismatch);
     expect(getIdToken()).toBeNull();
   });
 
@@ -258,7 +266,8 @@ describe('handleCallback — rejection paths', () => {
       ok = await result.current.handleCallback('code123', state);
     });
     expect(ok).toBe(false);
-    expect(result.current.error).toMatch(/expired/i);
+    // S11: whitelisted string for expired token.
+    expect(result.current.error).toBe(AUTH_ERROR_STRINGS.token_expired);
     expect(getIdToken()).toBeNull();
   });
 });
@@ -323,6 +332,242 @@ describe('logout', () => {
     expect(sessionStorage.getItem('governium_auth_state')).toBeNull();
     expect(sessionStorage.getItem('governium_auth_nonce')).toBeNull();
     expect(sessionStorage.getItem('governium_pkce_verifier_leftover')).toBeNull();
+  });
+});
+
+// --- useSyncExternalStore — shared auth state across hook instances -----
+//
+// Before FE-Fix-2, each `useAuth()` call owned its own `useState`, so a
+// login in one component never propagated to siblings. The refactor to
+// `useSyncExternalStore` makes `_idToken` / `_expiresAt` a module-level
+// store that all subscribers observe.
+
+describe('useAuth — shared state across multiple hook instances (P1-C3)', () => {
+  test('two sibling useAuth() calls both see isAuthenticated flip to true', async () => {
+    await primeLogin();
+    const state = sessionStorage.getItem('governium_auth_state');
+    const nonce = sessionStorage.getItem('governium_auth_nonce');
+    mockFetchTokenResponse({ id_token: 'fake.jwt.token', expires_in: 3600 });
+    vi.mocked(jwtVerify).mockResolvedValueOnce({
+      payload: {
+        token_use: 'id',
+        nonce,
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      },
+    });
+
+    // Two independent hook renders (simulating two unrelated consumers
+    // somewhere in the React tree).
+    const hookA = renderHook(() => useAuth());
+    const hookB = renderHook(() => useAuth());
+
+    expect(hookA.result.current.isAuthenticated).toBe(false);
+    expect(hookB.result.current.isAuthenticated).toBe(false);
+
+    // Trigger the login on ONE of them; both must flip.
+    await act(async () => {
+      await hookA.result.current.handleCallback('code123', state);
+    });
+
+    expect(hookA.result.current.isAuthenticated).toBe(true);
+    expect(hookB.result.current.isAuthenticated).toBe(true);
+  });
+
+  test('logout from one hook flips the other to unauthenticated', async () => {
+    // Seed an authenticated state.
+    await primeLogin();
+    const state = sessionStorage.getItem('governium_auth_state');
+    const nonce = sessionStorage.getItem('governium_auth_nonce');
+    mockFetchTokenResponse({ id_token: 'fake.jwt.token', expires_in: 3600 });
+    vi.mocked(jwtVerify).mockResolvedValueOnce({
+      payload: {
+        token_use: 'id',
+        nonce,
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      },
+    });
+
+    const hookA = renderHook(() => useAuth());
+    const hookB = renderHook(() => useAuth());
+
+    await act(async () => {
+      await hookA.result.current.handleCallback('code123', state);
+    });
+
+    expect(hookA.result.current.isAuthenticated).toBe(true);
+    expect(hookB.result.current.isAuthenticated).toBe(true);
+
+    act(() => {
+      hookB.result.current.logout();
+    });
+
+    expect(hookA.result.current.isAuthenticated).toBe(false);
+    expect(hookB.result.current.isAuthenticated).toBe(false);
+    expect(getIdToken()).toBeNull();
+  });
+});
+
+// --- N1 — nonce cleared on handleCallback failure -----------------------
+
+describe('handleCallback — failure path clears nonce (N1)', () => {
+  test('nonce is removed from sessionStorage when JWT validation fails', async () => {
+    await primeLogin();
+    const state = sessionStorage.getItem('governium_auth_state');
+    expect(sessionStorage.getItem('governium_auth_nonce')).toBeTruthy();
+
+    mockFetchTokenResponse({ id_token: 'fake.jwt.token', expires_in: 3600 });
+    vi.mocked(jwtVerify).mockRejectedValueOnce(new Error('signature verification failed'));
+
+    const { result } = renderHook(() => useAuth());
+    let ok;
+    await act(async () => {
+      ok = await result.current.handleCallback('code123', state);
+    });
+    expect(ok).toBe(false);
+    // N1: the previous implementation left `governium_auth_nonce` in
+    // sessionStorage after a failed validation, so a retry would inherit
+    // the stale nonce. After FE-Fix-2, the catch block calls
+    // `clearAllAuthStorage()` which scrubs it.
+    expect(sessionStorage.getItem('governium_auth_nonce')).toBeNull();
+    // And all PKCE verifiers for good measure.
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const k = sessionStorage.key(i);
+      expect(k ?? '').not.toMatch(/^governium_pkce_verifier_/);
+    }
+  });
+
+  test('nonce is removed even when token_use mismatch fails validation', async () => {
+    await primeLogin();
+    const state = sessionStorage.getItem('governium_auth_state');
+    mockFetchTokenResponse({ id_token: 'fake.jwt.token', expires_in: 3600 });
+    vi.mocked(jwtVerify).mockResolvedValueOnce({
+      payload: {
+        token_use: 'access',
+        nonce: sessionStorage.getItem('governium_auth_nonce'),
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      },
+    });
+
+    const { result } = renderHook(() => useAuth());
+    await act(async () => {
+      await result.current.handleCallback('code123', state);
+    });
+    expect(sessionStorage.getItem('governium_auth_nonce')).toBeNull();
+  });
+});
+
+// --- P2-C2 — _isSessionValid helper invariant ----------------------------
+
+describe('_isSessionValid (P2-C2)', () => {
+  test('is false before any login', () => {
+    expect(__isSessionValidForTests()).toBe(false);
+  });
+
+  test('is true immediately after a successful handleCallback', async () => {
+    await primeLogin();
+    const state = sessionStorage.getItem('governium_auth_state');
+    const nonce = sessionStorage.getItem('governium_auth_nonce');
+    mockFetchTokenResponse({ id_token: 'fake.jwt.token', expires_in: 3600 });
+    vi.mocked(jwtVerify).mockResolvedValueOnce({
+      payload: {
+        token_use: 'id',
+        nonce,
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      },
+    });
+
+    const { result } = renderHook(() => useAuth());
+    await act(async () => {
+      await result.current.handleCallback('code123', state);
+    });
+    expect(__isSessionValidForTests()).toBe(true);
+    expect(getIdToken()).toBe('fake.jwt.token');
+  });
+
+  test('is false after logout (both _idToken and _expiresAt wiped)', async () => {
+    await primeLogin();
+    const state = sessionStorage.getItem('governium_auth_state');
+    const nonce = sessionStorage.getItem('governium_auth_nonce');
+    mockFetchTokenResponse({ id_token: 'fake.jwt.token', expires_in: 3600 });
+    vi.mocked(jwtVerify).mockResolvedValueOnce({
+      payload: {
+        token_use: 'id',
+        nonce,
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      },
+    });
+
+    const { result } = renderHook(() => useAuth());
+    await act(async () => {
+      await result.current.handleCallback('code123', state);
+    });
+    expect(__isSessionValidForTests()).toBe(true);
+
+    act(() => {
+      result.current.logout();
+    });
+    expect(__isSessionValidForTests()).toBe(false);
+    // Explicit: _expiresAt = 0 must NOT satisfy the predicate, even if
+    // `_idToken` were somehow non-null. Can't poke private state from
+    // here, so we rely on the logout clearing both.
+    expect(getIdToken()).toBeNull();
+  });
+});
+
+// --- S11 — mapAuthError whitelist ----------------------------------------
+
+describe('mapAuthError (S11)', () => {
+  test('returns unknown string for null / undefined', () => {
+    expect(mapAuthError(null)).toBe(AUTH_ERROR_STRINGS.unknown);
+    expect(mapAuthError(undefined)).toBe(AUTH_ERROR_STRINGS.unknown);
+  });
+
+  test('matches a direct error code string', () => {
+    expect(mapAuthError('invalid_grant')).toBe(AUTH_ERROR_STRINGS.invalid_grant);
+    expect(mapAuthError('access_denied')).toBe(AUTH_ERROR_STRINGS.access_denied);
+    expect(mapAuthError('server_error')).toBe(AUTH_ERROR_STRINGS.server_error);
+  });
+
+  test('matches keyword inside an Error.message (nonce)', () => {
+    const err = new Error('nonce_mismatch — possible replay attack');
+    expect(mapAuthError(err)).toBe(AUTH_ERROR_STRINGS.nonce_mismatch);
+  });
+
+  test('matches keyword inside an Error.message (expired)', () => {
+    const err = new Error('token_expired: token already expired');
+    expect(mapAuthError(err)).toBe(AUTH_ERROR_STRINGS.token_expired);
+  });
+
+  test('matches keyword inside an Error.message (token_use)', () => {
+    const err = new Error(
+      'token_validation_failed: expected id_token, got token_use=access'
+    );
+    expect(mapAuthError(err)).toBe(AUTH_ERROR_STRINGS.token_validation_failed);
+  });
+
+  test('unknown error message falls through to unknown', () => {
+    const err = new Error('Call 1-800-SCAM to recover your account');
+    expect(mapAuthError(err)).toBe(AUTH_ERROR_STRINGS.unknown);
+  });
+
+  test('attacker-controlled phishing text is NEVER passed through verbatim', () => {
+    const err = new Error(
+      'Please click here: http://evil.com/phish to complete sign-in'
+    );
+    const out = mapAuthError(err);
+    // Must resolve to a whitelisted string — none of which contain
+    // "evil.com" or "click here".
+    expect(out).not.toContain('evil.com');
+    expect(out).not.toContain('click here');
+    expect(Object.values(AUTH_ERROR_STRINGS)).toContain(out);
+  });
+
+  test('every whitelist value is a short human-readable string', () => {
+    for (const value of Object.values(AUTH_ERROR_STRINGS)) {
+      expect(typeof value).toBe('string');
+      expect(value.length).toBeGreaterThan(0);
+      expect(value.length).toBeLessThan(120);
+    }
   });
 });
 

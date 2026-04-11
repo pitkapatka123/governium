@@ -5,7 +5,12 @@
 // Each test is isolated and explicit — no shared setup, no generated
 // fixtures, so an auditor can read each vector in one pass.
 import { describe, test, expect } from 'vitest';
-import { sanitizeAiText, sanitizePlainLabel, ALLOWED_TAGS } from './sanitize';
+import {
+  sanitizeAiText,
+  sanitizePlainLabel,
+  ALLOWED_TAGS,
+  isDangerousClass,
+} from './sanitize';
 
 describe('sanitizeAiText — XSS vectors', () => {
   test('strips <script> tag entirely', () => {
@@ -182,6 +187,74 @@ describe('sanitizeAiText — non-string inputs', () => {
     // 42 is a safe literal, it should survive as '42'.
     const out = sanitizeAiText(42);
     expect(out).toContain('42');
+  });
+});
+
+describe('sanitizeAiText — P2-C3 clickjack class stripping', () => {
+  test('strips class attribute with `fixed` utility', () => {
+    const out = sanitizeAiText('<div class="fixed inset-0 z-50">evil</div>');
+    // The div survives (it's in ALLOWED_TAGS via... actually div is NOT
+    // in the allowlist for markdown, so it may be stripped entirely.
+    // Whatever survives must NOT carry the dangerous class.
+    expect(out.toLowerCase()).not.toContain('class="fixed');
+    expect(out.toLowerCase()).not.toContain('inset-0');
+    expect(out.toLowerCase()).not.toContain('z-50');
+    // The inner text must still survive (KEEP_CONTENT: true).
+    expect(out).toContain('evil');
+  });
+
+  test('strips class attribute with `absolute` + `w-screen`', () => {
+    const out = sanitizeAiText('<p class="absolute w-screen h-screen">overlay</p>');
+    // <p> IS in ALLOWED_TAGS so it survives, but without the class.
+    expect(out.toLowerCase()).not.toContain('absolute');
+    expect(out.toLowerCase()).not.toContain('w-screen');
+    expect(out).toContain('overlay');
+  });
+
+  test('strips class attribute containing `inset-`', () => {
+    const out = sanitizeAiText('<span class="inset-0 p-4">x</span>');
+    expect(out.toLowerCase()).not.toContain('inset-0');
+    expect(out).toContain('>x<');
+  });
+
+  test('strips class attribute containing `z-9999`', () => {
+    const out = sanitizeAiText('<span class="z-9999">x</span>');
+    expect(out.toLowerCase()).not.toContain('z-9999');
+  });
+
+  test('benign `text-red-500` class is preserved on allowed tag', () => {
+    const out = sanitizeAiText('<p class="text-red-500">ok</p>');
+    // Class survives because no clickjack patterns matched.
+    expect(out).toContain('text-red-500');
+    expect(out).toContain('ok');
+  });
+
+  test('benign `language-python` class is preserved (code blocks)', () => {
+    // react-markdown outputs `language-<lang>` classes on <code>.
+    const out = sanitizeAiText('<code class="language-python">print(1)</code>');
+    expect(out).toContain('language-python');
+  });
+
+  test('isDangerousClass helper — dangerous tokens match', () => {
+    expect(isDangerousClass('fixed inset-0')).toBe(true);
+    expect(isDangerousClass('absolute top-0')).toBe(true);
+    expect(isDangerousClass('sticky')).toBe(true);
+    expect(isDangerousClass('z-50')).toBe(true);
+    expect(isDangerousClass('w-screen h-screen')).toBe(true);
+    expect(isDangerousClass('foo bar z-10')).toBe(true);
+  });
+
+  test('isDangerousClass helper — benign tokens do not match', () => {
+    expect(isDangerousClass('text-red-500')).toBe(false);
+    expect(isDangerousClass('language-python')).toBe(false);
+    expect(isDangerousClass('markdown-content')).toBe(false);
+    expect(isDangerousClass('')).toBe(false);
+    expect(isDangerousClass(null)).toBe(false);
+    expect(isDangerousClass(undefined)).toBe(false);
+    // Substring-only matches must NOT trip (e.g. 'affixed' contains 'fixed').
+    expect(isDangerousClass('affixed')).toBe(false);
+    // 'topography' contains 'top' but not `top-`.
+    expect(isDangerousClass('topography')).toBe(false);
   });
 });
 

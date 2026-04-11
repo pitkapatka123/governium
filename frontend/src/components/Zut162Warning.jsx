@@ -12,15 +12,20 @@
 // design document for an authoritative supervisory decision.
 //
 // Phase 4 wiring:
-//   <Zut162Warning />                    // always render (e.g. force from UI flag)
 //   <Zut162Warning active={message.technical_scope} />
+//
+// P2-C5: `active` defaults to `false`. The previous default was `true`,
+// which meant any caller that forgot to thread the prop would unilaterally
+// show the warning on every message — the exact opposite of the intent
+// (only show it when backend has stamped `technical_scope`). A default of
+// `false` makes the opt-in semantics obvious.
 //
 // TODO(backend): the query Lambda does not yet emit a `technical_scope`
 // boolean on responses. Until it does, the chat surface conditionally renders
 // this banner when the message metadata carries that flag. When the backend
 // starts stamping it, no frontend change is required.
 
-export default function Zut162Warning({ active = true, className = '' }) {
+export default function Zut162Warning({ active = false, className = '' }) {
   if (!active) return null;
   return (
     <div

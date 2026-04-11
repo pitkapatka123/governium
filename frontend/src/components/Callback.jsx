@@ -23,7 +23,7 @@
 // succeeded without re-inspecting the page.
 import { useEffect, useState } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { useAuth } from '../hooks/useAuth';
+import { useAuth, AUTH_ERROR_STRINGS, mapAuthError } from '../hooks/useAuth';
 
 export default function Callback() {
   const { handleCallback } = useAuth();
@@ -44,21 +44,26 @@ export default function Callback() {
       navigate(location.pathname, { replace: true });
     }
 
+    // S11: never render an attacker-controlled error text. Map the
+    // Cognito `error=` code through the whitelist so the user sees a
+    // fixed, non-phishable string. Raw code is logged for debugging.
     if (errorCode) {
+      // eslint-disable-next-line no-console
+      console.warn('[Callback] Cognito error code:', errorCode);
       setFailed(true);
-      setStatus(`Sign-in failed: ${errorCode}`);
+      setStatus(mapAuthError(errorCode));
       return;
     }
     if (!code || !state) {
       setFailed(true);
-      setStatus('Missing code or state — aborting');
+      setStatus(AUTH_ERROR_STRINGS.missing_code_or_state);
       return;
     }
 
     const storedState = sessionStorage.getItem('governium_auth_state');
     if (!storedState || state !== storedState) {
       setFailed(true);
-      setStatus('State mismatch — possible CSRF, aborting');
+      setStatus(AUTH_ERROR_STRINGS.state_mismatch);
       return;
     }
     // One-shot: remove the state after successful comparison so a later
@@ -75,13 +80,19 @@ export default function Callback() {
           navigate('/', { replace: true });
         } else {
           setFailed(true);
-          setStatus('Sign-in failed. Please try again.');
+          // `handleCallback` already set `error` in the hook state via
+          // `mapAuthError`. The generic "try again" fallback is fine for
+          // the surface here because the Login-page error banner will
+          // show the specific message on retry.
+          setStatus(AUTH_ERROR_STRINGS.unknown);
         }
       })
       .catch((err) => {
         if (cancelled) return;
+        // eslint-disable-next-line no-console
+        console.warn('[Callback] handleCallback promise rejection:', err);
         setFailed(true);
-        setStatus(`Sign-in failed: ${err.message || String(err)}`);
+        setStatus(mapAuthError(err));
       });
     return () => {
       cancelled = true;
