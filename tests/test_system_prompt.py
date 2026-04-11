@@ -140,19 +140,15 @@ class TestDEC019Compliance:
 class TestMultiTenant:
     """Tests for absence of hardcoded project-specific data in the prompt."""
 
-    def test_no_hardcoded_project_names(self):
-        """system_prompt.yaml must NOT contain any project-specific names.
-        Contract: multi-tenant — project data comes from contract_context,
-        not from the prompt source code."""
-        prompt = build_system_prompt("")  # Empty context
-
-        forbidden_names = [
-            "FEC Popovich", "SPP AD", "HRS AD", "KelD",
-            "ESO EAD", "UPI XIII", "UPI XV", "UPI XII",
-            "Solar Park Development", "Popovich",
-        ]
-        for name in forbidden_names:
-            assert name not in prompt, f"Hardcoded project name found: '{name}'"
+    # The literal-string `forbidden_names` assertion that previously
+    # lived here was deleted on 2026-04-11. Source-level POC-project
+    # leaks are now caught by the regression wall at
+    # tests/test_no_fidic_regression.py (DEC-056) which scans every
+    # file under claude_architect_lab/ for a banned-token set. The
+    # positive `test_contract_context_is_injected` assertion below
+    # is the runtime behavioural guarantee that contract_context IS
+    # injectable at runtime (the other half of ADR #6 multi-tenant
+    # safety).
 
     def test_contract_context_is_injected(self):
         """When contract_context is provided, it appears in the prompt.

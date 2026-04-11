@@ -41,12 +41,12 @@ def full_classification():
         "primary_action_bg": "Подайте подкрепяща документация в рамките на 28 дни.",
         "responsible_level": "Contract",
         "deadline_urgency": "HIGH",
-        "project_name": "Solar Park Kozloduy",
-        "project_name_bg": "Соларен парк Козлодуй",
-        "contractor_name": "EnergoBuild AD",
-        "contractor_name_bg": "ЕнергоБилд АД",
-        "location": "Kozloduy, Bulgaria",
-        "location_bg": "Козлодуй, България",
+        "project_name": "Acme Solar Park",
+        "project_name_bg": "Примерен соларен парк",
+        "contractor_name": "Acme Constructors AD",
+        "contractor_name_bg": "Примерен Изпълнител АД",
+        "location": "Acme City, Example Country",
+        "location_bg": "Примерно място, Примерна държава",
         "contract_description": "EPC Contract for 50MW Solar Installation",
         "contract_description_bg": "EPC Договор за 50MW соларна инсталация",
         "contract_type": "Custom EPC Contract 2017",
@@ -99,8 +99,8 @@ class TestProjectFields:
         project has its own name, not a shared hardcoded string."""
         raw = generate_notice(json.dumps(full_classification))
         result = json.loads(raw)
-        assert "Solar Park Kozloduy" in result["notice_en"]
-        assert "Соларен парк Козлодуй" in result["notice_bg"]
+        assert "Acme Solar Park" in result["notice_en"]
+        assert "Примерен соларен парк" in result["notice_bg"]
 
     def test_uses_contractor_name_from_classification(self, full_classification):
         """contractor_name from classification_json must appear in the notice.
@@ -108,8 +108,8 @@ class TestProjectFields:
         this from search results."""
         raw = generate_notice(json.dumps(full_classification))
         result = json.loads(raw)
-        assert "EnergoBuild AD" in result["notice_en"]
-        assert "ЕнергоБилд АД" in result["notice_bg"]
+        assert "Acme Constructors AD" in result["notice_en"]
+        assert "Примерен Изпълнител АД" in result["notice_bg"]
 
     def test_falls_back_to_placeholders_when_fields_missing(self, minimal_classification):
         """Missing project fields should produce placeholder text, not errors.
@@ -162,37 +162,19 @@ class TestInvalidInput:
 
 
 # =============================================================
-# No hardcoded project names
+# No hardcoded project names — covered by the regression wall
 # =============================================================
-
-
-class TestNoHardcodedProjects:
-    """Tests ensuring zero hardcoded project-specific content (ADR #6)."""
-
-    def test_no_hardcoded_fec_popovich(self, full_classification):
-        """Output must never contain 'FEC Popovich' hardcoded string.
-        Contract (ADR #6): the original codebase had 'FEC Popovich'
-        hardcoded. Multi-tenant requires all project names to come
-        from classification_json."""
-        raw = generate_notice(json.dumps(full_classification))
-        assert "FEC Popovich" not in raw
-        assert "fec popovich" not in raw.lower()
-
-    def test_no_hardcoded_solar_park_popovich(self, full_classification):
-        """Output must never contain 'SOLAR PARK POPOVICH' hardcoded string.
-        Contract: same as above — project name must be parameterized."""
-        raw = generate_notice(json.dumps(full_classification))
-        assert "SOLAR PARK POPOVICH" not in raw
-        assert "solar park popovich" not in raw.lower()
-
-    def test_no_hardcoded_project_in_minimal(self, minimal_classification):
-        """Even with minimal input, output should use placeholders, not
-        hardcoded project names.
-        Contract: the fallback path must also be clean of hardcoded values."""
-        raw = generate_notice(json.dumps(minimal_classification))
-        assert "FEC Popovich" not in raw
-        assert "SOLAR PARK POPOVICH" not in raw
-        assert "Popovich" not in raw
+# Per-test assertions asserting the absence of specific past-POC project
+# names were deleted on 2026-04-11. Source-level leaks of those names
+# are now blocked across the entire tree by the broadened regression
+# wall at tests/test_no_fidic_regression.py (DEC-056), which is a
+# stronger defense than per-function assertions because it scans every
+# file, not just runtime notice output.
+#
+# Positive placeholder assertions below in TestNoProjectDataLeaks still
+# verify that generate_notice() emits [bracketed] placeholders for
+# tenant-specific fields (ADR #6 multi-tenant contract). That is the
+# runtime behavioural guarantee; the wall covers source-level leaks.
 
 
 # =============================================================
@@ -221,27 +203,15 @@ class TestDraftStatus:
 
 class TestNoProjectDataLeaks:
     """Verify that generate_notice with ONLY a clause field produces
-    output containing NO project-specific strings — only placeholders."""
+    output containing ONLY placeholder text — no project-specific data.
 
-    # Project-specific strings that must NEVER appear in clause-only output
-    _FORBIDDEN_STRINGS = [
-        "FEC Popovich", "Solar Park Popovich", "Popovich",
-        "Kozloduy", "EnergoBuild",
-        "FEC", "Solenova",
-    ]
-
-    def test_clause_only_has_no_project_data(self, minimal_classification):
-        """With only clause field, output must contain only placeholder text.
-        Contract (ADR #6): multi-tenant safety — clause-only input must
-        never leak project-specific data from hardcoded defaults."""
-        raw = generate_notice(json.dumps(minimal_classification))
-        result = json.loads(raw)
-        full_text = result["notice_en"] + result["notice_bg"]
-
-        for forbidden in self._FORBIDDEN_STRINGS:
-            assert forbidden not in full_text, (
-                f"Forbidden project-specific string '{forbidden}' found in clause-only notice output"
-            )
+    Note: the previous per-test _FORBIDDEN_STRINGS list (with literal
+    past-POC project names) was deleted on 2026-04-11. Source-level
+    leaks are caught by the regression wall at
+    tests/test_no_fidic_regression.py (DEC-056). The positive
+    placeholder assertions below are the runtime behavioural guarantee —
+    if the placeholder is present in output, the slot is parameterized,
+    which is what ADR #6 multi-tenant safety requires."""
 
     def test_clause_only_uses_placeholder_brackets(self, minimal_classification):
         """Clause-only output must use [bracketed] placeholders for all
