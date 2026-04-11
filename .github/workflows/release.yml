@@ -1,0 +1,557 @@
+# ============================================================
+# Governium — Release Pipeline (build + deploy)
+# Ref: GOV/ARCH/WP/2026-001 v1.3, §5.4 #73, §11
+# Binding DECs: DEC-040 (Dockerfile base pin), DEC-029 (version
+# pins), DEC-032 (contract_agent rename), DEC-033 (.gitattributes)
+#
+# Two triggers:
+#   1. push to main   — warm the registry. Builds + pushes the
+#                       backend image and builds the frontend
+#                       bundle on every merge to main so that
+#                       rollback targets always exist. Does NOT
+#                       deploy (no S3 sync, no terraform apply).
+#
+#   2. workflow_dispatch — deliberate, human-initiated deploy.
+#                       Inputs { environment, confirm=APPLY,
+#                       image_digest (optional for rollback) }.
+#                       Deploys to the target env: pushes image
+#                       (or reuses `image_digest`), syncs frontend
+#                       to S3, dispatches the infra repo's
+#                       apply.yml, probes /health.
+#
+# Safety rails (rejecting prior-draft design mistakes):
+#   - Container image scanning is Snyk (not Trivy). Matches the
+#     app repo's existing pr.yml toolchain (snyk/actions/docker).
+#   - Downstream consumes the image by DIGEST (sha256:...), not
+#     by the :sha-* tag. ECR IMMUTABLE guarantees a tag cannot
+#     be overwritten, but the DIGEST is the cryptographic bind
+#     between a Terraform apply and a specific image bytes.
+#     Every build captures the digest and surfaces it as a job
+#     output. The terraform-apply-trigger job passes that digest
+#     into the infra repo's apply.yml via repository_dispatch.
+#   - Scanner tokens (Snyk) come from AWS Secrets Manager via
+#     OIDC + aws-actions/aws-secretsmanager-get-secrets — matches
+#     the pr.yml pattern. No long-lived GitHub Actions secrets
+#     for API tokens. `vars.AWS_ROLE_TO_ASSUME_DEPLOY` is a
+#     non-secret variable pointing at the release-pipeline role.
+#   - Per-environment GitHub environments (`dev-apply`,
+#     `staging-apply`, `prod-apply`) carry the manual-approval
+#     gate. The workflow file cannot bypass them — GitHub does.
+#   - Concurrency group is per-environment so two dev deploys
+#     serialize but dev and prod can run simultaneously.
+#   - Dockerfile base pin (DEC-040) is enforced by the PR
+#     pipeline (pr.yml) before release.yml ever runs. This
+#     workflow only reads a clean tree.
+# ============================================================
+
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        type: choice
+        options:
+          - dev
+          - staging
+          - prod
+      confirm:
+        description: "Type APPLY to proceed (case-sensitive)"
+        required: true
+        type: string
+      image_digest:
+        description: "Optional sha256:... digest for rollback. If set, skips backend build and deploys this digest."
+        required: false
+        type: string
+
+# One release per (trigger, environment) at a time. push-to-main
+# serializes on the ref; workflow_dispatch serializes on the env.
+# cancel-in-progress is FALSE here: a release run halfway through
+# a push should finish, not be cut off by the next merge.
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.environment || 'main' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write
+
+env:
+  PYTHON_VERSION: "3.12"
+  NODE_VERSION: "20"
+  AWS_REGION: eu-central-1
+
+jobs:
+  # -------------------------------------------------------
+  # Job 0: Guard — validate dispatch inputs.
+  #
+  # WHY a dedicated job: failing early gives a single clear
+  # error at the top of the run. Dependent jobs use `needs:
+  # [guard]` so a bad confirm input short-circuits the whole
+  # run instead of relying on each job to carry an `if:`
+  # guard (easy to forget).
+  # -------------------------------------------------------
+  guard:
+    name: "Guard — confirm=APPLY required"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Validate confirm on workflow_dispatch
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          if [ "${{ inputs.confirm }}" != "APPLY" ]; then
+            echo "::error::workflow_dispatch requires confirm=APPLY (got: '${{ inputs.confirm }}')"
+            exit 1
+          fi
+          echo "confirm=APPLY validated for environment=${{ inputs.environment }}"
+          if [ -n "${{ inputs.image_digest }}" ]; then
+            echo "image_digest supplied: ${{ inputs.image_digest }} (rollback mode — backend build will be skipped)"
+          fi
+
+      - name: Note on push-to-main
+        if: github.event_name == 'push'
+        run: |
+          echo "push-to-main: build + push backend image and build frontend bundle. NO deploy (no S3 sync, no terraform apply)."
+
+  # -------------------------------------------------------
+  # Job 1: Build + scan + push the backend container image.
+  #
+  # Skipped entirely on workflow_dispatch when inputs.image_digest
+  # is supplied (rollback path — the target digest already exists
+  # in ECR and does not need to be re-built).
+  #
+  # Scan order: build local image → Snyk container scan (HIGH
+  # severity gate) → push. Snyk fails the job before push, so a
+  # vulnerable image never lands in ECR.
+  #
+  # Digest capture is the critical output. `aws ecr describe-images`
+  # returns `imageDetails[0].imageDigest` which is the sha256 digest
+  # of the manifest bytes. That digest is what Terraform consumes
+  # downstream — immutable, cryptographic, tag-independent.
+  # -------------------------------------------------------
+  build-backend-image:
+    name: "🐳 Build backend image (ECR)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    needs: [guard]
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.image_digest == '')
+    outputs:
+      image_digest: ${{ steps.capture.outputs.image_digest }}
+      image_tag_sha: ${{ steps.tags.outputs.image_tag_sha }}
+      ecr_repo_name: ${{ steps.env.outputs.ecr_repo_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Derive image tags
+        id: tags
+        run: |
+          BRANCH_RAW="${GITHUB_REF_NAME}"
+          # Docker tag charset: alphanum, _, -, .
+          BRANCH_SAFE="$(echo "${BRANCH_RAW}" | tr '/' '-' | tr -cd 'A-Za-z0-9._-')"
+          echo "image_tag_sha=sha-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "image_tag_branch=branch-${BRANCH_SAFE}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve target environment
+        id: env
+        run: |
+          # On push-to-main we build into the dev ECR repo so
+          # every main-merge leaves a rollback target in dev.
+          # Staging/prod ECR repos are populated only on
+          # workflow_dispatch.
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            ENV_NAME="${{ inputs.environment }}"
+          else
+            ENV_NAME="dev"
+          fi
+          echo "name=${ENV_NAME}" >> "$GITHUB_OUTPUT"
+          echo "ecr_repo_name=governium-${ENV_NAME}-contract-agent" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_TO_ASSUME_DEPLOY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Load scanner tokens
+        uses: aws-actions/aws-secretsmanager-get-secrets@v2
+        with:
+          secret-ids: |
+            github/governium/scanners
+          name-transformation: uppercase
+          parse-json-secrets: true
+
+      - name: Export Snyk token
+        run: |
+          echo "SNYK_TOKEN=$GITHUB_GOVERNIUM_SCANNERS_SNYK_GHA_TOKEN" >> $GITHUB_ENV
+
+      - name: Resolve ECR registry
+        id: registry
+        run: |
+          ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+          echo "ecr_registry=${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com" >> "$GITHUB_OUTPUT"
+
+      - name: Login to Amazon ECR
+        run: |
+          aws ecr get-login-password --region "${AWS_REGION}" \
+            | docker login \
+                --username AWS \
+                --password-stdin "${{ steps.registry.outputs.ecr_registry }}"
+
+      - name: Build image (local tag only — scan before push)
+        run: |
+          ECR_URI="${{ steps.registry.outputs.ecr_registry }}/${{ steps.env.outputs.ecr_repo_name }}"
+          # Build context is repo root; Dockerfile path is Dockerfile.
+          # The existing pr.yml runs from the same working directory,
+          # so this matches.
+          docker build \
+            -t "${ECR_URI}:${{ steps.tags.outputs.image_tag_sha }}" \
+            -t "${ECR_URI}:${{ steps.tags.outputs.image_tag_branch }}" \
+            -f Dockerfile \
+            .
+
+      # --- Snyk container scan BEFORE push per §5.4 #73 ---
+      #
+      # Matches the pr.yml toolchain: snyk/actions/* @master,
+      # --severity-threshold=high. Gate blocks HIGH/CRITICAL.
+      # FUTURE HARDENING: pin @master to a SHA once upstream
+      # cuts tagged releases; tracked in .github/workflows/README.md.
+      - name: Snyk container scan (fail on High)
+        uses: snyk/actions/docker@master
+        env:
+          SNYK_TOKEN: ${{ env.SNYK_TOKEN }}
+        with:
+          image: ${{ steps.registry.outputs.ecr_registry }}/${{ steps.env.outputs.ecr_repo_name }}:${{ steps.tags.outputs.image_tag_sha }}
+          args: --severity-threshold=high --file=Dockerfile
+
+      - name: Push image (sha + branch tags)
+        run: |
+          ECR_URI="${{ steps.registry.outputs.ecr_registry }}/${{ steps.env.outputs.ecr_repo_name }}"
+          docker push "${ECR_URI}:${{ steps.tags.outputs.image_tag_sha }}"
+          docker push "${ECR_URI}:${{ steps.tags.outputs.image_tag_branch }}"
+
+      - name: Capture immutable digest
+        id: capture
+        run: |
+          # The digest is what downstream Terraform consumes.
+          # aws ecr describe-images returns the sha256:... digest
+          # of the image manifest — the same bytes forever.
+          DIGEST="$(
+            aws ecr describe-images \
+              --repository-name "${{ steps.env.outputs.ecr_repo_name }}" \
+              --image-ids "imageTag=${{ steps.tags.outputs.image_tag_sha }}" \
+              --region "${AWS_REGION}" \
+              --query 'imageDetails[0].imageDigest' \
+              --output text
+          )"
+          if [ -z "${DIGEST}" ] || [ "${DIGEST}" = "None" ]; then
+            echo "::error::failed to resolve image digest after push"
+            exit 1
+          fi
+          echo "image_digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "Image digest captured: ${DIGEST}"
+
+      - name: Summary
+        run: |
+          {
+            echo "## Backend image pushed"
+            echo ""
+            echo "- Registry:       \`${{ steps.registry.outputs.ecr_registry }}/${{ steps.env.outputs.ecr_repo_name }}\`"
+            echo "- Tag (immutable): \`${{ steps.tags.outputs.image_tag_sha }}\`"
+            echo "- Tag (rolling):   \`${{ steps.tags.outputs.image_tag_branch }}\`"
+            echo "- **Digest**:       \`${{ steps.capture.outputs.image_digest }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # -------------------------------------------------------
+  # Job 2: Build the frontend bundle.
+  #
+  # Runs on every push-to-main (warm the artifact store) and
+  # on every workflow_dispatch. Not skipped in rollback mode —
+  # frontend rollback uses S3 object versioning, not artifact
+  # caching, so a rollback dispatch still wants a fresh bundle
+  # from the current ref to deploy if the intent is "deploy
+  # current frontend against prior backend digest."
+  #
+  # Snyk Node SCA runs here too, mirroring the pr.yml Node
+  # scan so the release pipeline has its own SCA gate (the
+  # PR gate already ran but release may deploy from a ref
+  # that bypasses PR merge in edge cases).
+  # -------------------------------------------------------
+  build-frontend:
+    name: "📦 Build frontend (Vite)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: [guard]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_TO_ASSUME_DEPLOY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Load scanner tokens
+        uses: aws-actions/aws-secretsmanager-get-secrets@v2
+        with:
+          secret-ids: |
+            github/governium/scanners
+          name-transformation: uppercase
+          parse-json-secrets: true
+
+      - name: Export Snyk token
+        run: |
+          echo "SNYK_TOKEN=$GITHUB_GOVERNIUM_SCANNERS_SNYK_GHA_TOKEN" >> $GITHUB_ENV
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Snyk SCA — Node.js (fail on High)
+        uses: snyk/actions/node@master
+        env:
+          SNYK_TOKEN: ${{ env.SNYK_TOKEN }}
+        with:
+          args: --file=frontend/package.json --severity-threshold=high
+
+      - name: Build
+        working-directory: frontend
+        run: npm run build
+
+      - name: Upload dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist-${{ github.sha }}
+          path: frontend/dist
+          retention-days: 7
+          if-no-files-found: error
+
+  # -------------------------------------------------------
+  # Job 3: Deploy frontend to S3 + invalidate CloudFront.
+  #
+  # workflow_dispatch only. The GitHub environment
+  # `${env}-frontend` carries the manual-approval gate.
+  # Maintainers configure approver lists per environment
+  # in GitHub repo settings — the workflow cannot bypass.
+  # -------------------------------------------------------
+  deploy-frontend:
+    name: "🚀 Deploy frontend (S3 + CloudFront)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: [build-frontend]
+    if: github.event_name == 'workflow_dispatch'
+    environment: ${{ inputs.environment }}-frontend
+    concurrency:
+      group: deploy-frontend-${{ inputs.environment }}
+      cancel-in-progress: false
+    steps:
+      - name: Download dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist-${{ github.sha }}
+          path: dist
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_TO_ASSUME_DEPLOY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Sync to S3
+        run: |
+          aws s3 sync dist/ "s3://governium-${{ inputs.environment }}-frontend/" \
+            --delete \
+            --region "${AWS_REGION}"
+
+      - name: Invalidate CloudFront
+        run: |
+          DIST_ID="${{ vars[format('CF_DIST_ID_{0}', inputs.environment)] }}"
+          if [ -z "${DIST_ID}" ]; then
+            echo "::error::vars.CF_DIST_ID_${{ inputs.environment }} is not set"
+            exit 1
+          fi
+          aws cloudfront create-invalidation \
+            --distribution-id "${DIST_ID}" \
+            --paths '/*'
+
+  # -------------------------------------------------------
+  # Job 4: Trigger the infra repo's apply.yml via
+  #        repository_dispatch and wait for it to finish.
+  #
+  # workflow_dispatch only. Consumes the backend image DIGEST
+  # (from build-backend-image job output, or from inputs in
+  # rollback mode) and passes it to the infra workflow as
+  # client_payload.image_digest. The infra workflow runs
+  # `terraform apply -var="image_digest=..."` against the
+  # environment-specific state.
+  #
+  # The cross-repo PAT lives in AWS Secrets Manager at
+  # `github/governium/deploy`. Schema:
+  #   {
+  #     "infra_repo_pat": "ghp_...",   // classic or fine-grained
+  #     "github_app_id": null          // reserved for future migration
+  #   }
+  # Fine-grained token scope: `pitkapatka123/governium-infra`
+  # with contents:read + actions:write (for dispatch) + metadata:read.
+  #
+  # FUTURE HARDENING: migrate PAT → GitHub App installation token
+  # (short-lived, no personal-account coupling). Tracked in README.
+  # -------------------------------------------------------
+  terraform-apply-trigger:
+    name: "🌍 Terraform apply (${{ inputs.environment }})"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    needs: [guard, build-backend-image]
+    # Run when dispatched AND either (a) we just built an image, OR
+    # (b) the caller supplied a rollback digest explicitly.
+    if: |
+      github.event_name == 'workflow_dispatch' &&
+      (needs.build-backend-image.result == 'success' || inputs.image_digest != '')
+    environment: ${{ inputs.environment }}-apply
+    concurrency:
+      group: terraform-apply-${{ inputs.environment }}
+      cancel-in-progress: false
+    steps:
+      - name: Hard guard — confirm=APPLY
+        run: |
+          if [ "${{ inputs.confirm }}" != "APPLY" ]; then
+            echo "::error::terraform-apply-trigger requires confirm=APPLY"
+            exit 1
+          fi
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_TO_ASSUME_DEPLOY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Load cross-repo dispatch token
+        uses: aws-actions/aws-secretsmanager-get-secrets@v2
+        with:
+          secret-ids: |
+            github/governium/deploy
+          name-transformation: uppercase
+          parse-json-secrets: true
+
+      - name: Resolve digest to deploy
+        id: digest
+        run: |
+          if [ -n "${{ inputs.image_digest }}" ]; then
+            DIGEST="${{ inputs.image_digest }}"
+            echo "mode=rollback" >> "$GITHUB_OUTPUT"
+          else
+            DIGEST="${{ needs.build-backend-image.outputs.image_digest }}"
+            echo "mode=fresh-build" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -z "${DIGEST}" ]; then
+            echo "::error::no image digest available — neither fresh build nor rollback input"
+            exit 1
+          fi
+          # Basic shape check: must start with sha256:
+          case "${DIGEST}" in
+            sha256:*) ;;
+            *) echo "::error::digest must start with sha256: (got ${DIGEST})"; exit 1 ;;
+          esac
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Dispatch infra apply.yml
+        id: dispatch
+        env:
+          GH_TOKEN: ${{ env.GITHUB_GOVERNIUM_DEPLOY_INFRA_REPO_PAT }}
+        run: |
+          # client_payload carries the two fields apply.yml reads:
+          # environment and image_digest. The infra workflow has
+          # its own `guard` job that rejects missing fields.
+          gh api \
+            repos/pitkapatka123/governium-infra/dispatches \
+            --method POST \
+            -f event_type=apply \
+            -F "client_payload[environment]=${{ inputs.environment }}" \
+            -F "client_payload[image_digest]=${{ steps.digest.outputs.digest }}" \
+            -F "client_payload[source_sha]=${{ github.sha }}" \
+            -F "client_payload[mode]=${{ steps.digest.outputs.mode }}"
+          echo "dispatched apply.yml on pitkapatka123/governium-infra (event_type=apply)"
+
+      - name: Poll infra apply run to completion
+        env:
+          GH_TOKEN: ${{ env.GITHUB_GOVERNIUM_DEPLOY_INFRA_REPO_PAT }}
+        run: |
+          # Give the infra workflow a moment to be scheduled, then
+          # find the most recent `apply` run for this environment
+          # and watch it. gh run watch exits 0 on success, non-zero
+          # on failure — so a hard-fail propagates up.
+          for i in 1 2 3 4 5; do
+            RUN_ID="$(
+              gh run list \
+                --repo pitkapatka123/governium-infra \
+                --workflow apply.yml \
+                --limit 5 \
+                --json databaseId,headBranch,status,createdAt \
+                --jq '.[0].databaseId'
+            )"
+            if [ -n "${RUN_ID}" ] && [ "${RUN_ID}" != "null" ]; then
+              break
+            fi
+            sleep 1
+          done
+          if [ -z "${RUN_ID}" ] || [ "${RUN_ID}" = "null" ]; then
+            echo "::error::could not find a dispatched apply.yml run on governium-infra"
+            exit 1
+          fi
+          echo "watching infra run ${RUN_ID}"
+          gh run watch "${RUN_ID}" \
+            --repo pitkapatka123/governium-infra \
+            --exit-status
+
+  # -------------------------------------------------------
+  # Job 5: Post-deploy smoke test.
+  #
+  # Simple /health probe against the environment's API
+  # domain. Prod is hard-fail; dev/staging are warning-only
+  # to prevent flapping on cold-start / DNS propagation
+  # during the first deploy of a new environment.
+  # -------------------------------------------------------
+  post-deploy-smoke:
+    name: "🩺 Post-deploy smoke test"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: [terraform-apply-trigger]
+    if: github.event_name == 'workflow_dispatch'
+    steps:
+      - name: Resolve URL
+        id: url
+        run: |
+          case "${{ inputs.environment }}" in
+            prod)    URL="https://api.governium.ai/health" ;;
+            staging) URL="https://api-staging.governium.ai/health" ;;
+            dev)     URL="https://api-dev.governium.ai/health" ;;
+            *)       echo "::error::unknown env"; exit 1 ;;
+          esac
+          echo "url=${URL}" >> "$GITHUB_OUTPUT"
+
+      - name: Probe
+        run: |
+          URL="${{ steps.url.outputs.url }}"
+          echo "Probing ${URL}"
+          if ! curl --fail --silent --show-error --max-time 20 "${URL}"; then
+            if [ "${{ inputs.environment }}" = "prod" ]; then
+              echo "::error::prod /health smoke test failed"
+              exit 1
+            fi
+            echo "::warning::non-prod /health smoke test failed (tolerated during propagation)"
+          fi
