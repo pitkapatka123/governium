@@ -28,25 +28,19 @@ RUN dnf install -y gcc gcc-c++ && dnf clean all && rm -rf /var/cache/dnf
 COPY requirements.txt ${LAMBDA_TASK_ROOT}/
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Pre-download spaCy models at build time (compliance #19: PII detection)
-# Pin to specific versions for reproducibility. Validate models load.
+# Pre-download spaCy model at build time (compliance #19: PII detection)
+# Pin to specific version for reproducibility. Validate model loads.
 #
-# Two models are installed side-by-side:
-#   - en_core_web_sm-3.7.1 — English PII NER for EN queries and
-#     the EN-side post-translation scrub (existing).
-#   - bg_core_news_sm-3.7.0 — Bulgarian PII NER for BG queries and
-#     the BG-side pre-translation scrub (cycle-2 P1-2 / S15). Without
-#     this model the NER pass in pii.detect_pii(text, lang="bg") would
-#     fall through to the en_core_web_sm fallback which cannot detect
-#     Cyrillic personal names, leaving "Иван Петров" in plaintext as
-#     the query flows into Bedrock invocation logs.
-#
-# Both pinned to the spaCy 3.7.x model line for model-compatibility
-# parity — en_core_web_sm 3.7.1 pairs with bg_core_news_sm 3.7.0,
-# the matching Bulgarian model release on the 3.7.x train.
+# en_core_web_sm-3.7.1 — English PII NER for EN queries and as
+# fallback NER for BG queries. Bulgarian personal name detection
+# is handled by a focused Bedrock Sonnet call (DEC-059) in the
+# external search path (router._extract_bg_names_via_llm), NOT
+# by a spaCy model — bg_core_news_sm does NOT exist in spaCy's
+# official model registry (confirmed 2026-04-12: 404 on GitHub
+# for every version). Regex PII patterns (phone, email, UNIK)
+# fire for both languages regardless of the NER model.
 RUN python -m spacy download en_core_web_sm-3.7.1 --direct && \
-    python -m spacy download bg_core_news_sm-3.7.0 --direct && \
-    python -c "import spacy; nlp_en = spacy.load('en_core_web_sm'); nlp_bg = spacy.load('bg_core_news_sm'); print(f'spaCy EN: {nlp_en.meta[\"name\"]} v{nlp_en.meta[\"version\"]}'); print(f'spaCy BG: {nlp_bg.meta[\"name\"]} v{nlp_bg.meta[\"version\"]}')"
+    python -c "import spacy; nlp = spacy.load('en_core_web_sm'); print(f'spaCy: {nlp.meta[\"name\"]} v{nlp.meta[\"version\"]}')"
 
 # Pre-download sentence-transformers model at build time
 # Avoids 200MB download on first Lambda cold start
