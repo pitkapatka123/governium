@@ -12,7 +12,14 @@
 # Vector store lives on EFS, mounted at /mnt/chromadb.
 # ============================================================
 
-FROM public.ecr.aws/lambda/python:3.12.2025.03.24.11
+# Pinned to SHA256 manifest digest (DEC-040 hardened 2026-04-12).
+# The prior date-pinned tag public.ecr.aws/lambda/python:3.12.2025.03.24.11
+# was garbage-collected by AWS. SHA digests are truly immutable — AWS cannot
+# rotate or GC a digest-pinned reference without publishing the same bytes,
+# which is the strongest guarantee possible.
+# Current reference: public.ecr.aws/lambda/python:3.12 multi-arch manifest
+# captured 2026-04-12. To update, pull :3.12 and update the digest below.
+FROM public.ecr.aws/lambda/python@sha256:c30b14d7908c1ca45ad97b9cd49008a65f5c2df96ab49c7cec596a629da424dd
 
 # Install system dependencies + clean in same layer to reduce image size
 RUN dnf install -y gcc gcc-c++ && dnf clean all && rm -rf /var/cache/dnf
