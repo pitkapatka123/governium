@@ -78,3 +78,17 @@ ignore:
           (compromised Hub) mitigated by pinning model hash in production
           model loading (Backend workstream). Not a CI/CD concern.
         expires: 2026-10-02T00:00:00.000Z
+  SNYK-PYTHON-PYMUPDF-15923526:
+    - '*':
+        reason: >-
+          Integer Overflow or Wraparound in pymupdf@1.27.2.2 (High).
+          No upgrade or patch available from upstream. PyMuPDF is used
+          in the ingestion pipeline (upload_validator.py) for PDF
+          parsing. The vulnerable code path requires a maliciously
+          crafted PDF with specific integer overflow triggers. Risk
+          mitigated by: (a) upload_validator.py enforces file size cap
+          + magic-bytes validation before PyMuPDF parses, (b) ingestion
+          Lambda runs in isolated VPC with no outbound except allowed
+          hosts, (c) reserved_concurrency=1 limits blast radius.
+          Re-review when pymupdf 1.27.3+ or patch is released.
+        expires: 2026-10-12T00:00:00.000Z
