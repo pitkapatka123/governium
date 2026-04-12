@@ -109,6 +109,7 @@ _EXCLUDED_DIRS = {
     "local_data",
     "tarballs",  # historical snapshots — out of scope
     ".snyk_cache",
+    "contract_agent.egg-info",  # pip install -e . artefact — contains SOURCES.txt listing filenames
 }
 
 _EXCLUDED_FILE_SUFFIXES = {
