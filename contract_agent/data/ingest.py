@@ -696,7 +696,7 @@ def store_in_chromadb(chunks: list[dict], source_file: str,
     metadatas = []
 
     for i, chunk in enumerate(chunks):
-        chunk_id = hashlib.md5(
+        chunk_id = hashlib.sha256(
             f"{filename}_{i}_{chunk['text'][:50]}".encode()
         ).hexdigest()
 
