@@ -563,10 +563,16 @@ class TestDispatcherGateRecheck:
         parsed = json.loads(result)
         assert parsed["status"] == STATUS_GATE_CLOSED
 
-    def test_gate_open_dispatcher_allows_execution(self, monkeypatch):
-        """Happy path: gate conditions all met → dispatcher proceeds
+    @patch("contract_agent.agent._is_case_law_question_llm", return_value=True)
+    def test_gate_open_dispatcher_allows_execution(
+        self, mock_classifier, monkeypatch,
+    ):
+        """Happy path: gate conditions all met -> dispatcher proceeds
         into the router. Verifies the gate re-check is not a hard
-        block on all external searches, only on gate-closed ones."""
+        block on all external searches, only on gate-closed ones.
+
+        DEC-062: the classifier is patched to return True so we test
+        the dispatcher gate without a real LLM call."""
         from contract_agent.agent import execute_tool
         from contract_agent import config as cfg
 
@@ -600,7 +606,7 @@ class TestDispatcherGateRecheck:
                     "What is the precedent for arbitration court rulings?"
                 ),
             )
-            # Gate open → router IS called.
+            # Gate open -> router IS called.
             assert mock_search.call_count == 1
 
         parsed = json.loads(result)

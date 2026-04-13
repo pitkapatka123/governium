@@ -32,13 +32,14 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Pin to specific version for reproducibility. Validate model loads.
 #
 # en_core_web_sm-3.7.1 — English PII NER for EN queries and as
-# fallback NER for BG queries. Bulgarian personal name detection
-# is handled by a focused Bedrock Sonnet call (DEC-059) in the
-# external search path (router._extract_bg_names_via_llm), NOT
-# by a spaCy model — bg_core_news_sm does NOT exist in spaCy's
-# official model registry (confirmed 2026-04-12: 404 on GitHub
-# for every version). Regex PII patterns (phone, email, UNIK)
-# fire for both languages regardless of the NER model.
+# fallback NER for other languages. Personal name detection for
+# all languages (EN, BG, AR, ZH, etc.) is supplemented by a
+# focused Bedrock Sonnet call (DEC-059 expanded) in the external
+# search path (router._extract_names_via_llm). bg_core_news_sm
+# does NOT exist in spaCy's official model registry (confirmed
+# 2026-04-12: 404 on GitHub for every version). Regex PII
+# patterns (phone, email, UNIK) fire for all languages regardless
+# of the NER model.
 RUN python -m spacy download en_core_web_sm-3.7.1 --direct && \
     python -c "import spacy; nlp = spacy.load('en_core_web_sm'); print(f'spaCy: {nlp.meta[\"name\"]} v{nlp.meta[\"version\"]}')"
 

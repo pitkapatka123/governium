@@ -303,12 +303,14 @@ def _extract_external_tool_result(call_args_list) -> dict | None:
 class TestObrasconBenchmark:
     """The Phase C go/no-go benchmark."""
 
+    @patch("contract_agent.data.external.router._extract_names_via_llm", return_value=[])
     @patch("contract_agent.agent._is_case_law_question_llm", return_value=True)
     @patch("contract_agent.data.reranker.check_cross_contradictions", side_effect=_cross_check_bypass)
     @patch("contract_agent.data.reranker.rerank_results", side_effect=_reranker_bypass)
     @patch("contract_agent.agent.llm_client.invoke")
     def test_happy_path_cites_case_name_and_citation(
-        self, mock_invoke, mock_rerank, mock_cross, mock_classifier, monkeypatch,
+        self, mock_invoke, mock_rerank, mock_cross, mock_classifier,
+        mock_names_llm, monkeypatch,
     ):
         from contract_agent.data.external.types import ExternalResult
 
@@ -406,12 +408,14 @@ class TestObrasconBenchmark:
             f"citation. Content: {tool_result_blob[:500]}"
         )
 
+    @patch("contract_agent.data.external.router._extract_names_via_llm", return_value=[])
     @patch("contract_agent.agent._is_case_law_question_llm", return_value=True)
     @patch("contract_agent.data.reranker.check_cross_contradictions", side_effect=_cross_check_bypass)
     @patch("contract_agent.data.reranker.rerank_results", side_effect=_reranker_bypass)
     @patch("contract_agent.agent.llm_client.invoke")
     def test_fail_closed_when_all_providers_fail(
-        self, mock_invoke, mock_rerank, mock_cross, mock_classifier, monkeypatch,
+        self, mock_invoke, mock_rerank, mock_cross, mock_classifier,
+        mock_names_llm, monkeypatch,
     ):
         """When the provider fails, the agent MUST respond with the
         fail-closed message and MUST NOT invent a citation."""
@@ -485,12 +489,14 @@ class TestObrasconBenchmark:
             f"Router emitted non-empty results on the fail-closed path"
         )
 
+    @patch("contract_agent.data.external.router._extract_names_via_llm", return_value=[])
     @patch("contract_agent.agent._is_case_law_question_llm", return_value=True)
     @patch("contract_agent.data.reranker.check_cross_contradictions", side_effect=_cross_check_bypass)
     @patch("contract_agent.data.reranker.rerank_results", side_effect=_reranker_bypass)
     @patch("contract_agent.agent.llm_client.invoke")
     def test_cache_hit_on_second_call(
-        self, mock_invoke, mock_rerank, mock_cross, mock_classifier, monkeypatch, dynamodb,
+        self, mock_invoke, mock_rerank, mock_cross, mock_classifier,
+        mock_names_llm, monkeypatch, dynamodb,
     ):
         """Second call with the same query hits the cache — the
         provider's search() must not be called again."""

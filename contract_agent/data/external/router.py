@@ -287,44 +287,31 @@ def search_external(
             ),
         )
 
-    # --- D-C1: BG → EN translation + PII scrub on the EN text ---
-    # P1-5 audit fix (Security S09): defense-in-depth two-pass
-    # scrub. The ORIGINAL design scrubbed only the EN text on
-    # the assumption that the BG→EN translation happens inside
-    # Bedrock (eu-central-1, data-residency preserved) so the
-    # raw BG query reaching the Sonnet call is acceptable. Audit
-    # flagged that the raw BG query STILL appears in Bedrock
-    # invocation logs, CloudWatch debug logs, and billing
-    # telemetry — a BG query with Cyrillic personal names,
-    # phone numbers, or email addresses reaches Bedrock in
-    # plaintext. The defense-in-depth posture is to scrub
-    # BG-side BEFORE translation too. Two scrubs are redundant
-    # by design.
+    # --- Language-agnostic PII scrub + translation ---
+    # Defense-in-depth two-pass scrub for all non-EN languages:
+    #   1. Source-language PII scrub (names via Sonnet + regex)
+    #   2. Translate to English
+    #   3. EN PII scrub second pass (catches transliterated names)
     #
-    # DEC-059 (2026-04-12): BG-side scrub uses a focused Bedrock
-    # Sonnet call to extract Cyrillic personal names, replacing the
-    # non-existent bg_core_news_sm spaCy model (404 on GitHub for
-    # all versions — model was never released). Sonnet's multilingual
-    # NER is superior for Bulgarian name detection. The LLM-detected
-    # names are merged with regex detections (phones, emails, UNIK)
-    # that fire deterministically regardless. Bedrock already sees
-    # the raw query in the agent loop, so this call exposes no new
-    # PII — the scrub prevents names from reaching EXTERNAL providers.
-    # The EN-side scrub stays on lang="en" with en_core_web_sm.
+    # DEC-059 (expanded from BG-only to language-agnostic):
+    # The Sonnet-based name extraction now fires for ALL languages
+    # (EN, BG, AR, ZH, etc.). For non-EN: scrub in the source
+    # language first, then translate, then scrub the EN result.
+    # For EN: skip translation, single scrub pass.
     lang = detect_language(query)
     if lang == "en":
         query_en = query
     else:
-        # BG-side PII scrub (Cyrillic names, BG phone formats)
-        # before the text leaves our process for Bedrock.
-        query = _scrub_pii(query, lang="bg")
-        # F03 fix: if BG-side PII scrub failed, abort immediately.
+        # Source-language PII scrub (Sonnet name detection + regex)
+        # before the text is sent to the translator.
+        query = _scrub_pii(query, lang=lang)
+        # F03 fix: if source-language PII scrub failed, abort.
         # The sentinel must never be sent to the translator or
         # to external providers.
         if query == _PII_SCRUB_FAILED_SENTINEL:
             logger.warning(
-                "BG-side PII scrub failed — aborting external search "
-                "to prevent PII leak to external providers"
+                "Source-language PII scrub failed (lang=%s) — aborting "
+                "external search to prevent PII leak", lang,
             )
             return _build_tool_response(
                 status="pii_scrub_failed",
@@ -340,6 +327,7 @@ def search_external(
                     "for data protection."
                 ),
             )
+        # Language-agnostic translation (Sonnet auto-detects source)
         query_en = _translate_query_to_en(query)
 
     # PII scrub on the EN text (privacy-preserving second pass).
@@ -649,23 +637,27 @@ def _safe_provider_call(loader, query: str) -> list[ExternalResult] | None:
         return None
 
 
-def _translate_query_to_en(query_bg: str) -> str:
+def _translate_query_to_en(query: str) -> str:
     """
-    Translate a Bulgarian query to English via Sonnet
+    Translate a non-English query to English via Sonnet
     (llm_client.resolve_classifier_model()).
 
-    D-C1: translation runs BEFORE PII scrub so that Latin-script
-    names produced by the translation layer are in the EN text and
-    subject to the second-pass scrub. Falls back to the original
-    string on any translation error — downstream PII scrub still
-    runs on whatever we return.
+    Language-agnostic: works for BG, AR, ZH, or any other language.
+    The prompt does not specify the source language -- Sonnet auto-
+    detects.
+
+    D-C1: translation runs AFTER the source-language PII scrub so
+    that names are already redacted before the text is sent to
+    Sonnet for translation. Falls back to the original string on
+    any translation error -- downstream EN PII scrub still runs
+    on whatever we return.
     """
     system = (
-        "You translate user queries from Bulgarian to English for a "
-        "legal-document search system. Return ONLY the English "
-        "translation, no commentary, no quotes, no formatting."
+        "Translate the following text to English for a legal-document "
+        "search system. Return ONLY the English translation, no "
+        "commentary."
     )
-    messages = [{"role": "user", "content": query_bg}]
+    messages = [{"role": "user", "content": query}]
     try:
         response = llm_client.invoke(
             model=llm_client.resolve_classifier_model(),
@@ -677,7 +669,7 @@ def _translate_query_to_en(query_bg: str) -> str:
         )
     except Exception as e:
         logger.warning("Query translation failed, using original: %s", e)
-        return query_bg
+        return query
 
     content = response.get("content") or []
     for block in content:
@@ -685,35 +677,43 @@ def _translate_query_to_en(query_bg: str) -> str:
             text = block.get("text", "")
             if text:
                 return text.strip()
-    return query_bg
+    return query
 
 
-def _extract_bg_names_via_llm(text: str) -> list:
+def _extract_names_via_llm(text: str, lang: str) -> list:
     """
-    Use Bedrock Sonnet to extract Bulgarian personal names from text.
+    Use Bedrock Sonnet to extract personal names from text in any
+    language or script.
 
-    DEC-059: replaces the non-existent ``bg_core_news_sm`` spaCy model
-    (confirmed 2026-04-12: model never released, 404 on GitHub for all
-    versions). Sonnet's multilingual NER is superior to any spaCy
-    statistical model for Cyrillic name detection.
+    DEC-059 (expanded): originally BG-only, now language-agnostic.
+    Sonnet catches names that spaCy misses -- transliterated names,
+    unusual formats, and non-Latin scripts (Arabic, Chinese, etc.).
 
     Bedrock already sees the raw query in the agent loop, so this call
     exposes no new PII. The scrub prevents names from reaching EXTERNAL
     providers (EUR-Lex, World Bank), not Bedrock itself.
 
+    Arguments:
+        text: the text to extract names from.
+        lang: language code (for logging only -- the prompt is
+            language-agnostic).
+
     Returns entities in the same format as ``pii.detect_pii()``:
     ``[{"text": "Иван Петров", "label": "PERSON", "start": 5, "end": 16}]``
 
-    On any failure, returns an empty list — the regex patterns in
+    On any failure, returns an empty list -- the regex patterns in
     ``pii.detect_pii()`` still fire for phones/emails/UNIK as the
     deterministic backstop.
     """
     system = (
-        "You extract personal names from Bulgarian text. "
-        "Return ONLY a JSON array of the exact name strings found. "
-        "Include both given names and surnames. "
-        "Do NOT include organization names, place names, or legal terms. "
-        'Example: ["Иван Петров", "Мария Георгиева"]. '
+        "You extract personal names from the given text, which may be "
+        "in any language or script.\n"
+        "Return ONLY a JSON array of the exact name strings found.\n"
+        "Include both given names and surnames.\n"
+        "Do NOT include organization names, place names, or legal terms.\n"
+        'Example: ["John Smith", "\u0418\u0432\u0430\u043d \u041f\u0435\u0442\u0440\u043e\u0432"'
+        ', "\u0623\u062d\u0645\u062f \u0627\u0644\u0631\u0634\u064a\u062f\u064a"'
+        ', "\u5f20\u4f1f"].\n'
         "If no personal names are found, return []."
     )
     messages = [{"role": "user", "content": text}]
@@ -727,7 +727,7 @@ def _extract_bg_names_via_llm(text: str) -> list:
             timeout=5.0,
         )
     except Exception as e:
-        logger.warning("LLM BG name extraction failed: %s", e)
+        logger.warning("LLM name extraction failed (lang=%s): %s", lang, e)
         return []
 
     # Parse the JSON array from the response
@@ -761,7 +761,10 @@ def _extract_bg_names_via_llm(text: str) -> list:
                         start = idx + len(name)
                 return entities
             except (_json.JSONDecodeError, TypeError):
-                logger.warning("LLM BG name extraction returned invalid JSON: %s", raw[:200])
+                logger.warning(
+                    "LLM name extraction returned invalid JSON (lang=%s): %s",
+                    lang, raw[:200],
+                )
                 return []
     return []
 
@@ -770,49 +773,55 @@ def _scrub_pii(text: str, lang: str = "en") -> str:
     """
     Run PII redaction over a query in the given language.
 
-    For English: uses ``pii.detect_pii(text, lang="en")`` which runs
-    ``en_core_web_sm`` NER + regex patterns.
+    Two-layer approach for ALL languages:
 
-    For Bulgarian (DEC-059): uses a focused Bedrock Sonnet call to
-    extract Cyrillic personal names (``_extract_bg_names_via_llm``),
-    then merges those detections with the regex-only output from
-    ``pii.detect_pii(text, lang="bg")``. The regex path catches
-    phones, emails, and UNIK numbers deterministically; the LLM
-    path catches names that no local model can detect (the
-    ``bg_core_news_sm`` spaCy model was never released).
+    1. Deterministic regex + spaCy: ``pii.detect_pii(text, lang)``
+       runs regex patterns (phones, emails, UNIK, signatures) for
+       every language, plus spaCy NER for English (en_core_web_sm).
 
-    On ANY exception, returns ``"[PII_SCRUB_FAILED]"`` — never the
+    2. LLM-based name extraction: ``_extract_names_via_llm(text, lang)``
+       runs a focused Bedrock Sonnet call for personal name detection
+       in any language/script. Sonnet catches names that spaCy misses
+       (transliterated names, unusual formats, non-Latin scripts).
+
+    DEC-059 (expanded): originally BG-only LLM name extraction, now
+    fires for ALL languages including English. The Sonnet call catches
+    names that en_core_web_sm misses (e.g. transliterated Cyrillic
+    names in English text, Arabic names in Latin transliteration).
+    The regex patterns remain the deterministic backstop regardless.
+
+    On ANY exception, returns ``"[PII_SCRUB_FAILED]"`` -- never the
     original unscrubbed text. This is a security boundary: returning
     the raw text on failure would leak PII to external providers.
     """
     try:
         # Step 1: regex-based detection (phones, emails, UNIK, signatures)
-        # For lang="bg", pii.detect_pii will attempt bg_core_news_sm NER,
-        # fall back to en_core_web_sm, then to regex-only. Either way,
-        # regex patterns always fire.
+        # + spaCy NER for English. Regex patterns always fire for all langs.
         entities = pii_module.detect_pii(text, lang=lang)
 
-        # Step 2: for Bulgarian, supplement with LLM-based name extraction
-        if lang == "bg":
-            llm_names = _extract_bg_names_via_llm(text)
-            if llm_names:
-                # Merge LLM-detected names with regex detections,
-                # then re-deduplicate (same logic as pii.detect_pii)
-                entities.extend(llm_names)
-                entities.sort(key=lambda e: (e["start"], -(e["end"] - e["start"])))
-                deduped = []
-                last_end = -1
-                for ent in entities:
-                    if ent["start"] >= last_end:
-                        deduped.append(ent)
-                        last_end = ent["end"]
-                entities = deduped
+        # Step 2: LLM-based name extraction for ALL languages.
+        # Sonnet's multilingual NER catches names that local models miss.
+        # For English: catches transliterated/unusual names spaCy misses.
+        # For BG/AR/ZH: primary name detection (no local NER model).
+        llm_names = _extract_names_via_llm(text, lang)
+        if llm_names:
+            # Merge LLM-detected names with regex detections,
+            # then re-deduplicate (same logic as pii.detect_pii)
+            entities.extend(llm_names)
+            entities.sort(key=lambda e: (e["start"], -(e["end"] - e["start"])))
+            deduped = []
+            last_end = -1
+            for ent in entities:
+                if ent["start"] >= last_end:
+                    deduped.append(ent)
+                    last_end = ent["end"]
+            entities = deduped
 
         scrubbed, _ = pii_module.pseudonymize(text, entities)
         return scrubbed
     except Exception as e:
         logger.warning(
-            "PII scrub failed for lang=%s: %s — returning safe "
+            "PII scrub failed for lang=%s: %s -- returning safe "
             "placeholder to prevent PII leak", lang, e,
         )
         return _PII_SCRUB_FAILED_SENTINEL

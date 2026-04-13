@@ -1469,19 +1469,20 @@ class TestTenantOptInFieldName:
 
 
 # =============================================================
-# T04 — _extract_bg_names_via_llm tests
+# T04 — _extract_names_via_llm tests (renamed from _extract_bg_names_via_llm)
 # =============================================================
 
 
-class TestExtractBgNamesViaLlm:
-    """T04 audit fix: _extract_bg_names_via_llm must handle success,
-    timeout, and malformed JSON gracefully."""
+class TestExtractNamesViaLlm:
+    """T04 audit fix: _extract_names_via_llm must handle success,
+    timeout, and malformed JSON gracefully. DEC-059 expanded from
+    BG-only to language-agnostic."""
 
-    def test_happy_path_extracts_names(self, monkeypatch):
+    def test_happy_path_extracts_bg_names(self, monkeypatch):
         """Patch llm_client.invoke to return a mock Bedrock response
-        with JSON containing names."""
+        with JSON containing Bulgarian names."""
         from contract_agent.data.external.router import (
-            _extract_bg_names_via_llm,
+            _extract_names_via_llm,
         )
         from contract_agent import llm_client
 
@@ -1496,7 +1497,7 @@ class TestExtractBgNamesViaLlm:
         )
 
         text = "Иван Петров работи в София с Мария Георгиева"
-        entities = _extract_bg_names_via_llm(text)
+        entities = _extract_names_via_llm(text, lang="bg")
         names = [e["text"] for e in entities]
         assert "Иван Петров" in names
         assert "Мария Георгиева" in names
@@ -1509,7 +1510,7 @@ class TestExtractBgNamesViaLlm:
     def test_bedrock_timeout_returns_empty_list(self, monkeypatch):
         """On timeout, return [] so regex backstop still fires."""
         from contract_agent.data.external.router import (
-            _extract_bg_names_via_llm,
+            _extract_names_via_llm,
         )
         from contract_agent import llm_client
 
@@ -1517,13 +1518,13 @@ class TestExtractBgNamesViaLlm:
             llm_client, "invoke",
             lambda **kwargs: (_ for _ in ()).throw(TimeoutError("timeout")),
         )
-        result = _extract_bg_names_via_llm("Иван Петров работи в София")
+        result = _extract_names_via_llm("Иван Петров работи в София", lang="bg")
         assert result == []
 
     def test_malformed_json_returns_empty_list(self, monkeypatch):
         """On malformed JSON response, return []."""
         from contract_agent.data.external.router import (
-            _extract_bg_names_via_llm,
+            _extract_names_via_llm,
         )
         from contract_agent import llm_client
 
@@ -1536,13 +1537,13 @@ class TestExtractBgNamesViaLlm:
         monkeypatch.setattr(
             llm_client, "invoke", lambda **kwargs: mock_response,
         )
-        result = _extract_bg_names_via_llm("Иван Петров работи в София")
+        result = _extract_names_via_llm("Иван Петров работи в София", lang="bg")
         assert result == []
 
     def test_timeout_kwarg_is_5(self, monkeypatch):
         """The timeout passed to llm_client.invoke must be 5 (not 10)."""
         from contract_agent.data.external.router import (
-            _extract_bg_names_via_llm,
+            _extract_names_via_llm,
         )
         from contract_agent import llm_client
 
@@ -1553,8 +1554,57 @@ class TestExtractBgNamesViaLlm:
             return {"content": [{"type": "text", "text": "[]"}]}
 
         monkeypatch.setattr(llm_client, "invoke", _capture)
-        _extract_bg_names_via_llm("test text")
+        _extract_names_via_llm("test text", lang="en")
         assert captured_kwargs.get("timeout") == 5.0
+
+    def test_arabic_text_uses_language_agnostic_prompt(self, monkeypatch):
+        """Verify the prompt is language-agnostic for Arabic text."""
+        from contract_agent.data.external.router import (
+            _extract_names_via_llm,
+        )
+        from contract_agent import llm_client
+
+        captured_kwargs = {}
+
+        def _capture(**kwargs):
+            captured_kwargs.update(kwargs)
+            return {
+                "content": [{
+                    "type": "text",
+                    "text": '["أحمد الرشيدي"]',
+                }],
+            }
+
+        monkeypatch.setattr(llm_client, "invoke", _capture)
+        text = "أحمد الرشيدي يعمل في المشروع"
+        entities = _extract_names_via_llm(text, lang="ar")
+        # Verify language-agnostic prompt (not BG-specific)
+        assert "any language or script" in captured_kwargs["system"]
+        assert "Bulgarian" not in captured_kwargs["system"]
+        names = [e["text"] for e in entities]
+        assert "أحمد الرشيدي" in names
+
+    def test_chinese_text_extraction(self, monkeypatch):
+        """Verify name extraction for Chinese text."""
+        from contract_agent.data.external.router import (
+            _extract_names_via_llm,
+        )
+        from contract_agent import llm_client
+
+        mock_response = {
+            "content": [{
+                "type": "text",
+                "text": '["张伟"]',
+            }],
+        }
+        monkeypatch.setattr(
+            llm_client, "invoke", lambda **kwargs: mock_response,
+        )
+
+        text = "张伟审查了合同文件"
+        entities = _extract_names_via_llm(text, lang="zh")
+        names = [e["text"] for e in entities]
+        assert "张伟" in names
 
 
 # =============================================================
@@ -1564,12 +1614,12 @@ class TestExtractBgNamesViaLlm:
 
 class TestSonnetTimeoutValues:
     """T05 audit fix: verify exact timeout values passed to
-    llm_client.invoke by _extract_bg_names_via_llm (5s) and
+    llm_client.invoke by _extract_names_via_llm (5s) and
     _translate_query_to_en (8s)."""
 
-    def test_extract_bg_names_timeout_is_5(self, monkeypatch):
+    def test_extract_names_timeout_is_5(self, monkeypatch):
         from contract_agent.data.external.router import (
-            _extract_bg_names_via_llm,
+            _extract_names_via_llm,
         )
         from contract_agent import llm_client
 
@@ -1580,7 +1630,7 @@ class TestSonnetTimeoutValues:
             return {"content": [{"type": "text", "text": "[]"}]}
 
         monkeypatch.setattr(llm_client, "invoke", _capture)
-        _extract_bg_names_via_llm("test text")
+        _extract_names_via_llm("test text", lang="en")
         assert captured["timeout"] == 5.0, (
             f"Expected timeout=5.0, got {captured.get('timeout')}"
         )
@@ -1602,3 +1652,24 @@ class TestSonnetTimeoutValues:
         assert captured["timeout"] == 8.0, (
             f"Expected timeout=8.0, got {captured.get('timeout')}"
         )
+
+    def test_translate_prompt_is_language_agnostic(self, monkeypatch):
+        """Verify the translation prompt does not mention a specific
+        source language -- it is language-agnostic."""
+        from contract_agent.data.external.router import (
+            _translate_query_to_en,
+        )
+        from contract_agent import llm_client
+
+        captured = {}
+
+        def _capture(**kwargs):
+            captured.update(kwargs)
+            return {"content": [{"type": "text", "text": "translated"}]}
+
+        monkeypatch.setattr(llm_client, "invoke", _capture)
+        _translate_query_to_en("Arabic test query")
+        system = captured["system"]
+        assert "Bulgarian" not in system
+        assert "English" in system
+        assert "legal-document search" in system
