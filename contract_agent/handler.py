@@ -23,10 +23,10 @@ from contract_agent.data.upload_validator import (
 from contract_agent.agent import handle_message
 from contract_agent.data.contract import ContractSource
 from contract_agent.data.ingest import ingest_file
-from contract_agent.data.pii import DynamoPiiStore
+from contract_agent.data.pii import DynamoPiiStore, get_pii_store
 from contract_agent.state import get_store
 from contract_agent.state.local_store import LocalStore
-from contract_agent.state.dynamo_store import DynamoStore, get_dynamo_store
+from contract_agent.state.dynamo_store import get_dynamo_store
 from contract_agent.compliance import decorate_output, build_audit_record, _hmac_content
 from contract_agent.prompts.system_prompt import PROMPT_VERSION
 
@@ -655,7 +655,7 @@ def ingestion_handler(event, context):
         consent_checker = lambda specialty: _check_design_consent(dynamo_store, tenant_id, specialty)
 
         # ---- Build tenant-scoped PII store ----
-        pii_store = TenantScopedPiiStore(DynamoPiiStore(PII_TABLE), tenant_id)
+        pii_store = TenantScopedPiiStore(get_pii_store(PII_TABLE), tenant_id)
 
         # ---- Run ingestion pipeline ----
         result = ingest_file(
@@ -756,7 +756,7 @@ def erasure_handler(event, context):
     # If data deletion fails, PII mappings still exist and erasure can be retried.
     errors = []
     dynamo_store = get_dynamo_store(DYNAMODB_TABLE)
-    pii_store = DynamoPiiStore(PII_TABLE)
+    pii_store = get_pii_store(PII_TABLE)
 
     # Step A: Find affected source files from PII mappings
     files_affected, step_a_errors = _erasure_find_affected_files(pii_store, tenant_id, subject_id)

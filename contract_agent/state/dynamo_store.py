@@ -494,6 +494,7 @@ _dynamo_store_singleton: DynamoStore | None = None
 
 
 def get_dynamo_store(table_name: str | None = None) -> DynamoStore:
+    # NOT thread-safe — must not be called from within router.py ThreadPoolExecutor
     """Return the module-level DynamoStore singleton.
 
     On first call, instantiates with ``table_name`` (which MUST be
@@ -506,11 +507,21 @@ def get_dynamo_store(table_name: str | None = None) -> DynamoStore:
     call ``_reset_dynamo_store_singleton()`` first.
     """
     global _dynamo_store_singleton
-    if _dynamo_store_singleton is None:
-        if table_name is None:
-            from ..config import DYNAMODB_TABLE
-            table_name = DYNAMODB_TABLE
-        _dynamo_store_singleton = DynamoStore(table_name)
+    if _dynamo_store_singleton is not None:
+        # F07 fix: catch mismatched table_name on subsequent calls
+        # instead of silently ignoring it. This detects configuration
+        # bugs where two callers disagree on the table name.
+        if table_name is not None:
+            assert _dynamo_store_singleton.table.name == table_name, (
+                f"DynamoStore singleton table mismatch: "
+                f"existing={_dynamo_store_singleton.table.name}, "
+                f"requested={table_name}"
+            )
+        return _dynamo_store_singleton
+    if table_name is None:
+        from ..config import DYNAMODB_TABLE
+        table_name = DYNAMODB_TABLE
+    _dynamo_store_singleton = DynamoStore(table_name)
     return _dynamo_store_singleton
 
 

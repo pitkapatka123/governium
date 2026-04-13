@@ -123,7 +123,7 @@ class TestIngestionHandler:
 
     @patch("contract_agent.handler.scan_for_malware", return_value=_MockScanOK)
     @patch("contract_agent.handler.validate_upload", return_value=_MockValidationOK)
-    @patch("contract_agent.handler.DynamoPiiStore")
+    @patch("contract_agent.handler.get_pii_store")
     @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler.ingest_file")
     @patch("contract_agent.handler._s3_client")
@@ -154,7 +154,7 @@ class TestIngestionHandler:
 
     @patch("contract_agent.handler.scan_for_malware", return_value=_MockScanOK)
     @patch("contract_agent.handler.validate_upload", return_value=_MockValidationOK)
-    @patch("contract_agent.handler.DynamoPiiStore")
+    @patch("contract_agent.handler.get_pii_store")
     @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler.ingest_file")
     @patch("contract_agent.handler._s3_client")
@@ -186,7 +186,7 @@ class TestIngestionHandler:
 
     @patch("contract_agent.handler.scan_for_malware", return_value=_MockScanOK)
     @patch("contract_agent.handler.validate_upload", return_value=_MockValidationOK)
-    @patch("contract_agent.handler.DynamoPiiStore")
+    @patch("contract_agent.handler.get_pii_store")
     @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler.ingest_file")
     @patch("contract_agent.handler._s3_client")
@@ -210,7 +210,7 @@ class TestIngestionHandler:
 
     @patch("contract_agent.handler.scan_for_malware", return_value=_MockScanOK)
     @patch("contract_agent.handler.validate_upload", return_value=_MockValidationOK)
-    @patch("contract_agent.handler.DynamoPiiStore")
+    @patch("contract_agent.handler.get_pii_store")
     @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler.ingest_file")
     @patch("contract_agent.handler._s3_client")
@@ -234,7 +234,7 @@ class TestIngestionHandler:
 
     @patch("contract_agent.handler.scan_for_malware", return_value=_MockScanOK)
     @patch("contract_agent.handler.validate_upload", return_value=_MockValidationOK)
-    @patch("contract_agent.handler.DynamoPiiStore")
+    @patch("contract_agent.handler.get_pii_store")
     @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler.ingest_file", side_effect=RuntimeError("parse error"))
     @patch("contract_agent.handler._s3_client")

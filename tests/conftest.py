@@ -15,15 +15,17 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def _reset_dynamo_store_singleton():
-    """Reset the DynamoStore singleton between every test.
+def _reset_store_singletons():
+    """Reset the DynamoStore and DynamoPiiStore singletons between every test.
 
-    The singleton pattern (P1-1 fix) caches the DynamoStore at module
-    level for Lambda container reuse. In tests, a cached instance from
-    a moto-backed test would leak into the next test and cause
-    cross-test contamination. Resetting after every test ensures each
-    test starts with a clean slate.
+    The singleton pattern caches the store at module level for Lambda
+    container reuse. In tests, a cached instance from a moto-backed
+    test would leak into the next test and cause cross-test
+    contamination. Resetting after every test ensures each test starts
+    with a clean slate.
     """
     yield
-    from contract_agent.state.dynamo_store import _reset_dynamo_store_singleton as reset
-    reset()
+    from contract_agent.state.dynamo_store import _reset_dynamo_store_singleton as reset_dynamo
+    from contract_agent.data.pii import _reset_pii_store_singleton as reset_pii
+    reset_dynamo()
+    reset_pii()

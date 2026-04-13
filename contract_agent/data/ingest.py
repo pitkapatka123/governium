@@ -36,6 +36,27 @@ from . import get_embedding_function
 
 logger = logging.getLogger(__name__)
 
+# P04 fix: pre-compiled section-boundary regexes (were inside function
+# bodies, recompiled on every call). Moved to module level to avoid
+# per-invocation overhead.
+
+# Used by _chunk_prose_document() for contract clause/section splitting.
+_PROSE_SECTION_RE = re.compile(
+    r'\n\s*('
+    r'(?:Sub-[Cc]lause\s+)?\d{1,2}\.\d{1,2}(?:\.\d{1,2})?\.?\s'  # numbered clauses
+    r'|Чл\.\s?\d+\.?\s'                                            # Bulgarian articles
+    r'|\d{1,2}\.\s+[А-ЯA-Z]'                                      # numbered sections
+    r'|[ІIIVXVL]{1,4}\.\s+[А-ЯA-Z]'                               # Roman numerals
+    r')',
+    re.MULTILINE,
+)
+
+# Used by _chunk_tabular_document() for Roman numeral section splitting.
+_TABULAR_SECTION_RE = re.compile(
+    r'\n\s*([ІIIVXVL]{1,4})\s*\n',
+    re.MULTILINE,
+)
+
 # Default boilerplate patterns — can be overridden per-tenant
 DEFAULT_BOILERPLATE_PATTERNS = [
     r'^\s*\d+\s*$',  # standalone page numbers
@@ -336,16 +357,8 @@ def chunk_prose(pages: list[dict], max_chunk_size: int = 800,
     if not full_text.strip():
         return []
 
-    # Combined regex for section boundaries
-    section_regex = re.compile(
-        r'\n\s*('
-        r'(?:Sub-[Cc]lause\s+)?\d{1,2}\.\d{1,2}(?:\.\d{1,2})?\.?\s'  # numbered clauses
-        r'|Чл\.\s?\d+\.?\s'                                            # Bulgarian articles
-        r'|\d{1,2}\.\s+[А-ЯA-Z]'                                      # numbered sections
-        r'|[ІIIVXVL]{1,4}\.\s+[А-ЯA-Z]'                               # Roman numerals
-        r')',
-        re.MULTILINE
-    )
+    # Use module-level pre-compiled regex for section boundaries (P04 fix)
+    section_regex = _PROSE_SECTION_RE
 
     # Find all section boundaries
     splits = [m.start() for m in section_regex.finditer(full_text)]
@@ -490,13 +503,8 @@ def chunk_tabular(pages: list[dict], max_chunk_size: int = 1000,
 
     doc_header = " | ".join(header_lines[:5])
 
-    # Split on Roman numeral sections or large gaps
-    section_regex = re.compile(
-        r'\n\s*([ІIIVXVL]{1,4})\s*\n',
-        re.MULTILINE
-    )
-
-    splits = [m.start() for m in section_regex.finditer(full_text)]
+    # Split on Roman numeral sections or large gaps (P04 fix: use module-level regex)
+    splits = [m.start() for m in _TABULAR_SECTION_RE.finditer(full_text)]
 
     if not splits:
         splits = [m.start() for m in re.finditer(r'\n\s*\n', full_text)]

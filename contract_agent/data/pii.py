@@ -277,6 +277,7 @@ class DynamoPiiStore:
             import boto3
             from ..config import AWS_REGION
             dynamodb_resource = boto3.resource("dynamodb", region_name=AWS_REGION)
+        self._table_name = table_name
         self.table = dynamodb_resource.Table(table_name)
 
     def save_mappings(self, source_file, mappings, tenant_id=""):
@@ -366,3 +367,52 @@ class DynamoPiiStore:
         except Exception as e:
             logger.warning("Failed to delete PII mappings for %s: %s", source_file, e)
             return False
+
+
+# ============================================================
+# Module-level lazy singleton (P02 fix — same pattern as
+# dynamo_store.get_dynamo_store)
+#
+# Lambda containers are reused across invocations. Creating a new
+# DynamoPiiStore (and its underlying boto3 resource + Table handle)
+# on every invocation wastes cold-start time. A module-level
+# singleton is the correct pattern: one boto3 resource per container
+# lifetime.
+#
+# Tests can override the singleton via _reset_pii_store_singleton()
+# or by passing dynamodb_resource directly to DynamoPiiStore() for
+# moto-backed tests.
+# ============================================================
+
+_pii_store_singleton: DynamoPiiStore | None = None
+
+
+def get_pii_store(table_name: str | None = None) -> DynamoPiiStore:
+    """Return the module-level DynamoPiiStore singleton.
+
+    On first call, instantiates with ``table_name`` (which MUST be
+    provided). Subsequent calls return the cached instance.
+
+    For tests that need a fresh instance or a different table name,
+    call ``_reset_pii_store_singleton()`` first.
+    """
+    global _pii_store_singleton
+    if _pii_store_singleton is not None:
+        if table_name is not None:
+            assert _pii_store_singleton._table_name == table_name, (
+                f"DynamoPiiStore singleton table mismatch: "
+                f"existing={_pii_store_singleton._table_name}, "
+                f"requested={table_name}"
+            )
+        return _pii_store_singleton
+    if table_name is None:
+        from ..config import PII_TABLE
+        table_name = PII_TABLE
+    _pii_store_singleton = DynamoPiiStore(table_name)
+    return _pii_store_singleton
+
+
+def _reset_pii_store_singleton() -> None:
+    """Reset the singleton — for test teardown only."""
+    global _pii_store_singleton
+    _pii_store_singleton = None

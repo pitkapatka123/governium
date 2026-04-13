@@ -76,6 +76,13 @@ _MAX_SNIPPET_BYTES = 2 * 1024
 _MAX_PROVIDER_BYTES = 10 * 1024
 _RERANK_THRESHOLD = 5
 
+# Sentinel value returned by _scrub_pii() on any exception.
+# F03 fix: the router checks for this BEFORE sending the query to
+# providers or the translator, aborting the search entirely to
+# prevent PII leakage. This constant must match the literal in
+# _scrub_pii()'s except branch.
+_PII_SCRUB_FAILED_SENTINEL = "[PII_SCRUB_FAILED]"
+
 # Fields inside each ExternalResult dict that carry free-form
 # provider-controlled text. These are wrapped in
 # <untrusted_external_source> tags before the response is handed
@@ -311,12 +318,56 @@ def search_external(
         # BG-side PII scrub (Cyrillic names, BG phone formats)
         # before the text leaves our process for Bedrock.
         query = _scrub_pii(query, lang="bg")
+        # F03 fix: if BG-side PII scrub failed, abort immediately.
+        # The sentinel must never be sent to the translator or
+        # to external providers.
+        if query == _PII_SCRUB_FAILED_SENTINEL:
+            logger.warning(
+                "BG-side PII scrub failed — aborting external search "
+                "to prevent PII leak to external providers"
+            )
+            return _build_tool_response(
+                status="pii_scrub_failed",
+                query_en="",
+                providers_queried=[],
+                providers_succeeded=[],
+                providers_failed=[],
+                providers_skipped=[p for p, _, _ in _PROVIDER_REGISTRY],
+                cache_hit=False,
+                results=[],
+                warning=(
+                    "PII scrubbing failed; external search aborted "
+                    "for data protection."
+                ),
+            )
         query_en = _translate_query_to_en(query)
 
     # PII scrub on the EN text (privacy-preserving second pass).
     # We deliberately use the bulk _replace_pii_in_text path so that
     # any Latin-script names a BG PII detector missed get caught here.
     query_en = _scrub_pii(query_en, lang="en")
+
+    # F03 fix: if EN-side PII scrub failed, abort immediately.
+    # Same rationale as the BG-side check above.
+    if query_en == _PII_SCRUB_FAILED_SENTINEL:
+        logger.warning(
+            "EN-side PII scrub failed — aborting external search "
+            "to prevent PII leak to external providers"
+        )
+        return _build_tool_response(
+            status="pii_scrub_failed",
+            query_en="",
+            providers_queried=[],
+            providers_succeeded=[],
+            providers_failed=[],
+            providers_skipped=[p for p, _, _ in _PROVIDER_REGISTRY],
+            cache_hit=False,
+            results=[],
+            warning=(
+                "PII scrubbing failed; external search aborted "
+                "for data protection."
+            ),
+        )
 
     # --- Budget enforcement (per-session + per-tenant monthly) ---
     if budget_store is None:
@@ -764,7 +815,7 @@ def _scrub_pii(text: str, lang: str = "en") -> str:
             "PII scrub failed for lang=%s: %s — returning safe "
             "placeholder to prevent PII leak", lang, e,
         )
-        return "[PII_SCRUB_FAILED]"
+        return _PII_SCRUB_FAILED_SENTINEL
 
 
 def _sanitize_external_text(text: str) -> str:

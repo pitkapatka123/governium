@@ -56,7 +56,7 @@ class TestErasureRBAC:
     """RBAC checks — only admin and tech_lead can erase."""
 
     @patch("contract_agent.handler._get_chromadb_client")
-    @patch("contract_agent.handler.DynamoPiiStore")
+    @patch("contract_agent.handler.get_pii_store")
     @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler._s3_client")
     def test_admin_allowed(self, mock_s3, mock_dynamo_cls, mock_pii_cls, mock_chroma):
@@ -81,7 +81,7 @@ class TestErasureRBAC:
         assert result["statusCode"] == 200
 
     @patch("contract_agent.handler._get_chromadb_client")
-    @patch("contract_agent.handler.DynamoPiiStore")
+    @patch("contract_agent.handler.get_pii_store")
     @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler._s3_client")
     def test_tech_lead_allowed(self, mock_s3, mock_dynamo_cls, mock_pii_cls, mock_chroma):
@@ -175,7 +175,7 @@ class TestErasureCrossStore:
     """Tests for the cross-store deletion flow."""
 
     @patch("contract_agent.handler._get_chromadb_client")
-    @patch("contract_agent.handler.DynamoPiiStore")
+    @patch("contract_agent.handler.get_pii_store")
     @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler._s3_client")
     def test_happy_path_deletes_across_stores(self, mock_s3, mock_dynamo_cls,
@@ -235,7 +235,7 @@ class TestErasureCrossStore:
         assert audit_args[0][2]["action"] == "gdpr_erasure"
 
     @patch("contract_agent.handler._get_chromadb_client")
-    @patch("contract_agent.handler.DynamoPiiStore")
+    @patch("contract_agent.handler.get_pii_store")
     @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler._s3_client")
     def test_partial_failure_returns_200_with_errors(self, mock_s3, mock_dynamo_cls,
@@ -281,7 +281,7 @@ class TestErasureCrossStore:
         assert len(body["errors"]) > 0
 
     @patch("contract_agent.handler._get_chromadb_client")
-    @patch("contract_agent.handler.DynamoPiiStore")
+    @patch("contract_agent.handler.get_pii_store")
     @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler._s3_client")
     def test_all_steps_fail_returns_500(self, mock_s3, mock_dynamo_cls,
@@ -480,7 +480,7 @@ class TestErasureAuditHMAC:
     the data' record."""
 
     @patch("contract_agent.handler._get_chromadb_client")
-    @patch("contract_agent.handler.DynamoPiiStore")
+    @patch("contract_agent.handler.get_pii_store")
     @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler._s3_client")
     def test_erasure_audit_record_has_hmac(self, mock_s3, mock_dynamo_cls,
@@ -523,7 +523,7 @@ class TestErasureAuditHMAC:
         assert audit["hmac_key_version"] == "v1"
 
     @patch("contract_agent.handler._get_chromadb_client")
-    @patch("contract_agent.handler.DynamoPiiStore")
+    @patch("contract_agent.handler.get_pii_store")
     @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler._s3_client")
     def test_erasure_hmac_is_deterministic(self, mock_s3, mock_dynamo_cls,
