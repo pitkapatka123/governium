@@ -215,16 +215,13 @@ Current action refs in this workflow family:
 - `gitleaks/gitleaks-action@v2`
 - `SonarSource/sonarqube-scan-action@v7`
 - `SonarSource/sonarqube-quality-gate-action@v1.2.0`
-- `snyk/actions/python-3.12@master`
-- `snyk/actions/node@master`
-- `snyk/actions/docker@master`
+- `snyk/actions/python-3.12@9adf32b...` (v1.0.0, SHA-pinned)
+- `snyk/actions/node@9adf32b...` (v1.0.0, SHA-pinned)
+- `snyk/actions/docker@9adf32b...` (v1.0.0, SHA-pinned)
 
-**`@master` on Snyk is a known weakness.** Snyk does not cut versioned
-releases of its action repo. The mitigation is to (a) keep the Snyk
-token scope-limited in the org org-level Snyk config, and (b) audit the
-Snyk action repo's commit history periodically. Hardening path: fork
-the action into `pitkapatka123/snyk-actions-pinned` and ref by SHA.
-Tracked as a follow-up in this file; owner `cicd-engineer`.
+Snyk actions are pinned to SHA digest `9adf32b1121593767fc3c057af55b55db032dc04`
+(tag `v1.0.0`). To update: check `git ls-remote --tags https://github.com/snyk/actions.git`
+for new releases, verify the SHA, and update all references in `pr.yml` and `release.yml`.
 
 ---
 
