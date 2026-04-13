@@ -32,10 +32,10 @@ _TEST_HMAC_KEY = secrets.token_bytes(32)
 
 @pytest.fixture(autouse=True)
 def _install_test_hmac_key(monkeypatch):
-    _cfg._cached_audit_hmac_key = None
+    monkeypatch.setattr(_cfg, "_cached_audit_hmac_key", None)
     monkeypatch.setattr(_cfg, "get_audit_hmac_key", lambda: _TEST_HMAC_KEY)
     yield
-    _cfg._cached_audit_hmac_key = None
+    monkeypatch.setattr(_cfg, "_cached_audit_hmac_key", None)
 
 
 _DEFAULT_METADATA = {"tier": "TIER 1", "tools_called": ["search_contract"], "prompt_version": "v1"}

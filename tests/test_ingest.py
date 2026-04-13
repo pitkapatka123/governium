@@ -301,3 +301,59 @@ class TestStripBoilerplate:
         assert "42" not in stripped_lines
         assert "123" not in stripped_lines
         assert "Introduction" in stripped_lines
+
+
+# =============================================================
+# T06 — store_in_chromadb chunk ID test (SHA-256, not MD5)
+# =============================================================
+
+
+class TestStoreInChromadbChunkIds:
+    """T06 audit fix: chunk IDs must be 64-char hex (SHA-256),
+    not 32-char (MD5)."""
+
+    def test_chunk_ids_are_sha256(self, monkeypatch, tmp_path):
+        """Mock ChromaDB client. Call store_in_chromadb with test data.
+        Assert each ID is a 64-character hex string."""
+        import sys
+        from unittest.mock import MagicMock
+        from contract_agent.data.ingest import store_in_chromadb
+
+        mock_collection = MagicMock()
+        mock_client = MagicMock()
+        mock_client.get_or_create_collection.return_value = mock_collection
+
+        captured_ids = []
+
+        def _capture_upsert(**kwargs):
+            captured_ids.extend(kwargs.get("ids", []))
+
+        mock_collection.upsert.side_effect = _capture_upsert
+
+        # chromadb is imported inside the function body, so we need to
+        # patch it in sys.modules before calling store_in_chromadb.
+        mock_chromadb = MagicMock()
+        mock_chromadb.PersistentClient.return_value = mock_client
+        monkeypatch.setitem(sys.modules, "chromadb", mock_chromadb)
+
+        chunks = [
+            {"text": "First chunk of contract text."},
+            {"text": "Second chunk about deadlines."},
+            {"text": "Third chunk regarding payments."},
+        ]
+        store_in_chromadb(
+            chunks=chunks,
+            source_file="test_contract.pdf",
+            doc_type="CONTRACT",
+            vector_store_path=str(tmp_path),
+        )
+
+        assert len(captured_ids) == 3
+        for chunk_id in captured_ids:
+            # SHA-256 hex digest is exactly 64 characters
+            assert len(chunk_id) == 64, (
+                f"Chunk ID length {len(chunk_id)} is not 64 "
+                f"(SHA-256). Got: {chunk_id}"
+            )
+            # Must be valid hex
+            int(chunk_id, 16)

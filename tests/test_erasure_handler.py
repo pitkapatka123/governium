@@ -26,10 +26,10 @@ _TEST_HMAC_KEY = secrets.token_bytes(32)
 
 @pytest.fixture(autouse=True)
 def _install_test_hmac_key(monkeypatch):
-    _cfg._cached_audit_hmac_key = None
+    monkeypatch.setattr(_cfg, "_cached_audit_hmac_key", None)
     monkeypatch.setattr(_cfg, "get_audit_hmac_key", lambda: _TEST_HMAC_KEY)
     yield
-    _cfg._cached_audit_hmac_key = None
+    monkeypatch.setattr(_cfg, "_cached_audit_hmac_key", None)
 
 
 # ---- Helpers ----
@@ -59,7 +59,7 @@ class TestErasureRBAC:
     @patch("contract_agent.handler.get_pii_store")
     @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler._s3_client")
-    def test_admin_allowed(self, mock_s3, mock_dynamo_cls, mock_pii_cls, mock_chroma):
+    def test_admin_allowed(self, mock_s3, mock_get_dynamo_store, mock_pii_cls, mock_chroma):
         """Admin role can perform erasure."""
         from contract_agent.handler import erasure_handler
 
@@ -73,7 +73,7 @@ class TestErasureRBAC:
         mock_dynamo.table.query.return_value = {
             "Items": [], "LastEvaluatedKey": None,
         }
-        mock_dynamo_cls.return_value = mock_dynamo
+        mock_get_dynamo_store.return_value = mock_dynamo
         mock_chroma.return_value = MagicMock()
 
         event = _make_erasure_event(role="admin")
@@ -84,7 +84,7 @@ class TestErasureRBAC:
     @patch("contract_agent.handler.get_pii_store")
     @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler._s3_client")
-    def test_tech_lead_allowed(self, mock_s3, mock_dynamo_cls, mock_pii_cls, mock_chroma):
+    def test_tech_lead_allowed(self, mock_s3, mock_get_dynamo_store, mock_pii_cls, mock_chroma):
         """Tech lead role can perform erasure."""
         from contract_agent.handler import erasure_handler
 
@@ -98,7 +98,7 @@ class TestErasureRBAC:
         mock_dynamo.table.query.return_value = {
             "Items": [], "LastEvaluatedKey": None,
         }
-        mock_dynamo_cls.return_value = mock_dynamo
+        mock_get_dynamo_store.return_value = mock_dynamo
         mock_chroma.return_value = MagicMock()
 
         event = _make_erasure_event(role="tech_lead")
@@ -178,7 +178,7 @@ class TestErasureCrossStore:
     @patch("contract_agent.handler.get_pii_store")
     @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler._s3_client")
-    def test_happy_path_deletes_across_stores(self, mock_s3, mock_dynamo_cls,
+    def test_happy_path_deletes_across_stores(self, mock_s3, mock_get_dynamo_store,
                                                 mock_pii_cls, mock_get_chroma):
         """Successful erasure deletes PII, chunks, S3, and creates audit record."""
         from contract_agent.handler import erasure_handler
@@ -203,7 +203,7 @@ class TestErasureCrossStore:
         mock_dynamo.table.query.return_value = {
             "Items": [], "LastEvaluatedKey": None,
         }
-        mock_dynamo_cls.return_value = mock_dynamo
+        mock_get_dynamo_store.return_value = mock_dynamo
 
         # Setup ChromaDB mock — one collection with matching chunk
         mock_collection = MagicMock()
@@ -238,7 +238,7 @@ class TestErasureCrossStore:
     @patch("contract_agent.handler.get_pii_store")
     @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler._s3_client")
-    def test_partial_failure_returns_200_with_errors(self, mock_s3, mock_dynamo_cls,
+    def test_partial_failure_returns_200_with_errors(self, mock_s3, mock_get_dynamo_store,
                                                       mock_pii_cls, mock_get_chroma):
         """If S3 fails but PII succeeds, return 200 with errors list."""
         from contract_agent.handler import erasure_handler
@@ -259,7 +259,7 @@ class TestErasureCrossStore:
         mock_dynamo.table.query.return_value = {
             "Items": [], "LastEvaluatedKey": None,
         }
-        mock_dynamo_cls.return_value = mock_dynamo
+        mock_get_dynamo_store.return_value = mock_dynamo
 
         # ChromaDB works
         mock_chroma_client = MagicMock()
@@ -284,7 +284,7 @@ class TestErasureCrossStore:
     @patch("contract_agent.handler.get_pii_store")
     @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler._s3_client")
-    def test_all_steps_fail_returns_500(self, mock_s3, mock_dynamo_cls,
+    def test_all_steps_fail_returns_500(self, mock_s3, mock_get_dynamo_store,
                                          mock_pii_cls, mock_get_chroma):
         """If all deletion steps fail and nothing was deleted, return 500."""
         from contract_agent.handler import erasure_handler
@@ -301,7 +301,7 @@ class TestErasureCrossStore:
         mock_dynamo.table.query.return_value = {
             "Items": [], "LastEvaluatedKey": None,
         }
-        mock_dynamo_cls.return_value = mock_dynamo
+        mock_get_dynamo_store.return_value = mock_dynamo
         mock_get_chroma.side_effect = Exception("EFS unavailable")
         mock_s3.delete_object.side_effect = Exception("S3 unavailable")
 
@@ -483,7 +483,7 @@ class TestErasureAuditHMAC:
     @patch("contract_agent.handler.get_pii_store")
     @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler._s3_client")
-    def test_erasure_audit_record_has_hmac(self, mock_s3, mock_dynamo_cls,
+    def test_erasure_audit_record_has_hmac(self, mock_s3, mock_get_dynamo_store,
                                            mock_pii_cls, mock_chroma):
         """Erasure audit records must have HMAC tamper-evidence
         matching the pattern in compliance.build_audit_record."""
@@ -498,7 +498,7 @@ class TestErasureAuditHMAC:
         mock_dynamo.table.query.return_value = {
             "Items": [], "LastEvaluatedKey": None,
         }
-        mock_dynamo_cls.return_value = mock_dynamo
+        mock_get_dynamo_store.return_value = mock_dynamo
         mock_chroma.return_value = MagicMock()
 
         event = _make_erasure_event(role="admin")
@@ -526,7 +526,7 @@ class TestErasureAuditHMAC:
     @patch("contract_agent.handler.get_pii_store")
     @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler._s3_client")
-    def test_erasure_hmac_is_deterministic(self, mock_s3, mock_dynamo_cls,
+    def test_erasure_hmac_is_deterministic(self, mock_s3, mock_get_dynamo_store,
                                            mock_pii_cls, mock_chroma):
         """The same erasure (same subject_id + tenant_id) must produce
         the same HMAC, proving it is derived from identity fields, not
@@ -544,7 +544,7 @@ class TestErasureAuditHMAC:
             mock_dynamo.table.query.return_value = {
                 "Items": [], "LastEvaluatedKey": None,
             }
-            mock_dynamo_cls.return_value = mock_dynamo
+            mock_get_dynamo_store.return_value = mock_dynamo
             mock_chroma.return_value = MagicMock()
 
             event = _make_erasure_event(

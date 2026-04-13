@@ -1286,3 +1286,319 @@ class TestMonthlyBudgetRouter:
         assert result["results"] == []
         warning = result.get("warning", "").lower()
         assert "monthly" in warning or "administrator" in warning
+
+
+# =============================================================
+# T01 — _scrub_pii fail-closed + search_external abort on failure
+# =============================================================
+
+
+class TestScrubPiiFailClosed:
+    """T01 audit fix: _scrub_pii must return the sentinel on ANY internal
+    failure, NEVER the original unscrubbed text. search_external must
+    abort when the sentinel is detected."""
+
+    def test_scrub_pii_returns_sentinel_on_exception(self, monkeypatch):
+        """When PII detection internals raise, _scrub_pii must return
+        '[PII_SCRUB_FAILED]', not the original text."""
+        from contract_agent.data.external.router import _scrub_pii
+        from contract_agent.data import pii as pii_module
+
+        monkeypatch.setattr(
+            pii_module, "detect_pii",
+            lambda text, lang="en": (_ for _ in ()).throw(RuntimeError("boom")),
+        )
+        result = _scrub_pii("John Doe works at 123 Main Street")
+        assert result == "[PII_SCRUB_FAILED]"
+
+    def test_scrub_pii_does_not_return_original_text_on_failure(self, monkeypatch):
+        """Defensive check: the original text must NEVER leak through."""
+        from contract_agent.data.external.router import _scrub_pii
+        from contract_agent.data import pii as pii_module
+
+        original = "Sensitive PII content: Ivan Petrov +359888123456"
+        monkeypatch.setattr(
+            pii_module, "detect_pii",
+            lambda text, lang="en": (_ for _ in ()).throw(ValueError("bad")),
+        )
+        result = _scrub_pii(original)
+        assert result != original
+        assert result == "[PII_SCRUB_FAILED]"
+
+    def test_search_external_aborts_on_en_scrub_failure(
+        self, monkeypatch, cache, budget,
+    ):
+        """F03 fix: when EN-side PII scrub fails, search_external must
+        abort with status=pii_scrub_failed, never send the sentinel
+        to providers."""
+        from contract_agent.data.external import router as router_mod
+        from contract_agent.data.external.router import search_external
+
+        _install_registry(monkeypatch, {
+            "uk_caselaw": _FakeProvider(
+                name="uk_caselaw", results=[_result()],
+            ),
+        })
+        _patch_killswitch_env(monkeypatch, {
+            "EXTERNAL_SEARCH_ENABLED": "true",
+            "EXTERNAL_PROVIDER_UK_CASELAW_ENABLED": "true",
+        })
+
+        # Force _scrub_pii to return the sentinel.
+        monkeypatch.setattr(
+            router_mod, "_scrub_pii",
+            lambda text, lang="en": "[PII_SCRUB_FAILED]",
+        )
+
+        result = search_external(
+            tenant_id="t1", query="case law",
+            session_id="s1",
+            cache_store=cache, budget_store=budget,
+            tenant_opt_in_checker=lambda _: True,
+        )
+        assert result["status"] == "pii_scrub_failed"
+        assert result["results"] == []
+        assert "pii" in result.get("warning", "").lower()
+
+    def test_search_external_aborts_on_bg_scrub_failure(
+        self, monkeypatch, cache, budget,
+    ):
+        """F03 fix: when BG-side PII scrub fails, search_external must
+        abort before calling the translator."""
+        from contract_agent.data.external import router as router_mod
+        from contract_agent.data.external.router import search_external
+
+        _install_registry(monkeypatch, {
+            "uk_caselaw": _FakeProvider(
+                name="uk_caselaw", results=[_result()],
+            ),
+        })
+        _patch_killswitch_env(monkeypatch, {
+            "EXTERNAL_SEARCH_ENABLED": "true",
+            "EXTERNAL_PROVIDER_UK_CASELAW_ENABLED": "true",
+        })
+
+        translation_calls = []
+
+        def _spy_translate(q):
+            translation_calls.append(q)
+            return q
+
+        monkeypatch.setattr(
+            router_mod, "_translate_query_to_en", _spy_translate,
+        )
+
+        # Force _scrub_pii to return the sentinel for BG text.
+        def _failing_scrub(text, lang="en"):
+            if lang == "bg":
+                return "[PII_SCRUB_FAILED]"
+            return text
+
+        monkeypatch.setattr(router_mod, "_scrub_pii", _failing_scrub)
+
+        # Pure Bulgarian query.
+        bg_query = "Иван Петров работи в София за договор 20.1"
+        result = search_external(
+            tenant_id="t1", query=bg_query,
+            session_id="s1",
+            cache_store=cache, budget_store=budget,
+            tenant_opt_in_checker=lambda _: True,
+        )
+        assert result["status"] == "pii_scrub_failed"
+        assert result["results"] == []
+        # Translator must NOT have been called.
+        assert translation_calls == [], (
+            f"Translator was called despite PII scrub failure: "
+            f"{translation_calls}"
+        )
+
+
+# =============================================================
+# T02 — DEC-043 tenant opt-in `enabled` field test
+# =============================================================
+
+
+class TestTenantOptInFieldName:
+    """T02 audit fix: _default_tenant_opt_in_checker must read the
+    'enabled' field (not 'opt_in' or any other legacy name)."""
+
+    def _mock_store(self, monkeypatch, config_return):
+        """Create a mock DynamoStore with the right table name so the
+        F07 singleton assertion passes, then patch it in."""
+        from contract_agent.state import dynamo_store as ds_mod
+        import contract_agent.config as cfg
+
+        mock_store = MagicMock()
+        mock_store.get_tenant_config.return_value = config_return
+        # Set table.name to match DYNAMODB_TABLE so the F07
+        # assertion in get_dynamo_store() does not fire.
+        mock_store.table.name = cfg.DYNAMODB_TABLE
+        monkeypatch.setattr(ds_mod, "_dynamo_store_singleton", mock_store)
+        return mock_store
+
+    def test_enabled_true_returns_true(self, monkeypatch):
+        from contract_agent.data.external.router import (
+            _default_tenant_opt_in_checker,
+        )
+        self._mock_store(monkeypatch, {"enabled": True})
+        assert _default_tenant_opt_in_checker("tenant-1") is True
+
+    def test_enabled_false_returns_false(self, monkeypatch):
+        from contract_agent.data.external.router import (
+            _default_tenant_opt_in_checker,
+        )
+        self._mock_store(monkeypatch, {"enabled": False})
+        assert _default_tenant_opt_in_checker("tenant-1") is False
+
+    def test_old_opt_in_field_does_not_work(self, monkeypatch):
+        """The old field name 'opt_in' must NOT grant access.
+        Proves the rename is correct."""
+        from contract_agent.data.external.router import (
+            _default_tenant_opt_in_checker,
+        )
+        self._mock_store(monkeypatch, {"opt_in": True})
+        assert _default_tenant_opt_in_checker("tenant-1") is False
+
+    def test_missing_config_returns_false(self, monkeypatch):
+        """No CONFIG#external_search item means not opted in."""
+        from contract_agent.data.external.router import (
+            _default_tenant_opt_in_checker,
+        )
+        self._mock_store(monkeypatch, None)
+        assert _default_tenant_opt_in_checker("tenant-1") is False
+
+
+# =============================================================
+# T04 — _extract_bg_names_via_llm tests
+# =============================================================
+
+
+class TestExtractBgNamesViaLlm:
+    """T04 audit fix: _extract_bg_names_via_llm must handle success,
+    timeout, and malformed JSON gracefully."""
+
+    def test_happy_path_extracts_names(self, monkeypatch):
+        """Patch llm_client.invoke to return a mock Bedrock response
+        with JSON containing names."""
+        from contract_agent.data.external.router import (
+            _extract_bg_names_via_llm,
+        )
+        from contract_agent import llm_client
+
+        mock_response = {
+            "content": [{
+                "type": "text",
+                "text": '["Иван Петров", "Мария Георгиева"]',
+            }],
+        }
+        monkeypatch.setattr(
+            llm_client, "invoke", lambda **kwargs: mock_response,
+        )
+
+        text = "Иван Петров работи в София с Мария Георгиева"
+        entities = _extract_bg_names_via_llm(text)
+        names = [e["text"] for e in entities]
+        assert "Иван Петров" in names
+        assert "Мария Георгиева" in names
+        # Verify entity format
+        for e in entities:
+            assert "start" in e
+            assert "end" in e
+            assert e["label"] == "PERSON"
+
+    def test_bedrock_timeout_returns_empty_list(self, monkeypatch):
+        """On timeout, return [] so regex backstop still fires."""
+        from contract_agent.data.external.router import (
+            _extract_bg_names_via_llm,
+        )
+        from contract_agent import llm_client
+
+        monkeypatch.setattr(
+            llm_client, "invoke",
+            lambda **kwargs: (_ for _ in ()).throw(TimeoutError("timeout")),
+        )
+        result = _extract_bg_names_via_llm("Иван Петров работи в София")
+        assert result == []
+
+    def test_malformed_json_returns_empty_list(self, monkeypatch):
+        """On malformed JSON response, return []."""
+        from contract_agent.data.external.router import (
+            _extract_bg_names_via_llm,
+        )
+        from contract_agent import llm_client
+
+        mock_response = {
+            "content": [{
+                "type": "text",
+                "text": "not valid json [broken",
+            }],
+        }
+        monkeypatch.setattr(
+            llm_client, "invoke", lambda **kwargs: mock_response,
+        )
+        result = _extract_bg_names_via_llm("Иван Петров работи в София")
+        assert result == []
+
+    def test_timeout_kwarg_is_5(self, monkeypatch):
+        """The timeout passed to llm_client.invoke must be 5 (not 10)."""
+        from contract_agent.data.external.router import (
+            _extract_bg_names_via_llm,
+        )
+        from contract_agent import llm_client
+
+        captured_kwargs = {}
+
+        def _capture(**kwargs):
+            captured_kwargs.update(kwargs)
+            return {"content": [{"type": "text", "text": "[]"}]}
+
+        monkeypatch.setattr(llm_client, "invoke", _capture)
+        _extract_bg_names_via_llm("test text")
+        assert captured_kwargs.get("timeout") == 5.0
+
+
+# =============================================================
+# T05 — Sonnet timeout values test
+# =============================================================
+
+
+class TestSonnetTimeoutValues:
+    """T05 audit fix: verify exact timeout values passed to
+    llm_client.invoke by _extract_bg_names_via_llm (5s) and
+    _translate_query_to_en (8s)."""
+
+    def test_extract_bg_names_timeout_is_5(self, monkeypatch):
+        from contract_agent.data.external.router import (
+            _extract_bg_names_via_llm,
+        )
+        from contract_agent import llm_client
+
+        captured = {}
+
+        def _capture(**kwargs):
+            captured.update(kwargs)
+            return {"content": [{"type": "text", "text": "[]"}]}
+
+        monkeypatch.setattr(llm_client, "invoke", _capture)
+        _extract_bg_names_via_llm("test text")
+        assert captured["timeout"] == 5.0, (
+            f"Expected timeout=5.0, got {captured.get('timeout')}"
+        )
+
+    def test_translate_query_timeout_is_8(self, monkeypatch):
+        from contract_agent.data.external.router import (
+            _translate_query_to_en,
+        )
+        from contract_agent import llm_client
+
+        captured = {}
+
+        def _capture(**kwargs):
+            captured.update(kwargs)
+            return {"content": [{"type": "text", "text": "translated"}]}
+
+        monkeypatch.setattr(llm_client, "invoke", _capture)
+        _translate_query_to_en("Българска заявка")
+        assert captured["timeout"] == 8.0, (
+            f"Expected timeout=8.0, got {captured.get('timeout')}"
+        )

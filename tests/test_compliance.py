@@ -49,7 +49,7 @@ _TEST_HMAC_KEY = secrets.token_bytes(32)
 
 @pytest.fixture(autouse=True)
 def _install_test_hmac_key(monkeypatch):
-    cfg._cached_audit_hmac_key = None
+    monkeypatch.setattr(cfg, "_cached_audit_hmac_key", None)
     monkeypatch.setattr(cfg, "get_audit_hmac_key", lambda: _TEST_HMAC_KEY)
     monkeypatch.setattr(
         cfg, "get_audit_hmac_key_for_version",
@@ -57,7 +57,7 @@ def _install_test_hmac_key(monkeypatch):
         else (_ for _ in ()).throw(RuntimeError(f"unknown version {version}"))
     )
     yield
-    cfg._cached_audit_hmac_key = None
+    monkeypatch.setattr(cfg, "_cached_audit_hmac_key", None)
 
 
 # === Core marker tests ===

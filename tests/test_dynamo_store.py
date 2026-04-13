@@ -308,6 +308,8 @@ class TestDeleteSession:
         Contract: DynamoDB DeleteItem is naturally idempotent. GDPR
         erasure must be safe to retry without error handling."""
         store.delete_session("tenant-1", "never-existed")  # Should not raise
+        # T07 fix: verify load returns empty after deleting nonexistent
+        assert store.load_session("tenant-1", "never-existed") == []
 
 
 # =============================================================
@@ -554,3 +556,79 @@ class TestDesignConsent:
         assert "updated" in item
         # Must be ISO format timestamp
         assert "T" in item["updated"]
+
+
+# =============================================================
+# T03 — get_dynamo_store() singleton tests
+# =============================================================
+
+
+class TestGetDynamoStoreSingleton:
+    """T03 audit fix: verify the singleton pattern in get_dynamo_store
+    returns the same object on repeated calls, resets cleanly, falls
+    back to config.DYNAMODB_TABLE, and raises on table mismatch."""
+
+    def test_same_object_on_repeated_calls(self, dynamodb, monkeypatch):
+        """get_dynamo_store(table) called twice returns same object."""
+        from contract_agent.state.dynamo_store import (
+            get_dynamo_store,
+            _reset_dynamo_store_singleton,
+        )
+        _reset_dynamo_store_singleton()
+        # Patch boto3.resource so DynamoStore() does not make real calls
+        monkeypatch.setattr(
+            "contract_agent.state.dynamo_store.DynamoStore.__init__",
+            lambda self, table_name, dynamodb_resource=None: setattr(self, "table", type("T", (), {"name": table_name})()),
+        )
+        first = get_dynamo_store(TABLE_NAME)
+        second = get_dynamo_store(TABLE_NAME)
+        assert first is second
+
+    def test_reset_clears_singleton(self, monkeypatch):
+        """_reset_dynamo_store_singleton() clears it — next call
+        returns a new object."""
+        from contract_agent.state.dynamo_store import (
+            get_dynamo_store,
+            _reset_dynamo_store_singleton,
+        )
+        _reset_dynamo_store_singleton()
+        monkeypatch.setattr(
+            "contract_agent.state.dynamo_store.DynamoStore.__init__",
+            lambda self, table_name, dynamodb_resource=None: setattr(self, "table", type("T", (), {"name": table_name})()),
+        )
+        first = get_dynamo_store(TABLE_NAME)
+        _reset_dynamo_store_singleton()
+        second = get_dynamo_store(TABLE_NAME)
+        assert first is not second
+
+    def test_table_name_none_falls_back_to_config(self, monkeypatch):
+        """table_name=None on first call falls back to config.DYNAMODB_TABLE."""
+        from contract_agent.state.dynamo_store import (
+            get_dynamo_store,
+            _reset_dynamo_store_singleton,
+        )
+        import contract_agent.config as cfg
+
+        _reset_dynamo_store_singleton()
+        monkeypatch.setattr(cfg, "DYNAMODB_TABLE", "test-fallback-table")
+        monkeypatch.setattr(
+            "contract_agent.state.dynamo_store.DynamoStore.__init__",
+            lambda self, table_name, dynamodb_resource=None: setattr(self, "table", type("T", (), {"name": table_name})()),
+        )
+        store = get_dynamo_store()
+        assert store.table.name == "test-fallback-table"
+
+    def test_mismatched_table_name_raises(self, monkeypatch):
+        """Mismatched table_name on second call raises AssertionError."""
+        from contract_agent.state.dynamo_store import (
+            get_dynamo_store,
+            _reset_dynamo_store_singleton,
+        )
+        _reset_dynamo_store_singleton()
+        monkeypatch.setattr(
+            "contract_agent.state.dynamo_store.DynamoStore.__init__",
+            lambda self, table_name, dynamodb_resource=None: setattr(self, "table", type("T", (), {"name": table_name})()),
+        )
+        get_dynamo_store("table-a")
+        with pytest.raises(AssertionError, match="singleton table mismatch"):
+            get_dynamo_store("table-b")
