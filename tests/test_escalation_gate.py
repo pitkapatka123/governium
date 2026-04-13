@@ -20,12 +20,22 @@ from contract_agent.agent import (
     MAX_EXTERNAL_SEARCHES,
     TOOL_DEFINITIONS,
     _CASE_LAW_CLASSIFIER_SYSTEM,
+    _classifier_cache,
     _count_external_calls,
     _get_tools_for_call,
     _is_case_law_question_llm,
     _max_confidence_seen,
     _should_offer_external_search,
 )
+
+
+@pytest.fixture(autouse=True)
+def _clear_classifier_cache():
+    """S02-AC: clear the per-turn classifier cache before each test so
+    stale results from a previous test do not leak."""
+    _classifier_cache.clear()
+    yield
+    _classifier_cache.clear()
 
 
 def _assistant_search_block(tool_use_id: str = "tu1") -> dict:

@@ -87,6 +87,12 @@ _KEYWORDS_BG = frozenset([
 # _should_offer_external_search(), and fails closed on error.
 # ============================================================
 
+# S02-AC: per-turn classifier cache. The Sonnet classifier is called
+# twice per turn (once in _get_tools_for_call, once in the dispatcher
+# re-check via _should_offer_external_search). Caching avoids the
+# second LLM call. Cleared at the start of each handle_message turn.
+_classifier_cache: dict[int, bool] = {}
+
 # Bilingual error returned when the agent produces a response without
 # searching contract documents. This is NOT a suggestion to the model —
 # it replaces the model's response entirely in Python.
@@ -703,11 +709,22 @@ def _is_case_law_question_llm(user_message: str) -> bool:
     """
     if not user_message:
         return False
+
+    # S02-AC: check per-turn cache before making the LLM call.
+    cache_key = hash(user_message)
+    if cache_key in _classifier_cache:
+        return _classifier_cache[cache_key]
+
+    # S01-AC: truncate to first 500 characters before sending to the
+    # Sonnet classifier. This bounds the prompt injection surface --
+    # an attacker-crafted message longer than 500 chars cannot inject
+    # arbitrary instructions past the truncation point.
+    truncated = user_message[:500]
     try:
         response = llm_client.invoke(
             model=llm_client.resolve_classifier_model(),
             system=_CASE_LAW_CLASSIFIER_SYSTEM,
-            messages=[{"role": "user", "content": user_message}],
+            messages=[{"role": "user", "content": truncated}],
             max_tokens=8,
             temperature=0.0,
             timeout=3.0,
@@ -721,17 +738,20 @@ def _is_case_law_question_llm(user_message: str) -> bool:
                     "DEC-062 case-law classifier: %s for message length %d",
                     result, len(user_message),
                 )
+                _classifier_cache[cache_key] = result
                 return result
         # No text block found -- fail closed
         logger.info(
             "DEC-062 case-law classifier: no text block in response for "
             "message length %d", len(user_message),
         )
+        _classifier_cache[cache_key] = False
         return False
     except Exception as e:
         logger.warning(
             "DEC-062 case-law classifier failed (fail-closed): %s", e,
         )
+        _classifier_cache[cache_key] = False
         return False
 
 
@@ -1074,6 +1094,10 @@ def handle_message(user_message: str, messages: list, data_source,
     fixtures — the external router treats empty tenant_id as a sentinel
     and returns not_opted_in without doing any DynamoDB work.
     """
+    # S02-AC: clear the per-turn classifier cache at the start of each
+    # new user turn so stale results from a previous turn don't leak.
+    _classifier_cache.clear()
+
     # --- Empty message guard ---
     # Anthropic API rejects empty user messages with 400. Catch it early
     # before wasting an API call.

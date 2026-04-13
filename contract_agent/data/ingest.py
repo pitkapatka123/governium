@@ -727,8 +727,10 @@ def store_in_chromadb(chunks: list[dict], source_file: str,
             "sensitivity_level": sensitivity_level,
             # PII tracking — data_subject_ids from chunk-level PII detection
             "data_subject_ids": json.dumps(chunk.get("data_subject_ids", [])),
-            # DEC-060: Opus document intelligence metadata
-            "sensitivity": chunk.get("sensitivity", "INTERNAL"),
+            # DEC-060: Opus document intelligence metadata.
+            # Named "opus_sensitivity" to prevent confusion with the
+            # RBAC-controlling "sensitivity_level" field above.
+            "opus_sensitivity": chunk.get("opus_sensitivity", "INTERNAL"),
             "language": chunk.get("language", "en"),
             "opus_document_type": chunk.get("opus_document_type", "other"),
         }
@@ -982,7 +984,7 @@ def ingest_file(filepath: str, vector_store_path: str = None,
     # Step 5: Annotate chunks with DEC-060 metadata before ChromaDB storage
     from .pii_llm import get_sensitivity_for_chunk, get_language_for_chunk, SENSITIVITY_DEFAULT
     for i, chunk in enumerate(chunks):
-        chunk["sensitivity"] = get_sensitivity_for_chunk(opus_result, i)
+        chunk["opus_sensitivity"] = get_sensitivity_for_chunk(opus_result, i)
         chunk["language"] = get_language_for_chunk(opus_result, i)
         chunk["opus_document_type"] = opus_result.document_type
 

@@ -42,19 +42,23 @@ _SIGNATURE_RE = re.compile(
 
 
 def _load_spacy_model(lang="en"):
-    """Load spaCy model. Returns None if not installed."""
+    """Load spaCy model. Returns None if not installed.
+
+    S03-SEC fix: uses en_core_web_sm for ALL languages because
+    bg_core_news_sm does not exist (confirmed 404 on all versions,
+    see DEC-059). The previous else branch hardcoded bg_core_news_sm
+    for all non-EN languages, which caused AR/ZH to skip the EN
+    fallback path entirely.
+    """
     try:
         import spacy
-        model_name = "en_core_web_sm" if lang == "en" else "bg_core_news_sm"
+        # Only en_core_web_sm is installed; bg_core_news_sm does not
+        # exist (DEC-059). Use English model for all languages --
+        # non-English NER is handled by Sonnet LLM calls (DEC-059).
+        model_name = "en_core_web_sm"
         try:
             return spacy.load(model_name)
         except OSError:
-            # Model not installed — try the other language as fallback
-            if lang == "bg":
-                try:
-                    return spacy.load("en_core_web_sm")
-                except OSError:
-                    pass
             logger.warning("spaCy model '%s' not installed. Run: python -m spacy download %s",
                            model_name, model_name)
             return None

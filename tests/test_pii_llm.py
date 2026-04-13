@@ -269,8 +269,8 @@ class TestPiiMerge:
         texts = {e["text"] for e in merged}
         assert texts == {"1234567890", "John Smith", "test@example.com"}
 
-    def test_overlapping_detections_longest_kept(self):
-        """Overlapping detections keep the one with the longest span."""
+    def test_overlapping_regex_sovereign(self):
+        """Overlapping detections: regex is sovereign, Opus dropped."""
         regex = [
             {"text": "John", "label": "PERSON", "start": 10, "end": 14},
         ]
@@ -278,8 +278,10 @@ class TestPiiMerge:
             {"text": "John Smith", "label": "PERSON", "start": 10, "end": 20, "chunk_index": 0, "source": "opus"},
         ]
         merged = merge_pii_detections(regex, opus)
+        # Regex sovereign: regex kept, overlapping Opus dropped
         assert len(merged) == 1
-        assert merged[0]["text"] == "John Smith"  # Longer span wins
+        assert merged[0]["text"] == "John"
+        assert merged[0]["source"] == "regex"
 
     def test_regex_entities_tagged_with_source(self):
         """Regex entities are tagged with source='regex' during merge."""
@@ -708,9 +710,9 @@ class TestIngestIntegration:
             store_call_args = mock_store.call_args
             stored_chunks = store_call_args.args[0] if store_call_args.args else store_call_args.kwargs.get("chunks")
             # The chunks are mutated in place, so check the original list
-            assert chunks[0]["sensitivity"] == "RESTRICTED"
+            assert chunks[0]["opus_sensitivity"] == "RESTRICTED"
             assert chunks[0]["language"] == "en"
-            assert chunks[1]["sensitivity"] == "PUBLIC"
+            assert chunks[1]["opus_sensitivity"] == "PUBLIC"
             assert chunks[1]["language"] == "bg"
             assert chunks[0]["opus_document_type"] == "construction_contract"
         finally:
@@ -805,3 +807,140 @@ class TestParseResponseDefensive:
             }
             result = _parse_response(json.dumps(data), num_chunks=1)
             assert result.sensitivity_per_chunk[0]["level"] == level
+
+    def test_malformed_chunk_index_skipped(self):
+        """F01-B: entity with non-castable chunk_index is skipped, not crash."""
+        data = {
+            "pii_entities": [
+                {"text": "Bad", "label": "PERSON", "chunk_index": "abc", "start": 0, "end": 3},
+                {"text": "Good", "label": "PERSON", "chunk_index": 0, "start": 10, "end": 14},
+            ],
+            "sensitivity_per_chunk": [],
+            "document_type": "other",
+            "is_valid_document": True,
+            "languages_detected": [],
+            "validation_reasoning": "test",
+        }
+        result = _parse_response(json.dumps(data), num_chunks=1)
+        assert len(result.pii_entities) == 1
+        assert result.pii_entities[0]["text"] == "Good"
+
+    def test_malformed_sensitivity_chunk_index_skipped(self):
+        """F01-B: sensitivity entry with non-castable chunk_index is skipped."""
+        data = {
+            "pii_entities": [],
+            "sensitivity_per_chunk": [
+                {"chunk_index": "bad", "level": "PUBLIC", "reasoning": "test"},
+                {"chunk_index": 0, "level": "INTERNAL", "reasoning": "ok"},
+            ],
+            "document_type": "other",
+            "is_valid_document": True,
+            "languages_detected": [],
+            "validation_reasoning": "test",
+        }
+        result = _parse_response(json.dumps(data), num_chunks=1)
+        assert len(result.sensitivity_per_chunk) == 1
+        assert result.sensitivity_per_chunk[0]["level"] == "INTERNAL"
+
+    def test_invalid_pii_label_clamped_to_person(self):
+        """S03-B: unknown PII label is clamped to PERSON."""
+        data = {
+            "pii_entities": [
+                {"text": "Test", "label": "UNKNOWN_LABEL", "chunk_index": 0, "start": 0, "end": 4},
+            ],
+            "sensitivity_per_chunk": [],
+            "document_type": "other",
+            "is_valid_document": True,
+            "languages_detected": [],
+            "validation_reasoning": "test",
+        }
+        result = _parse_response(json.dumps(data), num_chunks=1)
+        assert result.pii_entities[0]["label"] == "PERSON"
+
+    def test_validation_reasoning_truncated(self):
+        """S07-SEC: validation_reasoning is truncated to 500 chars."""
+        long_reasoning = "x" * 1000
+        data = {
+            "pii_entities": [],
+            "sensitivity_per_chunk": [],
+            "document_type": "other",
+            "is_valid_document": True,
+            "languages_detected": [],
+            "validation_reasoning": long_reasoning,
+        }
+        result = _parse_response(json.dumps(data), num_chunks=1)
+        assert len(result.validation_reasoning) == 500
+
+
+# =============================================================
+# 13. Per-chunk merge — new algorithm (S01-B + F02-B + T01-TQ)
+# =============================================================
+
+
+class TestPerChunkMerge:
+    """Verify the per-chunk, regex-sovereign merge algorithm."""
+
+    def test_regex_sovereign_same_chunk_overlap(self):
+        """Regex at (10,14) + Opus at (10,20) same chunk: regex kept, Opus dropped."""
+        regex = [
+            {"text": "John", "label": "PERSON", "start": 10, "end": 14, "chunk_index": 0},
+        ]
+        opus = [
+            {"text": "John Smith", "label": "PERSON", "start": 10, "end": 20,
+             "chunk_index": 0, "source": "opus"},
+        ]
+        merged = merge_pii_detections(regex, opus)
+        assert len(merged) == 1
+        assert merged[0]["text"] == "John"
+        assert merged[0]["source"] == "regex"
+
+    def test_different_chunks_both_kept(self):
+        """Regex at (10,14) chunk 0 + Opus at (10,14) chunk 1: both kept."""
+        regex = [
+            {"text": "John", "label": "PERSON", "start": 10, "end": 14, "chunk_index": 0},
+        ]
+        opus = [
+            {"text": "John", "label": "PERSON", "start": 10, "end": 14,
+             "chunk_index": 1, "source": "opus"},
+        ]
+        merged = merge_pii_detections(regex, opus)
+        assert len(merged) == 2
+
+    def test_opus_fabricated_does_not_suppress_regex(self):
+        """Opus fabricated (0, 99999) does NOT suppress any regex entities."""
+        regex = [
+            {"text": "1234567890", "label": "UNIK", "start": 20, "end": 30, "chunk_index": 0},
+        ]
+        opus = [
+            {"text": "all text", "label": "PERSON", "start": 0, "end": 99999,
+             "chunk_index": 0, "source": "opus"},
+        ]
+        merged = merge_pii_detections(regex, opus)
+        # regex is always kept; opus overlaps regex so opus is dropped
+        assert len(merged) == 1
+        assert merged[0]["source"] == "regex"
+
+    def test_staggered_overlap_regex_kept(self):
+        """Staggered: regex (8,11) + Opus (10,20): regex kept, Opus dropped."""
+        regex = [
+            {"text": "abc", "label": "PERSON", "start": 8, "end": 11, "chunk_index": 0},
+        ]
+        opus = [
+            {"text": "bcdefghij", "label": "PERSON", "start": 10, "end": 20,
+             "chunk_index": 0, "source": "opus"},
+        ]
+        merged = merge_pii_detections(regex, opus)
+        assert len(merged) == 1
+        assert merged[0]["source"] == "regex"
+        assert merged[0]["start"] == 8
+
+    def test_opus_only_no_overlap_kept(self):
+        """Opus-only entities (no regex overlap) are kept."""
+        opus = [
+            {"text": "Ahmed", "label": "PERSON", "start": 5, "end": 10,
+             "chunk_index": 0, "source": "opus"},
+            {"text": "Fatima", "label": "PERSON", "start": 30, "end": 36,
+             "chunk_index": 0, "source": "opus"},
+        ]
+        merged = merge_pii_detections([], opus)
+        assert len(merged) == 2
