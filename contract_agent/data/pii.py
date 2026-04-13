@@ -178,12 +178,46 @@ def pseudonymize(text, entities):
 
 
 def detect_language(text):
-    """Simple heuristic: if >30% Cyrillic characters, treat as Bulgarian."""
+    """
+    Detect the dominant script in text via Unicode code point ranges.
+    Returns a language code: "bg", "ar", "zh", or "en" (default).
+
+    Priority order: Cyrillic > Arabic > CJK > Latin (default).
+    Threshold: >30% of non-whitespace characters in a script range.
+    """
     if not text:
         return "en"
-    cyrillic = sum(1 for c in text if '\u0400' <= c <= '\u04ff')
-    ratio = cyrillic / max(len(text), 1)
-    return "bg" if ratio > 0.3 else "en"
+    # Count non-whitespace characters and per-script hits
+    non_ws = 0
+    cyrillic = 0
+    arabic = 0
+    cjk = 0
+    for c in text:
+        if c.isspace():
+            continue
+        non_ws += 1
+        cp = ord(c)
+        if 0x0400 <= cp <= 0x04FF:
+            cyrillic += 1
+        elif (0x0600 <= cp <= 0x06FF
+              or 0x0750 <= cp <= 0x077F
+              or 0xFB50 <= cp <= 0xFDFF):
+            arabic += 1
+        elif (0x4E00 <= cp <= 0x9FFF
+              or 0x3400 <= cp <= 0x4DBF
+              or 0xF900 <= cp <= 0xFAFF):
+            cjk += 1
+    if non_ws == 0:
+        return "en"
+    threshold = 0.3
+    # Check most-specific script first (priority order)
+    if cyrillic / non_ws > threshold:
+        return "bg"
+    if arabic / non_ws > threshold:
+        return "ar"
+    if cjk / non_ws > threshold:
+        return "zh"
+    return "en"
 
 
 # ============================================================

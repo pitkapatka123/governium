@@ -72,39 +72,20 @@ _KEYWORDS_BG = frozenset([
 ])
 
 # ============================================================
-# Case-law question detection (DEC-049)
+# Case-law question detection (DEC-062)
 #
-# The escalation gate for search_external_case_law only fires on
-# questions that are CLEARLY about case law / precedent / tribunal
-# awards / public legislation — not on every query that got LOW
-# confidence from search_contract. A user asking "what was the
-# weather on site last Tuesday" does not need us to spin up a
-# parallel fan-out to UK courts and UNCTAD, even if search_contract
-# returns nothing.
+# DEC-062: Sonnet classification replaces DEC-049 keyword matching.
+# The escalation gate for search_external_case_law now uses an
+# isolated Sonnet call to classify whether the user's question
+# would benefit from external legal database search. This is
+# language-agnostic (works for EN, BG, AR, ZH, etc.) and
+# eliminates the false-positive problem with substring matching
+# (e.g. "court yard" matching "court").
 #
-# WHY keyword-based, not LLM-based (DEC-049):
-#   - Zero latency (no extra Sonnet call per user question)
-#   - Zero cost
-#   - Zero LLM judgment variance — deterministic gate
-#   - Mirrors the DEC-019 philosophy: prefer code-level detection
-#     over prompt-level instructions for things that matter.
-#
-# WHY bilingual: the product serves BG engineers who may ask a
-# case-law question in either language. The translation layer runs
-# AFTER this gate fires, so the gate itself has to recognise BG.
+# The call is isolated (no conversation history/system prompt/
+# tool results), fires only after conditions 1,2,4,5 pass in
+# _should_offer_external_search(), and fails closed on error.
 # ============================================================
-
-_CASELAW_KEYWORDS_EN = frozenset([
-    "case law", "precedent", "judgment", "judgement", "tribunal",
-    "arbitration award", "arbitration", "court", "ewhc", "ewca", "uksc",
-    "icc award", "icc", "icsid", "dispute board", "dispute adjudication",
-    "appeal", "ruling", "jurisprudence", "decision", "cited",
-])
-
-_CASELAW_KEYWORDS_BG = frozenset([
-    "съдебна практика", "прецедент", "решение", "арбитраж",
-    "съд", "обжалване", "присъда", "тълкуване", "юриспруденция",
-])
 
 # Bilingual error returned when the agent produces a response without
 # searching contract documents. This is NOT a suggestion to the model —
@@ -603,7 +584,8 @@ def _sanitize_messages(messages: list) -> list:
 
 
 # ============================================================
-# External case-law escalation gate (DEC-047, DEC-048, DEC-049)
+# External case-law escalation gate (DEC-047, DEC-048, DEC-062)
+# DEC-049 keyword matching superseded by DEC-062 Sonnet classifier.
 # ============================================================
 
 _CONFIDENCE_ORDER = {"NONE": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3}
@@ -673,29 +655,84 @@ def _max_confidence_seen(messages: list) -> str:
     return _CONFIDENCE_REVERSE[best]
 
 
-def _is_case_law_question(user_message: str) -> bool:
-    """
-    DEC-049: bilingual keyword match for case-law questions. No LLM
-    call. Returns True when any entry from _CASELAW_KEYWORDS_EN or
-    _CASELAW_KEYWORDS_BG is present in the lowercased message.
+_CASE_LAW_CLASSIFIER_SYSTEM = (
+    "You are a query classifier for a construction contract analysis system.\n"
+    "\n"
+    "The system has access to external legal databases containing:\n"
+    "- Court decisions, judgments, and rulings (UK, EU)\n"
+    "- Arbitration awards (ICC, ICSID, commercial, construction)\n"
+    "- Legal precedents and case law\n"
+    "- Legislation and statutory provisions\n"
+    "- Investment treaty disputes\n"
+    "- Construction dispute tribunal decisions\n"
+    "\n"
+    "Does the user's message ask a question that would benefit from "
+    "searching these external legal databases?\n"
+    "\n"
+    'Answer ONLY "yes" or "no".\n'
+    "\n"
+    'Answer "yes" if the user is asking about:\n'
+    "- Legal precedents or how courts/tribunals have ruled on similar issues\n"
+    "- Specific court cases, arbitration awards, or tribunal decisions\n"
+    "- How legislation or regulations apply to a contractual situation\n"
+    "- Dispute resolution outcomes or legal interpretations\n"
+    "- Comparisons between their contract terms and established legal "
+    "standards\n"
+    "\n"
+    'Answer "no" if the user is asking about:\n'
+    "- The contents of their own uploaded contract documents\n"
+    "- Deadline calculations or contract clause explanations\n"
+    "- General contract management questions\n"
+    "- Document summaries or comparisons\n"
+    "- Anything that can be answered from the client's own ingested documents"
+)
 
-    The helper is deliberately lenient on the positive side — a
-    user who mentions "arbitration" once gets an escalation pass
-    because the cost of a false positive is one wasted provider
-    call, while the cost of a false negative is the agent
-    answering a case-law question from training memory, which
-    is forbidden by DEC-019.
+
+def _is_case_law_question_llm(user_message: str) -> bool:
+    """
+    DEC-062: Sonnet classification replaces DEC-049 keyword matching.
+    The call is isolated (no conversation history/system prompt/tool results),
+    fires only after conditions 1,2,4,5 pass, and fails closed on error.
+
+    Makes a standalone, isolated Sonnet call via llm_client.invoke().
+    Sends ONLY the user's latest message -- NO conversation history,
+    NO system prompt from the agent, NO tool results.
+
+    On ANY exception (timeout, API error, parse error): returns False
+    (fail-closed).
     """
     if not user_message:
         return False
-    lower = user_message.lower()
-    for kw in _CASELAW_KEYWORDS_EN:
-        if kw in lower:
-            return True
-    for kw in _CASELAW_KEYWORDS_BG:
-        if kw in lower:
-            return True
-    return False
+    try:
+        response = llm_client.invoke(
+            model=llm_client.resolve_classifier_model(),
+            system=_CASE_LAW_CLASSIFIER_SYSTEM,
+            messages=[{"role": "user", "content": user_message}],
+            max_tokens=8,
+            temperature=0.0,
+            timeout=3.0,
+        )
+        content = response.get("content") or []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                text = block.get("text", "").strip().lower()
+                result = text.startswith("yes")
+                logger.info(
+                    "DEC-062 case-law classifier: %s for message length %d",
+                    result, len(user_message),
+                )
+                return result
+        # No text block found -- fail closed
+        logger.info(
+            "DEC-062 case-law classifier: no text block in response for "
+            "message length %d", len(user_message),
+        )
+        return False
+    except Exception as e:
+        logger.warning(
+            "DEC-062 case-law classifier failed (fail-closed): %s", e,
+        )
+        return False
 
 
 def _count_external_calls(messages: list) -> int:
@@ -807,9 +844,10 @@ def _should_offer_external_search(
          already done at least two internal searches this turn.
       2. ``_max_confidence_seen(messages)`` is LOW or NONE — the
          internal search did not find a high-confidence answer.
-      3. ``_is_case_law_question(user_message)`` is True — the
-         question is clearly about precedent / tribunal / court
-         decisions rather than a clause in the client's own contract.
+      3. ``_is_case_law_question_llm(user_message)`` is True — a
+         Sonnet classifier determines the question would benefit
+         from external legal database search (DEC-062, supersedes
+         DEC-049 keyword matching).
       4. ``config.EXTERNAL_SEARCH_ENABLED`` is truthy — the master
          killswitch permits external search.
       5. At least one per-provider killswitch is enabled.
@@ -819,27 +857,45 @@ def _should_offer_external_search(
     when the gate says no, which prevents the model from seeing a
     tool it cannot use (no audit-log pollution, no "not-yet" error
     round-trips, no token waste).
+
+    The Sonnet call (condition 3) fires ONLY after conditions 1, 2
+    have already passed — this preserves the short-circuit evaluation
+    order so the LLM call is never made when it would be wasted.
+    Conditions 4, 5 are cheap env-var checks placed after the Sonnet
+    call because they rarely fail in production (killswitches are
+    almost always on).
     """
     from . import config
     import os
 
+    # Condition 1: at least 2 internal searches
     if _count_search_calls(messages) < 2:
         return False
 
+    # Condition 2: best confidence is LOW or NONE
     max_conf = _max_confidence_seen(messages)
     if max_conf not in ("NONE", "LOW"):
         return False
 
-    if not _is_case_law_question(user_message):
-        return False
-
+    # Condition 4: master killswitch (checked before Sonnet to save
+    # cost when master is off -- reordered from original DEC-047 spec
+    # where this was condition 4 but placed after keyword check;
+    # now placed before the Sonnet call since the Sonnet call costs
+    # money and the killswitch check is free)
     master = getattr(config, "EXTERNAL_SEARCH_ENABLED", None)
     if master is None:
         master = os.environ.get("EXTERNAL_SEARCH_ENABLED", "true")
     if str(master).strip().lower() not in ("true", "1", "yes", "on"):
         return False
 
+    # Condition 5: at least one provider enabled (also free check)
     if not _any_external_provider_enabled():
+        return False
+
+    # Condition 3: Sonnet classifier (DEC-062, supersedes DEC-049)
+    # Placed LAST because it is the most expensive check (LLM call).
+    # Conditions 1, 2, 4, 5 all short-circuit before this.
+    if not _is_case_law_question_llm(user_message):
         return False
 
     return True
@@ -874,10 +930,10 @@ def _get_tools_for_call(messages, user_message: str = ""):
     turn — worst case: 4 internal + 3 external = 7 tool calls.
 
     The ``user_message`` argument is passed through from the call
-    site so the escalation gate can inspect the query for case-law
-    keywords. When called from legacy test fixtures that do not
-    pass user_message, the gate falls through to False (no external
-    tool exposed) which is the safe default.
+    site so the escalation gate's Sonnet classifier (DEC-062) can
+    inspect the query. When called from legacy test fixtures that do
+    not pass user_message, the gate falls through to False (no
+    external tool exposed) which is the safe default.
 
     This does NOT affect determine_procedure, calculate_deadline, or
     generate_notice — only search_contract and

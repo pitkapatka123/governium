@@ -466,10 +466,17 @@ class TestExternalSearchReachability:
     tool list. If a future refactor kills this path, the gate-open
     tests below catch it before production."""
 
-    def test_search_external_case_law_reachable_under_gate_open(self, monkeypatch):
+    @patch("contract_agent.agent._is_case_law_question_llm", return_value=True)
+    def test_search_external_case_law_reachable_under_gate_open(
+        self, mock_classifier, monkeypatch,
+    ):
         """Prove the 5th tool is reachable under at least one
         well-defined combination of messages + user_message. Prevents
-        a silent dead-code regression."""
+        a silent dead-code regression.
+
+        DEC-062: the classifier is patched to return True so we test
+        the gate's integration of conditions 1-5 without a real LLM
+        call. The classifier itself is tested in test_escalation_gate.py."""
         from contract_agent import config as cfg
         monkeypatch.setattr(cfg, "EXTERNAL_SEARCH_ENABLED", "true")
         monkeypatch.setattr(cfg, "EXTERNAL_PROVIDER_UK_CASELAW_ENABLED", "true")

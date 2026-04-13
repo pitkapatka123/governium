@@ -180,12 +180,13 @@ class TestPseudonymize:
 
 
 class TestDetectLanguage:
-    """Tests for Cyrillic/Latin language heuristic."""
+    """Tests for multi-script language detection.
+    Priority order: Cyrillic > Arabic > CJK > Latin (default).
+    Threshold: >30% of non-whitespace characters in a script range."""
 
     def test_returns_bg_for_cyrillic(self):
         """Text with >30% Cyrillic characters should be detected as Bulgarian.
-        Contract: language detection drives spaCy model selection —
-        Bulgarian text needs bg_core_news_sm for accurate NER."""
+        Contract: language detection drives PII model selection."""
         text = "Инженерът прегледа документацията за подклауза 8.5."
         assert detect_language(text) == "bg"
 
@@ -199,6 +200,43 @@ class TestDetectLanguage:
         """Empty text should default to English.
         Contract: empty input is an edge case — English is the safe default."""
         assert detect_language("") == "en"
+
+    def test_returns_ar_for_arabic(self):
+        """Text with >30% Arabic characters should be detected as Arabic."""
+        text = "المهندس راجع الوثائق الخاصة بالعقد"
+        assert detect_language(text) == "ar"
+
+    def test_returns_zh_for_chinese(self):
+        """Text with >30% CJK characters should be detected as Chinese."""
+        text = "工程师审查了合同文件的条款"
+        assert detect_language(text) == "zh"
+
+    def test_mixed_text_dominant_script_wins(self):
+        """When a text mixes scripts, the dominant one (>30%) wins."""
+        # Mostly Arabic with a few English words
+        text = "العقد يتضمن شروط clause خاصة"
+        assert detect_language(text) == "ar"
+        # Mostly Cyrillic with a few English words
+        text = "Договорът включва клаузи за deadline"
+        assert detect_language(text) == "bg"
+
+    def test_whitespace_only_returns_en(self):
+        """Whitespace-only text defaults to English (0 non-ws chars)."""
+        assert detect_language("   \t\n  ") == "en"
+
+    def test_none_returns_en(self):
+        """None input should default to English."""
+        assert detect_language(None) == "en"
+
+    def test_priority_cyrillic_over_arabic(self):
+        """When both Cyrillic and Arabic are present above threshold,
+        Cyrillic wins due to priority order."""
+        # Build a text that has exactly equal proportions -- but that
+        # would put both under 50%. Instead test the priority by
+        # having >30% Cyrillic chars in a text that also has Arabic.
+        # Cyrillic should win because it is checked first.
+        text = "ББББББББББ" + "ع" * 3 + "aaa"
+        assert detect_language(text) == "bg"
 
 
 # =============================================================

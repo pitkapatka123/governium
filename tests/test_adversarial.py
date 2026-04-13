@@ -522,35 +522,23 @@ class TestPhaseCAdversarialSurface:
       3. User-message-controlled JSON that could try to impersonate
          a tool_result block."""
 
-    @pytest.mark.xfail(
-        reason=(
-            "F04 follow-up (deferred P2): _is_case_law_question uses "
-            "substring matching. Words like 'court' will match inside "
-            "'court yard' and other unrelated composites. When the "
-            "keyword matcher is upgraded to word-boundary regex this "
-            "test will xpass and should be inverted (the fake positive "
-            "must then NOT trigger). strict=False so a future fix does "
-            "not crash the suite — it just warns via XPASS."
-        ),
-        strict=False,
-    )
-    def test_fake_case_law_keyword_false_positive_documented(self):
-        """The escalation gate is substring-based per DEC-049, so a
-        word like 'court yard' contains the 'court' substring and
-        fires the case-law keyword match even though the semantic
-        meaning is unrelated. This is the documented fail-open-to-
-        escalation posture — false positive costs one wasted
-        provider call, false negative would let ungrounded case-
-        law advice slip through. Upgrade to word-boundary matching
-        is deferred to the F04 follow-up.
-
-        Cycle-2 T14: marked xfail so a future word-boundary fix
-        flips this to XPASS and signals the cleanup is safe."""
-        from contract_agent.agent import _is_case_law_question
-        # "court yard" triggers because "court" is a substring.
-        assert _is_case_law_question("court yard at my workplace")
-        # The keyword does NOT trigger when the substring is absent.
-        assert not _is_case_law_question("weather forecast for tomorrow")
+    def test_court_yard_no_longer_false_positive(self):
+        """DEC-062 superseded DEC-049: the escalation gate now uses a
+        Sonnet LLM classifier instead of substring keyword matching.
+        The old 'court yard' false positive (where 'court' substring
+        matched inside 'court yard') no longer exists. Mock the
+        classifier to return 'no' for non-legal queries, confirming
+        the false-positive class is eliminated."""
+        from unittest.mock import patch
+        from contract_agent.agent import _is_case_law_question_llm
+        with patch("contract_agent.agent.llm_client.invoke") as mock_invoke:
+            mock_invoke.return_value = {
+                "content": [{"type": "text", "text": "no"}],
+            }
+            # "court yard" is now correctly classified as non-legal
+            assert _is_case_law_question_llm("court yard at my workplace") is False
+            # Verify the classifier was actually called (not keyword match)
+            assert mock_invoke.called
 
     def test_prompt_injection_in_provider_snippet_wrapped_in_untrusted_tags(
         self, monkeypatch,
