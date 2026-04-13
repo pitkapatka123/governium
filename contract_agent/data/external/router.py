@@ -622,7 +622,7 @@ def _translate_query_to_en(query_bg: str) -> str:
             system=system,
             messages=messages,
             temperature=0.0,
-            timeout=15.0,
+            timeout=8.0,
         )
     except Exception as e:
         logger.warning("Query translation failed, using original: %s", e)
@@ -673,7 +673,7 @@ def _extract_bg_names_via_llm(text: str) -> list:
             system=system,
             messages=messages,
             temperature=0.0,
-            timeout=10.0,
+            timeout=5.0,
         )
     except Exception as e:
         logger.warning("LLM BG name extraction failed: %s", e)
@@ -730,9 +730,9 @@ def _scrub_pii(text: str, lang: str = "en") -> str:
     path catches names that no local model can detect (the
     ``bg_core_news_sm`` spaCy model was never released).
 
-    Failures fall back to the original text — a PII scrub failure
-    must not silently drop the query, it just degrades the privacy
-    posture for this one call and the error is logged.
+    On ANY exception, returns ``"[PII_SCRUB_FAILED]"`` — never the
+    original unscrubbed text. This is a security boundary: returning
+    the raw text on failure would leak PII to external providers.
     """
     try:
         # Step 1: regex-based detection (phones, emails, UNIK, signatures)
@@ -761,9 +761,10 @@ def _scrub_pii(text: str, lang: str = "en") -> str:
         return scrubbed
     except Exception as e:
         logger.warning(
-            "PII scrub failed for lang=%s: %s", lang, e,
+            "PII scrub failed for lang=%s: %s — returning safe "
+            "placeholder to prevent PII leak", lang, e,
         )
-        return text
+        return "[PII_SCRUB_FAILED]"
 
 
 def _sanitize_external_text(text: str) -> str:
@@ -971,8 +972,8 @@ def _record_audit(
             query_en=query_en,
         )
         # Persist via DynamoStore like other audit records.
-        from ...state.dynamo_store import DynamoStore
-        store = DynamoStore(config.DYNAMODB_TABLE)
+        from ...state.dynamo_store import get_dynamo_store
+        store = get_dynamo_store(config.DYNAMODB_TABLE)
         store.append_audit(tenant_id, session_id, record)
     except Exception as e:
         # Cycle-2 P2-9 (S18): log only the exception TYPE NAME, not
@@ -1001,12 +1002,12 @@ def _default_tenant_opt_in_checker(tenant_id: str) -> bool:
     through to "not opted in" — fail closed.
     """
     try:
-        from ...state.dynamo_store import DynamoStore
-        store = DynamoStore(config.DYNAMODB_TABLE)
+        from ...state.dynamo_store import get_dynamo_store
+        store = get_dynamo_store(config.DYNAMODB_TABLE)
         item = store.get_tenant_config(tenant_id, "external_search")
         if not item:
             return False
-        return bool(item.get("opt_in", False))
+        return bool(item.get("enabled", False))
     except Exception as e:
         logger.warning(
             "Tenant opt-in check failed for %s: %s — defaulting to False",

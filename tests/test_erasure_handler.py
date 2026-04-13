@@ -57,7 +57,7 @@ class TestErasureRBAC:
 
     @patch("contract_agent.handler._get_chromadb_client")
     @patch("contract_agent.handler.DynamoPiiStore")
-    @patch("contract_agent.handler.DynamoStore")
+    @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler._s3_client")
     def test_admin_allowed(self, mock_s3, mock_dynamo_cls, mock_pii_cls, mock_chroma):
         """Admin role can perform erasure."""
@@ -82,7 +82,7 @@ class TestErasureRBAC:
 
     @patch("contract_agent.handler._get_chromadb_client")
     @patch("contract_agent.handler.DynamoPiiStore")
-    @patch("contract_agent.handler.DynamoStore")
+    @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler._s3_client")
     def test_tech_lead_allowed(self, mock_s3, mock_dynamo_cls, mock_pii_cls, mock_chroma):
         """Tech lead role can perform erasure."""
@@ -176,7 +176,7 @@ class TestErasureCrossStore:
 
     @patch("contract_agent.handler._get_chromadb_client")
     @patch("contract_agent.handler.DynamoPiiStore")
-    @patch("contract_agent.handler.DynamoStore")
+    @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler._s3_client")
     def test_happy_path_deletes_across_stores(self, mock_s3, mock_dynamo_cls,
                                                 mock_pii_cls, mock_get_chroma):
@@ -236,7 +236,7 @@ class TestErasureCrossStore:
 
     @patch("contract_agent.handler._get_chromadb_client")
     @patch("contract_agent.handler.DynamoPiiStore")
-    @patch("contract_agent.handler.DynamoStore")
+    @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler._s3_client")
     def test_partial_failure_returns_200_with_errors(self, mock_s3, mock_dynamo_cls,
                                                       mock_pii_cls, mock_get_chroma):
@@ -282,7 +282,7 @@ class TestErasureCrossStore:
 
     @patch("contract_agent.handler._get_chromadb_client")
     @patch("contract_agent.handler.DynamoPiiStore")
-    @patch("contract_agent.handler.DynamoStore")
+    @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler._s3_client")
     def test_all_steps_fail_returns_500(self, mock_s3, mock_dynamo_cls,
                                          mock_pii_cls, mock_get_chroma):
@@ -398,13 +398,13 @@ class TestErasureExternalArtifacts:
             original_append = real_store.append_audit
             real_store.append_audit = MagicMock(return_value=None)
 
-            def _factory(table_name):
+            def _factory(table_name=None):
                 return real_store
 
             with patch(
                 "contract_agent.handler.DYNAMODB_TABLE", TABLE_NAME,
             ), patch(
-                "contract_agent.handler.DynamoStore",
+                "contract_agent.handler.get_dynamo_store",
                 side_effect=_factory,
             ), patch(
                 "contract_agent.handler._get_chromadb_client",
@@ -481,7 +481,7 @@ class TestErasureAuditHMAC:
 
     @patch("contract_agent.handler._get_chromadb_client")
     @patch("contract_agent.handler.DynamoPiiStore")
-    @patch("contract_agent.handler.DynamoStore")
+    @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler._s3_client")
     def test_erasure_audit_record_has_hmac(self, mock_s3, mock_dynamo_cls,
                                            mock_pii_cls, mock_chroma):
@@ -524,7 +524,7 @@ class TestErasureAuditHMAC:
 
     @patch("contract_agent.handler._get_chromadb_client")
     @patch("contract_agent.handler.DynamoPiiStore")
-    @patch("contract_agent.handler.DynamoStore")
+    @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler._s3_client")
     def test_erasure_hmac_is_deterministic(self, mock_s3, mock_dynamo_cls,
                                            mock_pii_cls, mock_chroma):

@@ -124,7 +124,7 @@ class TestIngestionHandler:
     @patch("contract_agent.handler.scan_for_malware", return_value=_MockScanOK)
     @patch("contract_agent.handler.validate_upload", return_value=_MockValidationOK)
     @patch("contract_agent.handler.DynamoPiiStore")
-    @patch("contract_agent.handler.DynamoStore")
+    @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler.ingest_file")
     @patch("contract_agent.handler._s3_client")
     def test_happy_path(self, mock_s3, mock_ingest, mock_dynamo_cls, mock_pii_cls,
@@ -155,7 +155,7 @@ class TestIngestionHandler:
     @patch("contract_agent.handler.scan_for_malware", return_value=_MockScanOK)
     @patch("contract_agent.handler.validate_upload", return_value=_MockValidationOK)
     @patch("contract_agent.handler.DynamoPiiStore")
-    @patch("contract_agent.handler.DynamoStore")
+    @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler.ingest_file")
     @patch("contract_agent.handler._s3_client")
     def test_extracts_tenant_from_s3_key(self, mock_s3, mock_ingest, mock_dynamo_cls, mock_pii_cls,
@@ -187,7 +187,7 @@ class TestIngestionHandler:
     @patch("contract_agent.handler.scan_for_malware", return_value=_MockScanOK)
     @patch("contract_agent.handler.validate_upload", return_value=_MockValidationOK)
     @patch("contract_agent.handler.DynamoPiiStore")
-    @patch("contract_agent.handler.DynamoStore")
+    @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler.ingest_file")
     @patch("contract_agent.handler._s3_client")
     def test_reads_s3_metadata(self, mock_s3, mock_ingest, mock_dynamo_cls, mock_pii_cls,
@@ -211,7 +211,7 @@ class TestIngestionHandler:
     @patch("contract_agent.handler.scan_for_malware", return_value=_MockScanOK)
     @patch("contract_agent.handler.validate_upload", return_value=_MockValidationOK)
     @patch("contract_agent.handler.DynamoPiiStore")
-    @patch("contract_agent.handler.DynamoStore")
+    @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler.ingest_file")
     @patch("contract_agent.handler._s3_client")
     @patch("contract_agent.handler.os.path.exists", return_value=True)
@@ -235,7 +235,7 @@ class TestIngestionHandler:
     @patch("contract_agent.handler.scan_for_malware", return_value=_MockScanOK)
     @patch("contract_agent.handler.validate_upload", return_value=_MockValidationOK)
     @patch("contract_agent.handler.DynamoPiiStore")
-    @patch("contract_agent.handler.DynamoStore")
+    @patch("contract_agent.handler.get_dynamo_store")
     @patch("contract_agent.handler.ingest_file", side_effect=RuntimeError("parse error"))
     @patch("contract_agent.handler._s3_client")
     @patch("contract_agent.handler.os.path.exists", return_value=True)
@@ -266,7 +266,7 @@ class TestConsentChecker:
 
         # We test the consent_checker logic directly via the ingestion flow
         # by mocking get_design_consent to return expired consent
-        with patch("contract_agent.handler.DynamoStore") as mock_cls:
+        with patch("contract_agent.handler.get_dynamo_store") as mock_cls:
             mock_store = MagicMock()
             mock_store.get_design_consent.return_value = {
                 "consent_verified": True,
@@ -306,7 +306,7 @@ class TestConsentChecker:
 
     def test_consent_checker_allows_valid(self):
         """Valid consent (verified=True, future expiry) returns True."""
-        with patch("contract_agent.handler.DynamoStore") as mock_cls:
+        with patch("contract_agent.handler.get_dynamo_store") as mock_cls:
             mock_store = MagicMock()
             mock_store.get_design_consent.return_value = {
                 "consent_verified": True,
@@ -332,7 +332,7 @@ class TestConsentChecker:
 
     def test_consent_checker_blocks_unverified(self):
         """Consent with consent_verified=False returns False."""
-        with patch("contract_agent.handler.DynamoStore") as mock_cls:
+        with patch("contract_agent.handler.get_dynamo_store") as mock_cls:
             mock_store = MagicMock()
             mock_store.get_design_consent.return_value = {
                 "consent_verified": False,

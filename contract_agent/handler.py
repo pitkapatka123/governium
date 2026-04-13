@@ -26,7 +26,7 @@ from contract_agent.data.ingest import ingest_file
 from contract_agent.data.pii import DynamoPiiStore
 from contract_agent.state import get_store
 from contract_agent.state.local_store import LocalStore
-from contract_agent.state.dynamo_store import DynamoStore
+from contract_agent.state.dynamo_store import DynamoStore, get_dynamo_store
 from contract_agent.compliance import decorate_output, build_audit_record, _hmac_content
 from contract_agent.prompts.system_prompt import PROMPT_VERSION
 
@@ -651,7 +651,7 @@ def ingestion_handler(event, context):
         }
 
         # ---- Build consent checker (ЗАПСП Чл.18, Whitepaper Section 20) ----
-        dynamo_store = DynamoStore(DYNAMODB_TABLE)
+        dynamo_store = get_dynamo_store(DYNAMODB_TABLE)
         consent_checker = lambda specialty: _check_design_consent(dynamo_store, tenant_id, specialty)
 
         # ---- Build tenant-scoped PII store ----
@@ -755,7 +755,7 @@ def erasure_handler(event, context):
     # H-04: Delete data FIRST (ChromaDB, S3), then mappings LAST.
     # If data deletion fails, PII mappings still exist and erasure can be retried.
     errors = []
-    dynamo_store = DynamoStore(DYNAMODB_TABLE)
+    dynamo_store = get_dynamo_store(DYNAMODB_TABLE)
     pii_store = DynamoPiiStore(PII_TABLE)
 
     # Step A: Find affected source files from PII mappings
