@@ -1,0 +1,807 @@
+"""
+Tests for contract_agent/data/pii_llm.py — DEC-060 Opus document intelligence.
+
+Run from project root:
+    python -m pytest tests/test_pii_llm.py -v
+
+What these tests verify:
+    1. Happy path: valid structured JSON parsed into DocumentAnalysisResult
+    2. Opus timeout: success=False, safe defaults returned
+    3. Malformed JSON: graceful degradation, success=False
+    4. PII merge: Opus + regex detections merged without duplicates
+    5. Sensitivity metadata: classifications written to chunk metadata
+    6. Document validation: invalid docs logged but NOT rejected
+    7. Model routing: resolve_main_model() (Opus) used, NOT resolve_classifier_model()
+    8. Edge cases: empty chunks, single chunk, large documents
+    9. Markdown fence stripping: ```json ... ``` wrapping handled
+   10. Integration: ingest_file calls Opus and writes metadata to chunks
+"""
+
+import json
+import pytest
+from unittest.mock import patch, MagicMock, call
+
+from contract_agent.data.pii_llm import (
+    DocumentAnalysisResult,
+    analyze_document_with_opus,
+    merge_pii_detections,
+    get_sensitivity_for_chunk,
+    get_language_for_chunk,
+    _parse_response,
+    _build_user_message,
+    SENSITIVITY_DEFAULT,
+    VALID_SENSITIVITY_LEVELS,
+)
+
+
+# ---- Test fixtures ----
+
+def _sample_chunks(n=3):
+    """Build N sample chunks with text content."""
+    return [
+        {"text": f"This is chunk {i} with some contract text about construction.", "pages": [i + 1]}
+        for i in range(n)
+    ]
+
+
+def _valid_opus_response_json(num_chunks=3):
+    """Build a valid Opus response JSON dict."""
+    return {
+        "pii_entities": [
+            {"text": "John Smith", "label": "PERSON", "chunk_index": 0, "start": 10, "end": 20},
+            {"text": "+359 888 123 456", "label": "PHONE", "chunk_index": 1, "start": 5, "end": 21},
+            {"text": "123 Main Street, Sofia", "label": "ADDRESS", "chunk_index": 2, "start": 0, "end": 22},
+        ],
+        "sensitivity_per_chunk": [
+            {"chunk_index": 0, "level": "CONFIDENTIAL", "reasoning": "Contains named party"},
+            {"chunk_index": 1, "level": "RESTRICTED", "reasoning": "Contains phone number"},
+            {"chunk_index": 2, "level": "PUBLIC", "reasoning": "Generic address reference"},
+        ],
+        "document_type": "construction_contract",
+        "is_valid_document": True,
+        "languages_detected": [
+            {"chunk_index": 0, "language": "en"},
+            {"chunk_index": 1, "language": "bg"},
+            {"chunk_index": 2, "language": "en"},
+        ],
+        "validation_reasoning": "Document contains numbered clauses consistent with a construction contract.",
+    }
+
+
+def _mock_invoke_response(json_data):
+    """Build an Anthropic-format response dict from a JSON payload."""
+    return {
+        "id": "msg_test_123",
+        "type": "message",
+        "role": "assistant",
+        "model": "eu.anthropic.claude-opus-4-6-v1",
+        "content": [
+            {"type": "text", "text": json.dumps(json_data)},
+        ],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 5000, "output_tokens": 500},
+    }
+
+
+# =============================================================
+# 1. Happy path — valid structured JSON
+# =============================================================
+
+
+class TestHappyPath:
+    """Verify all 4 tasks are parsed correctly from valid Opus response."""
+
+    @patch("contract_agent.data.pii_llm.llm_client")
+    def test_all_four_tasks_parsed(self, mock_llm):
+        """Valid JSON response produces a complete DocumentAnalysisResult."""
+        response_data = _valid_opus_response_json()
+        mock_llm.resolve_main_model.return_value = "eu.anthropic.claude-opus-4-6-v1"
+        mock_llm.invoke.return_value = _mock_invoke_response(response_data)
+
+        chunks = _sample_chunks(3)
+        result = analyze_document_with_opus(chunks, "contract.pdf", "tenant_abc")
+
+        assert result.success is True
+        assert result.error is None
+        assert len(result.pii_entities) == 3
+        assert result.pii_entities[0]["text"] == "John Smith"
+        assert result.pii_entities[0]["label"] == "PERSON"
+        assert result.pii_entities[0]["source"] == "opus"
+
+        assert len(result.sensitivity_per_chunk) == 3
+        assert result.sensitivity_per_chunk[0]["level"] == "CONFIDENTIAL"
+        assert result.sensitivity_per_chunk[1]["level"] == "RESTRICTED"
+        assert result.sensitivity_per_chunk[2]["level"] == "PUBLIC"
+
+        assert result.document_type == "construction_contract"
+        assert result.is_valid_document is True
+
+        assert len(result.languages_detected) == 3
+        assert result.languages_detected[1]["language"] == "bg"
+
+        assert "construction contract" in result.validation_reasoning.lower()
+
+    @patch("contract_agent.data.pii_llm.llm_client")
+    def test_pii_entities_tagged_with_source(self, mock_llm):
+        """Every PII entity from Opus is tagged with source='opus'."""
+        mock_llm.resolve_main_model.return_value = "eu.anthropic.claude-opus-4-6-v1"
+        mock_llm.invoke.return_value = _mock_invoke_response(_valid_opus_response_json())
+
+        result = analyze_document_with_opus(_sample_chunks(3), "doc.pdf", "t1")
+        for entity in result.pii_entities:
+            assert entity["source"] == "opus"
+
+
+# =============================================================
+# 2. Opus timeout — fail-open for infrastructure
+# =============================================================
+
+
+class TestOpusTimeout:
+    """Verify graceful degradation when Opus times out."""
+
+    @patch("contract_agent.data.pii_llm.llm_client")
+    def test_timeout_returns_failed_result(self, mock_llm):
+        """TimeoutError produces success=False with safe defaults."""
+        mock_llm.resolve_main_model.return_value = "eu.anthropic.claude-opus-4-6-v1"
+        mock_llm.invoke.side_effect = TimeoutError("Bedrock timed out after 60s")
+
+        result = analyze_document_with_opus(_sample_chunks(3), "big.pdf", "t1")
+
+        assert result.success is False
+        assert "timed out" in result.error.lower()
+        assert result.pii_entities == []
+        assert result.sensitivity_per_chunk == []
+        assert result.document_type == "other"
+        assert result.is_valid_document is True  # fail-open
+        assert result.languages_detected == []
+
+    @patch("contract_agent.data.pii_llm.llm_client")
+    def test_runtime_error_returns_failed_result(self, mock_llm):
+        """RuntimeError (e.g., Bedrock 500) produces success=False."""
+        mock_llm.resolve_main_model.return_value = "eu.anthropic.claude-opus-4-6-v1"
+        mock_llm.invoke.side_effect = RuntimeError("Bedrock returned 500")
+
+        result = analyze_document_with_opus(_sample_chunks(2), "file.docx", "t2")
+
+        assert result.success is False
+        assert "500" in result.error
+
+
+# =============================================================
+# 3. Malformed JSON — graceful degradation
+# =============================================================
+
+
+class TestMalformedJson:
+    """Verify graceful handling of unparseable Opus responses."""
+
+    @patch("contract_agent.data.pii_llm.llm_client")
+    def test_invalid_json_returns_failed_result(self, mock_llm):
+        """Non-JSON text produces success=False."""
+        mock_llm.resolve_main_model.return_value = "eu.anthropic.claude-opus-4-6-v1"
+        mock_llm.invoke.return_value = {
+            "content": [{"type": "text", "text": "This is not valid JSON {{{"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 100, "output_tokens": 10},
+        }
+
+        result = analyze_document_with_opus(_sample_chunks(2), "doc.pdf", "t1")
+
+        assert result.success is False
+        assert "malformed json" in result.error.lower()
+
+    @patch("contract_agent.data.pii_llm.llm_client")
+    def test_json_array_instead_of_object(self, mock_llm):
+        """JSON array (not object) produces success=False."""
+        mock_llm.resolve_main_model.return_value = "eu.anthropic.claude-opus-4-6-v1"
+        mock_llm.invoke.return_value = {
+            "content": [{"type": "text", "text": "[1, 2, 3]"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 100, "output_tokens": 10},
+        }
+
+        result = analyze_document_with_opus(_sample_chunks(1), "doc.pdf", "t1")
+
+        assert result.success is False
+        assert "expected json object" in result.error.lower()
+
+    @patch("contract_agent.data.pii_llm.llm_client")
+    def test_empty_response_returns_failed_result(self, mock_llm):
+        """Empty text in content block produces success=False."""
+        mock_llm.resolve_main_model.return_value = "eu.anthropic.claude-opus-4-6-v1"
+        mock_llm.invoke.return_value = {
+            "content": [{"type": "text", "text": ""}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 100, "output_tokens": 0},
+        }
+
+        result = analyze_document_with_opus(_sample_chunks(1), "doc.pdf", "t1")
+
+        assert result.success is False
+        assert "empty response" in result.error.lower()
+
+    def test_markdown_fences_stripped(self):
+        """JSON wrapped in ```json ... ``` is still parsed correctly."""
+        wrapped = '```json\n{"pii_entities": [], "sensitivity_per_chunk": [], "document_type": "other", "is_valid_document": true, "languages_detected": [], "validation_reasoning": "test"}\n```'
+        result = _parse_response(wrapped, num_chunks=1)
+        assert result.success is True
+        assert result.document_type == "other"
+
+    @patch("contract_agent.data.pii_llm.llm_client")
+    def test_partial_json_missing_keys_uses_defaults(self, mock_llm):
+        """JSON with missing keys produces safe defaults for those keys."""
+        partial = {"document_type": "invoice"}  # Missing most keys
+        mock_llm.resolve_main_model.return_value = "eu.anthropic.claude-opus-4-6-v1"
+        mock_llm.invoke.return_value = _mock_invoke_response(partial)
+
+        result = analyze_document_with_opus(_sample_chunks(1), "inv.pdf", "t1")
+
+        assert result.success is True
+        assert result.document_type == "invoice"
+        assert result.pii_entities == []
+        assert result.sensitivity_per_chunk == []
+        assert result.is_valid_document is True
+        assert result.languages_detected == []
+
+
+# =============================================================
+# 4. PII merge — defense-in-depth
+# =============================================================
+
+
+class TestPiiMerge:
+    """Verify Opus + regex PII detections merge correctly."""
+
+    def test_non_overlapping_detections_both_kept(self):
+        """Non-overlapping detections from both sources are all preserved."""
+        regex = [
+            {"text": "1234567890", "label": "UNIK", "start": 0, "end": 10},
+            {"text": "test@example.com", "label": "EMAIL", "start": 50, "end": 66},
+        ]
+        opus = [
+            {"text": "John Smith", "label": "PERSON", "start": 20, "end": 30, "chunk_index": 0, "source": "opus"},
+        ]
+        merged = merge_pii_detections(regex, opus)
+        assert len(merged) == 3
+        # All entities present
+        texts = {e["text"] for e in merged}
+        assert texts == {"1234567890", "John Smith", "test@example.com"}
+
+    def test_overlapping_detections_longest_kept(self):
+        """Overlapping detections keep the one with the longest span."""
+        regex = [
+            {"text": "John", "label": "PERSON", "start": 10, "end": 14},
+        ]
+        opus = [
+            {"text": "John Smith", "label": "PERSON", "start": 10, "end": 20, "chunk_index": 0, "source": "opus"},
+        ]
+        merged = merge_pii_detections(regex, opus)
+        assert len(merged) == 1
+        assert merged[0]["text"] == "John Smith"  # Longer span wins
+
+    def test_regex_entities_tagged_with_source(self):
+        """Regex entities are tagged with source='regex' during merge."""
+        regex = [
+            {"text": "+359 888 123", "label": "PHONE", "start": 0, "end": 12},
+        ]
+        merged = merge_pii_detections(regex, [])
+        assert merged[0]["source"] == "regex"
+
+    def test_empty_both_sources(self):
+        """Empty inputs produce empty output."""
+        assert merge_pii_detections([], []) == []
+
+    def test_opus_only_detections(self):
+        """Only Opus detections (no regex) are returned with source tag."""
+        opus = [
+            {"text": "Ahmed", "label": "PERSON", "start": 5, "end": 10, "chunk_index": 0, "source": "opus"},
+        ]
+        merged = merge_pii_detections([], opus)
+        assert len(merged) == 1
+        assert merged[0]["source"] == "opus"
+
+
+# =============================================================
+# 5. Sensitivity metadata on chunks
+# =============================================================
+
+
+class TestSensitivityMetadata:
+    """Verify sensitivity classifications are written as chunk metadata."""
+
+    def test_get_sensitivity_for_known_chunk(self):
+        """Known chunk index returns the classified level."""
+        result = DocumentAnalysisResult(
+            sensitivity_per_chunk=[
+                {"chunk_index": 0, "level": "CONFIDENTIAL", "reasoning": "test"},
+                {"chunk_index": 1, "level": "PUBLIC", "reasoning": "test"},
+            ],
+            success=True,
+        )
+        assert get_sensitivity_for_chunk(result, 0) == "CONFIDENTIAL"
+        assert get_sensitivity_for_chunk(result, 1) == "PUBLIC"
+
+    def test_get_sensitivity_for_unknown_chunk(self):
+        """Unknown chunk index returns INTERNAL default (safe for RBAC)."""
+        result = DocumentAnalysisResult(success=True)
+        assert get_sensitivity_for_chunk(result, 99) == SENSITIVITY_DEFAULT
+        assert SENSITIVITY_DEFAULT == "INTERNAL"
+
+    def test_get_sensitivity_on_failed_analysis(self):
+        """Failed Opus analysis returns INTERNAL for all chunks."""
+        result = DocumentAnalysisResult(success=False, error="timeout")
+        assert get_sensitivity_for_chunk(result, 0) == "INTERNAL"
+        assert get_sensitivity_for_chunk(result, 1) == "INTERNAL"
+
+    def test_invalid_sensitivity_level_clamped(self):
+        """Parse response clamps unknown sensitivity levels to INTERNAL."""
+        data = {
+            "pii_entities": [],
+            "sensitivity_per_chunk": [
+                {"chunk_index": 0, "level": "ULTRA_SECRET", "reasoning": "test"},
+            ],
+            "document_type": "other",
+            "is_valid_document": True,
+            "languages_detected": [],
+            "validation_reasoning": "test",
+        }
+        result = _parse_response(json.dumps(data), num_chunks=1)
+        assert result.sensitivity_per_chunk[0]["level"] == "INTERNAL"
+
+
+# =============================================================
+# 6. Document validation — log but do NOT reject
+# =============================================================
+
+
+class TestDocumentValidation:
+    """Verify invalid documents are flagged but not rejected."""
+
+    @patch("contract_agent.data.pii_llm.llm_client")
+    def test_invalid_document_still_returns_success(self, mock_llm):
+        """is_valid_document=False does not prevent success=True."""
+        response = _valid_opus_response_json()
+        response["is_valid_document"] = False
+        response["validation_reasoning"] = "This appears to be a restaurant menu."
+
+        mock_llm.resolve_main_model.return_value = "eu.anthropic.claude-opus-4-6-v1"
+        mock_llm.invoke.return_value = _mock_invoke_response(response)
+
+        result = analyze_document_with_opus(_sample_chunks(3), "menu.pdf", "t1")
+
+        assert result.success is True
+        assert result.is_valid_document is False
+        assert "restaurant menu" in result.validation_reasoning.lower()
+
+    def test_non_bool_is_valid_defaults_to_true(self):
+        """Non-boolean is_valid_document defaults to True (fail-open)."""
+        data = {
+            "pii_entities": [],
+            "sensitivity_per_chunk": [],
+            "document_type": "other",
+            "is_valid_document": "maybe",
+            "languages_detected": [],
+            "validation_reasoning": "test",
+        }
+        result = _parse_response(json.dumps(data), num_chunks=1)
+        assert result.is_valid_document is True
+
+
+# =============================================================
+# 7. Model routing — Opus NOT Sonnet
+# =============================================================
+
+
+class TestModelRouting:
+    """Verify resolve_main_model() (Opus) is used."""
+
+    @patch("contract_agent.data.pii_llm.llm_client")
+    def test_uses_resolve_main_model(self, mock_llm):
+        """analyze_document_with_opus calls resolve_main_model, NOT resolve_classifier_model."""
+        mock_llm.resolve_main_model.return_value = "eu.anthropic.claude-opus-4-6-v1"
+        mock_llm.invoke.return_value = _mock_invoke_response(_valid_opus_response_json())
+
+        analyze_document_with_opus(_sample_chunks(1), "doc.pdf", "t1")
+
+        mock_llm.resolve_main_model.assert_called_once()
+        # resolve_classifier_model should NOT be called
+        mock_llm.resolve_classifier_model.assert_not_called()
+
+    @patch("contract_agent.data.pii_llm.llm_client")
+    def test_model_id_passed_to_invoke(self, mock_llm):
+        """The resolved model ID is passed as the model= argument to invoke."""
+        mock_llm.resolve_main_model.return_value = "eu.anthropic.claude-opus-4-6-v1"
+        mock_llm.invoke.return_value = _mock_invoke_response(_valid_opus_response_json())
+
+        analyze_document_with_opus(_sample_chunks(1), "doc.pdf", "t1")
+
+        invoke_kwargs = mock_llm.invoke.call_args
+        assert invoke_kwargs.kwargs["model"] == "eu.anthropic.claude-opus-4-6-v1"
+
+    @patch("contract_agent.data.pii_llm.llm_client")
+    def test_temperature_zero(self, mock_llm):
+        """Temperature is set to 0.0 for deterministic output."""
+        mock_llm.resolve_main_model.return_value = "eu.anthropic.claude-opus-4-6-v1"
+        mock_llm.invoke.return_value = _mock_invoke_response(_valid_opus_response_json())
+
+        analyze_document_with_opus(_sample_chunks(1), "doc.pdf", "t1")
+
+        invoke_kwargs = mock_llm.invoke.call_args
+        assert invoke_kwargs.kwargs["temperature"] == 0.0
+
+    @patch("contract_agent.data.pii_llm.llm_client")
+    def test_max_tokens_set(self, mock_llm):
+        """max_tokens is set to 4096 for structured JSON output."""
+        mock_llm.resolve_main_model.return_value = "eu.anthropic.claude-opus-4-6-v1"
+        mock_llm.invoke.return_value = _mock_invoke_response(_valid_opus_response_json())
+
+        analyze_document_with_opus(_sample_chunks(1), "doc.pdf", "t1")
+
+        invoke_kwargs = mock_llm.invoke.call_args
+        assert invoke_kwargs.kwargs["max_tokens"] == 4096
+
+
+# =============================================================
+# 8. Edge cases — empty chunks, single chunk, large documents
+# =============================================================
+
+
+class TestEdgeCases:
+    """Verify behavior on boundary inputs."""
+
+    def test_empty_chunks_returns_success(self):
+        """Empty chunk list returns immediately with success=True."""
+        result = analyze_document_with_opus([], "empty.pdf", "t1")
+        assert result.success is True
+        assert result.pii_entities == []
+
+    @patch("contract_agent.data.pii_llm.llm_client")
+    def test_single_chunk(self, mock_llm):
+        """Single-chunk document is handled correctly."""
+        response = {
+            "pii_entities": [
+                {"text": "Maria Ivanova", "label": "PERSON", "chunk_index": 0, "start": 5, "end": 18},
+            ],
+            "sensitivity_per_chunk": [
+                {"chunk_index": 0, "level": "INTERNAL", "reasoning": "Standard clause"},
+            ],
+            "document_type": "correspondence",
+            "is_valid_document": True,
+            "languages_detected": [
+                {"chunk_index": 0, "language": "bg"},
+            ],
+            "validation_reasoning": "Short correspondence document.",
+        }
+        mock_llm.resolve_main_model.return_value = "eu.anthropic.claude-opus-4-6-v1"
+        mock_llm.invoke.return_value = _mock_invoke_response(response)
+
+        result = analyze_document_with_opus(_sample_chunks(1), "letter.pdf", "t1")
+
+        assert result.success is True
+        assert len(result.pii_entities) == 1
+        assert result.document_type == "correspondence"
+
+    def test_chunk_index_out_of_range_clamped(self):
+        """Chunk index beyond document length is clamped to 0."""
+        data = {
+            "pii_entities": [
+                {"text": "Test", "label": "PERSON", "chunk_index": 999, "start": 0, "end": 4},
+            ],
+            "sensitivity_per_chunk": [
+                {"chunk_index": -1, "level": "PUBLIC", "reasoning": "test"},
+            ],
+            "document_type": "other",
+            "is_valid_document": True,
+            "languages_detected": [],
+            "validation_reasoning": "test",
+        }
+        result = _parse_response(json.dumps(data), num_chunks=2)
+        assert result.pii_entities[0]["chunk_index"] == 0
+        assert result.sensitivity_per_chunk[0]["chunk_index"] == 0
+
+    def test_unknown_document_type_defaults_to_other(self):
+        """Unknown document_type string defaults to 'other'."""
+        data = {
+            "pii_entities": [],
+            "sensitivity_per_chunk": [],
+            "document_type": "unknown_type_xyz",
+            "is_valid_document": True,
+            "languages_detected": [],
+            "validation_reasoning": "test",
+        }
+        result = _parse_response(json.dumps(data), num_chunks=1)
+        assert result.document_type == "other"
+
+
+# =============================================================
+# 9. Language detection helper
+# =============================================================
+
+
+class TestLanguageDetection:
+    """Verify per-chunk language lookup."""
+
+    def test_get_language_for_known_chunk(self):
+        """Known chunk index returns the detected language."""
+        result = DocumentAnalysisResult(
+            languages_detected=[
+                {"chunk_index": 0, "language": "bg"},
+                {"chunk_index": 1, "language": "ar"},
+            ],
+            success=True,
+        )
+        assert get_language_for_chunk(result, 0) == "bg"
+        assert get_language_for_chunk(result, 1) == "ar"
+
+    def test_get_language_for_unknown_chunk(self):
+        """Unknown chunk index returns 'en' default."""
+        result = DocumentAnalysisResult(success=True)
+        assert get_language_for_chunk(result, 99) == "en"
+
+
+# =============================================================
+# 10. User message construction
+# =============================================================
+
+
+class TestBuildUserMessage:
+    """Verify the user message has correct chunk boundary markers."""
+
+    def test_chunk_markers_present(self):
+        """Each chunk is delimited with --- CHUNK N --- markers."""
+        chunks = _sample_chunks(3)
+        msg = _build_user_message(chunks, "test.pdf")
+
+        assert "Document: test.pdf" in msg
+        assert "--- CHUNK 0 ---" in msg
+        assert "--- CHUNK 1 ---" in msg
+        assert "--- CHUNK 2 ---" in msg
+        for chunk in chunks:
+            assert chunk["text"] in msg
+
+    def test_empty_chunks_message(self):
+        """Empty chunks list produces message with just the filename."""
+        msg = _build_user_message([], "empty.pdf")
+        assert "Document: empty.pdf" in msg
+
+
+# =============================================================
+# 11. Integration — ingest_file calls Opus and writes metadata
+# =============================================================
+
+
+class TestIngestIntegration:
+    """Verify ingest_file integrates Opus analysis into the pipeline."""
+
+    @patch("contract_agent.data.ingest.store_in_chromadb")
+    @patch("contract_agent.data.ingest._run_opus_analysis")
+    @patch("contract_agent.data.ingest._detect_and_chunk")
+    @patch("contract_agent.data.ingest._extract_text")
+    def test_opus_metadata_in_result(
+        self, mock_extract, mock_chunk, mock_opus, mock_store
+    ):
+        """ingest_file includes Opus analysis results in the status dict."""
+        from contract_agent.data.ingest import ingest_file
+        import tempfile, os
+
+        # Create a real temp file so os.path.basename works
+        with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as f:
+            f.write(b"test content")
+            tmp_path = f.name
+
+        try:
+            mock_extract.return_value = [{"page": 1, "text": "test content"}]
+            mock_chunk.return_value = ("prose", [
+                {"text": "chunk 0 text", "pages": [1], "heading": "H1"},
+                {"text": "chunk 1 text", "pages": [1], "heading": "H2"},
+            ])
+            mock_opus.return_value = DocumentAnalysisResult(
+                pii_entities=[],
+                sensitivity_per_chunk=[
+                    {"chunk_index": 0, "level": "CONFIDENTIAL", "reasoning": "test"},
+                    {"chunk_index": 1, "level": "PUBLIC", "reasoning": "test"},
+                ],
+                document_type="construction_contract",
+                is_valid_document=True,
+                languages_detected=[
+                    {"chunk_index": 0, "language": "en"},
+                    {"chunk_index": 1, "language": "bg"},
+                ],
+                validation_reasoning="Valid contract.",
+                success=True,
+            )
+            mock_store.return_value = 2
+
+            result = ingest_file(
+                tmp_path,
+                tenant_id="tenant_test",
+                sensitivity_level=0,
+            )
+
+            assert result["status"] == "ingested"
+            assert result["opus_analysis_success"] is True
+            assert result["opus_document_type"] == "construction_contract"
+            assert result["opus_is_valid_document"] is True
+        finally:
+            os.unlink(tmp_path)
+
+    @patch("contract_agent.data.ingest.store_in_chromadb")
+    @patch("contract_agent.data.ingest._run_opus_analysis")
+    @patch("contract_agent.data.ingest._detect_and_chunk")
+    @patch("contract_agent.data.ingest._extract_text")
+    def test_opus_failure_does_not_break_ingestion(
+        self, mock_extract, mock_chunk, mock_opus, mock_store
+    ):
+        """Opus failure still allows ingestion to proceed with defaults."""
+        from contract_agent.data.ingest import ingest_file
+        import tempfile, os
+
+        with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as f:
+            f.write(b"test content")
+            tmp_path = f.name
+
+        try:
+            mock_extract.return_value = [{"page": 1, "text": "test content"}]
+            mock_chunk.return_value = ("prose", [
+                {"text": "chunk 0 text", "pages": [1], "heading": "H1"},
+            ])
+            mock_opus.return_value = DocumentAnalysisResult(
+                success=False,
+                error="Bedrock timed out",
+            )
+            mock_store.return_value = 1
+
+            result = ingest_file(
+                tmp_path,
+                tenant_id="tenant_test",
+                sensitivity_level=0,
+            )
+
+            assert result["status"] == "ingested"
+            assert result["opus_analysis_success"] is False
+            assert result["opus_document_type"] == "other"  # default
+        finally:
+            os.unlink(tmp_path)
+
+    @patch("contract_agent.data.ingest.store_in_chromadb")
+    @patch("contract_agent.data.ingest._run_opus_analysis")
+    @patch("contract_agent.data.ingest._detect_and_chunk")
+    @patch("contract_agent.data.ingest._extract_text")
+    def test_chunks_annotated_with_sensitivity_and_language(
+        self, mock_extract, mock_chunk, mock_opus, mock_store
+    ):
+        """Chunks passed to store_in_chromadb have sensitivity and language metadata."""
+        from contract_agent.data.ingest import ingest_file
+        import tempfile, os
+
+        with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as f:
+            f.write(b"test content")
+            tmp_path = f.name
+
+        try:
+            chunks = [
+                {"text": "chunk 0 text", "pages": [1], "heading": "H1"},
+                {"text": "chunk 1 text", "pages": [2], "heading": "H2"},
+            ]
+            mock_extract.return_value = [{"page": 1, "text": "test"}]
+            mock_chunk.return_value = ("prose", chunks)
+            mock_opus.return_value = DocumentAnalysisResult(
+                sensitivity_per_chunk=[
+                    {"chunk_index": 0, "level": "RESTRICTED", "reasoning": "bank details"},
+                    {"chunk_index": 1, "level": "PUBLIC", "reasoning": "generic"},
+                ],
+                languages_detected=[
+                    {"chunk_index": 0, "language": "en"},
+                    {"chunk_index": 1, "language": "bg"},
+                ],
+                document_type="construction_contract",
+                is_valid_document=True,
+                success=True,
+            )
+            mock_store.return_value = 2
+
+            ingest_file(tmp_path, tenant_id="t1", sensitivity_level=0)
+
+            # Verify the chunks passed to store_in_chromadb have the metadata
+            store_call_args = mock_store.call_args
+            stored_chunks = store_call_args.args[0] if store_call_args.args else store_call_args.kwargs.get("chunks")
+            # The chunks are mutated in place, so check the original list
+            assert chunks[0]["sensitivity"] == "RESTRICTED"
+            assert chunks[0]["language"] == "en"
+            assert chunks[1]["sensitivity"] == "PUBLIC"
+            assert chunks[1]["language"] == "bg"
+            assert chunks[0]["opus_document_type"] == "construction_contract"
+        finally:
+            os.unlink(tmp_path)
+
+    @patch("contract_agent.data.ingest.store_in_chromadb")
+    @patch("contract_agent.data.ingest._run_opus_analysis")
+    @patch("contract_agent.data.ingest._detect_and_chunk")
+    @patch("contract_agent.data.ingest._extract_text")
+    def test_invalid_document_logged_not_rejected(
+        self, mock_extract, mock_chunk, mock_opus, mock_store
+    ):
+        """Invalid document from Opus is logged but ingestion continues."""
+        from contract_agent.data.ingest import ingest_file
+        import tempfile, os
+
+        with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as f:
+            f.write(b"menu items")
+            tmp_path = f.name
+
+        try:
+            mock_extract.return_value = [{"page": 1, "text": "menu items"}]
+            mock_chunk.return_value = ("prose", [
+                {"text": "menu items text", "pages": [1], "heading": "Menu"},
+            ])
+            mock_opus.return_value = DocumentAnalysisResult(
+                document_type="other",
+                is_valid_document=False,
+                validation_reasoning="This is a restaurant menu.",
+                success=True,
+            )
+            mock_store.return_value = 1
+
+            result = ingest_file(tmp_path, tenant_id="t1")
+
+            # Ingestion proceeds despite invalid document
+            assert result["status"] == "ingested"
+            assert result["opus_is_valid_document"] is False
+        finally:
+            os.unlink(tmp_path)
+
+
+# =============================================================
+# 12. _parse_response defensive validation
+# =============================================================
+
+
+class TestParseResponseDefensive:
+    """Verify _parse_response handles malformed sub-fields gracefully."""
+
+    def test_non_list_pii_entities_ignored(self):
+        """Non-list pii_entities field produces empty list."""
+        data = {
+            "pii_entities": "not a list",
+            "sensitivity_per_chunk": [],
+            "document_type": "other",
+            "is_valid_document": True,
+            "languages_detected": [],
+            "validation_reasoning": "test",
+        }
+        result = _parse_response(json.dumps(data), num_chunks=1)
+        assert result.pii_entities == []
+
+    def test_non_dict_items_in_pii_entities_skipped(self):
+        """Non-dict items inside pii_entities list are skipped."""
+        data = {
+            "pii_entities": [
+                "not a dict",
+                42,
+                {"text": "Valid", "label": "PERSON", "chunk_index": 0, "start": 0, "end": 5},
+            ],
+            "sensitivity_per_chunk": [],
+            "document_type": "other",
+            "is_valid_document": True,
+            "languages_detected": [],
+            "validation_reasoning": "test",
+        }
+        result = _parse_response(json.dumps(data), num_chunks=1)
+        assert len(result.pii_entities) == 1
+        assert result.pii_entities[0]["text"] == "Valid"
+
+    def test_all_valid_sensitivity_levels_accepted(self):
+        """All 4 valid sensitivity levels are accepted without clamping."""
+        for level in VALID_SENSITIVITY_LEVELS:
+            data = {
+                "pii_entities": [],
+                "sensitivity_per_chunk": [{"chunk_index": 0, "level": level, "reasoning": "t"}],
+                "document_type": "other",
+                "is_valid_document": True,
+                "languages_detected": [],
+                "validation_reasoning": "test",
+            }
+            result = _parse_response(json.dumps(data), num_chunks=1)
+            assert result.sensitivity_per_chunk[0]["level"] == level
