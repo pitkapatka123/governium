@@ -23,7 +23,7 @@ from contract_agent.data.upload_validator import (
 from contract_agent.agent import handle_message
 from contract_agent.data.contract import ContractSource
 from contract_agent.data.ingest import ingest_file
-from contract_agent.data.pii import DynamoPiiStore, get_pii_store
+from contract_agent.data.pii import get_pii_store
 from contract_agent.state import get_store
 from contract_agent.state.local_store import LocalStore
 from contract_agent.state.dynamo_store import get_dynamo_store

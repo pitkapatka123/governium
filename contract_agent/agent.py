@@ -878,12 +878,12 @@ def _should_offer_external_search(
     tool it cannot use (no audit-log pollution, no "not-yet" error
     round-trips, no token waste).
 
-    The Sonnet call (condition 3) fires ONLY after conditions 1, 2
-    have already passed — this preserves the short-circuit evaluation
-    order so the LLM call is never made when it would be wasted.
-    Conditions 4, 5 are cheap env-var checks placed after the Sonnet
-    call because they rarely fail in production (killswitches are
-    almost always on).
+    The Sonnet call (condition 3) fires ONLY after conditions 1, 2,
+    4, and 5 have already passed -- this preserves the short-circuit
+    evaluation order so the LLM call is never made when it would be
+    wasted. Conditions 4, 5 are cheap env-var checks placed BEFORE
+    the Sonnet call to avoid paying for an LLM call when the master
+    or per-provider killswitch is off.
     """
     from . import config
     import os

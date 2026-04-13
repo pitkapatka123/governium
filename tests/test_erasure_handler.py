@@ -416,12 +416,12 @@ class TestErasureExternalArtifacts:
             ), patch(
                 "contract_agent.handler._s3_client",
             ), patch(
-                "contract_agent.handler.DynamoPiiStore",
-            ) as mock_pii_cls:
+                "contract_agent.handler.get_pii_store",
+            ) as mock_get_pii:
                 mock_pii = MagicMock()
                 mock_pii.table.query.return_value = {"Items": []}
                 mock_pii.delete_by_subject_ids.return_value = 0
-                mock_pii_cls.return_value = mock_pii
+                mock_get_pii.return_value = mock_pii
 
                 event = _make_erasure_event(
                     tenant_id="tenant_abc", role="admin",

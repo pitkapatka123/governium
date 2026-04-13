@@ -54,8 +54,11 @@ VALID_PII_LABELS = frozenset({
     "UNIK", "SIGNATURE",
 })
 
-# Maximum tokens for the structured JSON response
-_MAX_OUTPUT_TOKENS = 4096
+# Maximum tokens for the structured JSON response.
+# P05-PERF: raised from 4096 to 8192. PII-heavy documents with 100+
+# chunks can produce JSON responses that exceed 4096 tokens, causing
+# truncation and silent fallback to default sensitivity levels.
+_MAX_OUTPUT_TOKENS = 8192
 
 # Timeout for large documents (seconds)
 _INVOKE_TIMEOUT = 60.0

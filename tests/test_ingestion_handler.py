@@ -274,8 +274,7 @@ class TestConsentChecker:
             }
             mock_cls.return_value = mock_store
 
-            with patch("contract_agent.handler.DynamoPiiStore"), \
-                 patch("contract_agent.handler.ingest_file") as mock_ingest, \
+            with patch("contract_agent.handler.ingest_file") as mock_ingest, \
                  patch("contract_agent.handler._s3_client") as mock_s3, \
                  patch("contract_agent.handler.validate_upload", return_value=_MockValidationOK), \
                  patch("contract_agent.handler.scan_for_malware", return_value=_MockScanOK):
@@ -314,8 +313,7 @@ class TestConsentChecker:
             }
             mock_cls.return_value = mock_store
 
-            with patch("contract_agent.handler.DynamoPiiStore"), \
-                 patch("contract_agent.handler.ingest_file") as mock_ingest, \
+            with patch("contract_agent.handler.ingest_file") as mock_ingest, \
                  patch("contract_agent.handler._s3_client") as mock_s3, \
                  patch("contract_agent.handler.validate_upload", return_value=_MockValidationOK), \
                  patch("contract_agent.handler.scan_for_malware", return_value=_MockScanOK):
@@ -340,8 +338,7 @@ class TestConsentChecker:
             }
             mock_cls.return_value = mock_store
 
-            with patch("contract_agent.handler.DynamoPiiStore"), \
-                 patch("contract_agent.handler.ingest_file") as mock_ingest, \
+            with patch("contract_agent.handler.ingest_file") as mock_ingest, \
                  patch("contract_agent.handler._s3_client") as mock_s3, \
                  patch("contract_agent.handler.validate_upload", return_value=_MockValidationOK), \
                  patch("contract_agent.handler.scan_for_malware", return_value=_MockScanOK):

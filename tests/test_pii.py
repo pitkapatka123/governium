@@ -381,3 +381,60 @@ class TestLocalPiiStoreErasure:
         store = LocalPiiStore(base_path=str(tmp_path))
         result = store.delete_file_mappings("nonexistent.pdf")
         assert result is False
+
+
+# =============================================================
+# New PII patterns -- international coverage
+# =============================================================
+
+
+class TestInternationalPiiPatterns:
+    """Tests for new international PII patterns (Fix #7)."""
+
+    def test_intl_phone_with_plus_prefix(self, monkeypatch):
+        """International phone number with + prefix is detected."""
+        monkeypatch.setattr("contract_agent.data.pii._get_model", lambda lang="en": None)
+        text = "Call +44 20 7946 0958 for information."
+        entities = detect_pii(text, lang="en")
+        phone_ents = [e for e in entities if e["label"] == "PHONE"]
+        assert any("+44" in e["text"] for e in phone_ents)
+
+    def test_intl_phone_with_00_prefix(self, monkeypatch):
+        """International phone number with 00 prefix is detected."""
+        monkeypatch.setattr("contract_agent.data.pii._get_model", lambda lang="en": None)
+        text = "Dial 0044 20 7946 0958 for assistance."
+        entities = detect_pii(text, lang="en")
+        phone_ents = [e for e in entities if e["label"] == "PHONE"]
+        assert len(phone_ents) >= 1
+
+    def test_chinese_national_id(self, monkeypatch):
+        """Chinese 18-digit National ID is detected."""
+        monkeypatch.setattr("contract_agent.data.pii._get_model", lambda lang="en": None)
+        text = "ID number: 11010119900307001X verified."
+        entities = detect_pii(text, lang="zh")
+        nid_ents = [e for e in entities if e["label"] == "NATIONAL_ID"]
+        assert any("11010119900307001X" in e["text"] for e in nid_ents)
+
+    def test_uae_emirates_id(self, monkeypatch):
+        """UAE Emirates ID pattern is detected."""
+        monkeypatch.setattr("contract_agent.data.pii._get_model", lambda lang="en": None)
+        text = "Emirates ID: 784-1985-1234567-1 on file."
+        entities = detect_pii(text, lang="en")
+        nid_ents = [e for e in entities if e["label"] == "NATIONAL_ID"]
+        assert any("784-1985-1234567-1" in e["text"] for e in nid_ents)
+
+    def test_uk_national_insurance_number(self, monkeypatch):
+        """UK National Insurance Number is detected."""
+        monkeypatch.setattr("contract_agent.data.pii._get_model", lambda lang="en": None)
+        text = "NI number: AB123456C for the employee."
+        entities = detect_pii(text, lang="en")
+        nid_ents = [e for e in entities if e["label"] == "NATIONAL_ID"]
+        assert any("AB123456C" in e["text"] for e in nid_ents)
+
+    def test_multilingual_signature_arabic(self, monkeypatch):
+        """Arabic signature marker is detected."""
+        monkeypatch.setattr("contract_agent.data.pii._get_model", lambda lang="en": None)
+        text = "توقيع: محمد أحمد"
+        entities = detect_pii(text, lang="ar")
+        sig_ents = [e for e in entities if e["label"] == "SIGNATURE"]
+        assert len(sig_ents) >= 1

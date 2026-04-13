@@ -619,7 +619,7 @@ class TestGetDynamoStoreSingleton:
         assert store.table.name == "test-fallback-table"
 
     def test_mismatched_table_name_raises(self, monkeypatch):
-        """Mismatched table_name on second call raises AssertionError."""
+        """Mismatched table_name on second call raises ValueError (NP01)."""
         from contract_agent.state.dynamo_store import (
             get_dynamo_store,
             _reset_dynamo_store_singleton,
@@ -630,5 +630,5 @@ class TestGetDynamoStoreSingleton:
             lambda self, table_name, dynamodb_resource=None: setattr(self, "table", type("T", (), {"name": table_name})()),
         )
         get_dynamo_store("table-a")
-        with pytest.raises(AssertionError, match="singleton table mismatch"):
+        with pytest.raises(ValueError, match="singleton table mismatch"):
             get_dynamo_store("table-b")

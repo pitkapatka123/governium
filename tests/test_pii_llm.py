@@ -435,14 +435,14 @@ class TestModelRouting:
 
     @patch("contract_agent.data.pii_llm.llm_client")
     def test_max_tokens_set(self, mock_llm):
-        """max_tokens is set to 4096 for structured JSON output."""
+        """max_tokens is set to 8192 for structured JSON output (P05-PERF)."""
         mock_llm.resolve_main_model.return_value = "eu.anthropic.claude-opus-4-6-v1"
         mock_llm.invoke.return_value = _mock_invoke_response(_valid_opus_response_json())
 
         analyze_document_with_opus(_sample_chunks(1), "doc.pdf", "t1")
 
         invoke_kwargs = mock_llm.invoke.call_args
-        assert invoke_kwargs.kwargs["max_tokens"] == 4096
+        assert invoke_kwargs.kwargs["max_tokens"] == 8192
 
 
 # =============================================================

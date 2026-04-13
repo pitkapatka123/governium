@@ -33,12 +33,26 @@ _PHONE_RE = re.compile(r'(?:\+359|0)\s*\d[\d\s\-]{6,12}\d')
 # Email addresses
 _EMAIL_RE = re.compile(r'[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}')
 
-# Signature patterns (common in notices/letters)
+# Signature patterns (common in notices/letters) -- multilingual
 _SIGNATURE_RE = re.compile(
-    r'(?:подпис|signature|signed by|от името на|for and on behalf of)'
-    r'\s*[:\-—]?\s*([A-ZА-Я][a-zа-я]+(?:\s+[A-ZА-Я][a-zа-я]+){1,3})',
+    r'(?:подпис|signature|signed by|от името на|for and on behalf of'
+    r'|توقيع|签名|签署|서명)'
+    r'\s*[:\-—]?\s*([A-ZА-Яa-zа-я\u0600-\u06FF\u4E00-\u9FFF]+'
+    r'(?:\s+[A-ZА-Яa-zа-я\u0600-\u06FF\u4E00-\u9FFF]+){0,3})',
     re.IGNORECASE | re.UNICODE,
 )
+
+# International phone numbers (any country with + prefix)
+_INTL_PHONE_RE = re.compile(r'(?:\+|00)\d{1,3}[\s\-]?\d[\d\s\-]{6,14}\d')
+
+# Chinese National ID (18 digits, last can be X)
+_CN_ID_RE = re.compile(r'\b\d{17}[\dXx]\b')
+
+# UAE Emirates ID (784-YYYY-NNNNNNN-N)
+_UAE_ID_RE = re.compile(r'\b784-\d{4}-\d{7}-\d\b')
+
+# UK National Insurance Number
+_UK_NI_RE = re.compile(r'\b[A-CEGHJ-PR-TW-Z]{2}\d{6}[A-D]\b')
 
 
 def _load_spacy_model(lang="en"):
@@ -143,6 +157,42 @@ def detect_pii(text, lang="en"):
                 "start": match.start(1),
                 "end": match.end(1),
             })
+
+    # International phone numbers (covers countries beyond BG)
+    for match in _INTL_PHONE_RE.finditer(text):
+        entities.append({
+            "text": match.group(),
+            "label": "PHONE",
+            "start": match.start(),
+            "end": match.end(),
+        })
+
+    # Chinese National ID (18-digit, last can be X)
+    for match in _CN_ID_RE.finditer(text):
+        entities.append({
+            "text": match.group(),
+            "label": "NATIONAL_ID",
+            "start": match.start(),
+            "end": match.end(),
+        })
+
+    # UAE Emirates ID
+    for match in _UAE_ID_RE.finditer(text):
+        entities.append({
+            "text": match.group(),
+            "label": "NATIONAL_ID",
+            "start": match.start(),
+            "end": match.end(),
+        })
+
+    # UK National Insurance Number
+    for match in _UK_NI_RE.finditer(text):
+        entities.append({
+            "text": match.group(),
+            "label": "NATIONAL_ID",
+            "start": match.start(),
+            "end": match.end(),
+        })
 
     # Deduplicate overlapping entities (keep longest)
     entities.sort(key=lambda e: (e["start"], -(e["end"] - e["start"])))
@@ -436,12 +486,15 @@ def get_pii_store(table_name: str | None = None) -> DynamoPiiStore:
     """
     global _pii_store_singleton
     if _pii_store_singleton is not None:
+        # NP01: raise ValueError instead of assert (assert is stripped
+        # by python -O).
         if table_name is not None:
-            assert _pii_store_singleton._table_name == table_name, (
-                f"DynamoPiiStore singleton table mismatch: "
-                f"existing={_pii_store_singleton._table_name}, "
-                f"requested={table_name}"
-            )
+            if _pii_store_singleton._table_name != table_name:
+                raise ValueError(
+                    f"DynamoPiiStore singleton table mismatch: "
+                    f"existing={_pii_store_singleton._table_name}, "
+                    f"requested={table_name}"
+                )
         return _pii_store_singleton
     if table_name is None:
         from ..config import PII_TABLE

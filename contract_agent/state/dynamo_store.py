@@ -511,12 +511,15 @@ def get_dynamo_store(table_name: str | None = None) -> DynamoStore:
         # F07 fix: catch mismatched table_name on subsequent calls
         # instead of silently ignoring it. This detects configuration
         # bugs where two callers disagree on the table name.
+        # NP01: raise ValueError instead of assert (assert is stripped
+        # by python -O).
         if table_name is not None:
-            assert _dynamo_store_singleton.table.name == table_name, (
-                f"DynamoStore singleton table mismatch: "
-                f"existing={_dynamo_store_singleton.table.name}, "
-                f"requested={table_name}"
-            )
+            if _dynamo_store_singleton.table.name != table_name:
+                raise ValueError(
+                    f"DynamoStore singleton table mismatch: "
+                    f"existing={_dynamo_store_singleton.table.name}, "
+                    f"requested={table_name}"
+                )
         return _dynamo_store_singleton
     if table_name is None:
         from ..config import DYNAMODB_TABLE

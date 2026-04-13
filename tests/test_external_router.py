@@ -1540,22 +1540,8 @@ class TestExtractNamesViaLlm:
         result = _extract_names_via_llm("Иван Петров работи в София", lang="bg")
         assert result == []
 
-    def test_timeout_kwarg_is_5(self, monkeypatch):
-        """The timeout passed to llm_client.invoke must be 5 (not 10)."""
-        from contract_agent.data.external.router import (
-            _extract_names_via_llm,
-        )
-        from contract_agent import llm_client
-
-        captured_kwargs = {}
-
-        def _capture(**kwargs):
-            captured_kwargs.update(kwargs)
-            return {"content": [{"type": "text", "text": "[]"}]}
-
-        monkeypatch.setattr(llm_client, "invoke", _capture)
-        _extract_names_via_llm("test text", lang="en")
-        assert captured_kwargs.get("timeout") == 5.0
+    # T10: test_timeout_kwarg_is_5 removed from TestExtractNamesViaLlm.
+    # The canonical timeout test is TestSonnetTimeoutValues.test_extract_names_timeout_is_5.
 
     def test_arabic_text_uses_language_agnostic_prompt(self, monkeypatch):
         """Verify the prompt is language-agnostic for Arabic text."""
