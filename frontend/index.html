@@ -3,9 +3,29 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+
+    <!--
+      CSP DEFENSE IN DEPTH (whitepaper #79).
+      The authoritative CSP is set via CloudFront Response Headers Policy
+      (Phase 2 infra). A secondary CSP meta tag is injected into the PROD
+      built `dist/index.html` by the `csp-prod-only` Vite plugin in
+      `vite.config.js` — it intentionally does NOT appear in this source
+      template so that `vite dev` and `vite preview` can run with HMR and
+      local websockets without tripping a `script-src 'self'` block.
+      See frontend/docs/SECURITY_HEADERS.md for the authoritative policy
+      and the split rationale.
+
+      Note: `frame-ancestors` and `upgrade-insecure-requests` are
+      DELIBERATELY omitted from the meta tag — they are ignored by browsers
+      in meta tags per the CSP spec. Both live ONLY in the CloudFront
+      response-headers policy.
+    -->
+    <meta name="referrer" content="strict-origin-when-cross-origin" />
     <meta name="ai-generated-content" content="true" />
     <meta name="ai-act-standard" content="EU-AI-ACT-ART50" />
-    <title>FEC Popovich — FIDIC Contract Advisor</title>
+    <meta name="theme-color" content="#111827" />
+
+    <title>Governium — Contract Management Platform</title>
     <link
       rel="icon"
       type="image/svg+xml"
@@ -13,6 +33,12 @@
     />
   </head>
   <body class="bg-white dark:bg-gray-900">
+    <noscript>
+      <div style="padding:2rem;text-align:center;font-family:sans-serif">
+        Governium requires JavaScript to run. Please enable JavaScript and
+        reload this page.
+      </div>
+    </noscript>
     <div id="root"></div>
     <script type="module" src="./src/main.jsx"></script>
   </body>

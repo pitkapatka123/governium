@@ -200,9 +200,9 @@ jobs:
   # Blocks on: GPL or AGPL dependency without legal approval
   #
   # WHY: GPL/AGPL in a SaaS product can require source code
-  # disclosure. FIDIC-related code is trade-secret-protected
-  # (ЗЗТТ, item #36). A GPL dependency that forces disclosure
-  # conflicts with trade secret protection.
+  # disclosure. Our contract-advisory code is trade-secret-
+  # protected (ЗЗТТ, item #36). A GPL dependency that forces
+  # disclosure conflicts with trade secret protection.
   #
   # WHY not rely on Snyk's license detection alone: Snyk flags
   # licenses but doesn't support an explicit block + allowlist

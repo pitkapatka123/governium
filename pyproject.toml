@@ -3,9 +3,24 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "fidic_agent"
+name = "contract_agent"
 version = "0.1.0"
 requires-python = ">=3.12"
 
 [tool.setuptools.packages.find]
-include = ["fidic_agent*"]
+include = ["contract_agent*"]
+
+# -------------------------------------------------------------------
+# pytest config
+# -------------------------------------------------------------------
+# pythonpath = ["."] puts the project root on sys.path so
+# `from contract_agent...` imports resolve without requiring
+# `pip install -e .`. CI still runs pip install -e . in pr.yml (pytest
+# job installs deps via requirements-dev.txt + the package itself), but
+# local devs can now run `pytest -q` from claude_architect_lab/ without
+# any install step. Previously local pytest runs failed with
+# ModuleNotFoundError because pytest 8+ stopped auto-adding rootdir to
+# sys.path by default. CI behavior unchanged.
+# -------------------------------------------------------------------
+[tool.pytest.ini_options]
+pythonpath = ["."]

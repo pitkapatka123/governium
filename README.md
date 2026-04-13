@@ -1,14 +1,16 @@
-# Governium — FIDIC AI Agent Platform
+# Governium — Contract Management Platform
 
-**Multi-tenant SaaS platform for AI-powered FIDIC contract advisory in EPC construction projects.**
+**Multi-tenant SaaS platform for AI-powered contract advisory in EPC construction projects.**
 
 Architecture White Paper: `GOV/ARCH/WP/2026-001 v1.0`
 
 ## What This Does
 
-Governium enables engineering teams to query their project documents, classify contractual events, calculate FIDIC deadlines, and generate bilingual (EN/BG) notices — all grounded in the client's own ingested documents via RAG (Retrieval-Augmented Generation).
+Governium enables engineering teams to query their project documents, classify contractual events, calculate contractual deadlines, and generate bilingual (EN/BG) notices — all grounded in the client's own ingested documents via RAG (Retrieval-Augmented Generation).
 
-**Key principle:** Zero hardcoded FIDIC content. All contractual knowledge comes from the customer's ingested documents. This is both a legal requirement (FIDIC copyright) and a productization requirement (support for Silver, Yellow, Red books).
+When the local corpus does not answer a question, the agent can escalate to an on-demand external search over public legal databases (UK courts, EU legislation, investment arbitration tribunals, World Bank project documents) and cite the public record by URL. Every such escalation is budget-gated and cached.
+
+**Key principle:** Zero hardcoded contract-standard content. All contractual knowledge comes from the customer's ingested documents or from lawfully-accessed public case law. This is a legal requirement (contract standards are copyrighted) and a productization requirement (the platform must work with any book/edition the customer has licensed).
 
 ## Architecture
 
@@ -26,7 +28,7 @@ See the white paper for full architecture details and decision rationale.
 
 ```
 governium/
-├── fidic_agent/              # Application code
+├── contract_agent/              # Application code
 │   ├── agent.py              # Main conversation loop
 │   ├── handler.py            # Lambda entry point
 │   ├── config.py             # Environment config
@@ -42,7 +44,7 @@ governium/
 │   │   └── local_store.py    # Local dev session storage (→ DynamoDB)
 │   └── tools/
 │       ├── orchestrator.py   # Event classification
-│       ├── notice.py         # FIDIC notice generation
+│       ├── notice.py         # Bilingual contractual notice generation
 │       └── deadline.py       # Deadline calculation
 ├── tests/                    # Test suite (pytest)
 ├── requirements.txt          # Production dependencies
@@ -96,7 +98,7 @@ pytest tests/ -v
 1. Create a feature branch from `dev`: `git checkout -b feature/your-feature dev`
 2. Make changes, commit (Gitleaks runs on every commit)
 3. Push and open a PR to `dev`
-4. CI pipeline runs: Gitleaks → Bandit → pip-audit → pip-licenses → Tests
+4. CI pipeline runs: Gitleaks → SonarCloud → Snyk (Python + Node) → pip-licenses → Tests
 5. All checks must pass before merge
 
 ### Branch Strategy
@@ -111,9 +113,9 @@ pytest tests/ -v
 
 - **Secrets:** Managed via AWS Secrets Manager in production. Local dev uses `.env` (gitignored).
 - **Secret scanning:** Gitleaks pre-commit hook + CI pipeline scan on every PR.
-- **SAST:** Bandit scans Python code for security issues on every PR.
-- **Dependencies:** pip-audit checks for known CVEs on every PR.
-- **Licenses:** pip-licenses generates SBOM and blocks GPL/AGPL dependencies.
+- **SAST:** SonarCloud scans Python and JavaScript code on every PR.
+- **Dependencies:** Snyk scans Python (`requirements.txt`) and Node.js (`frontend/package.json`) for known CVEs on every PR.
+- **Licenses:** `pip-licenses` generates an SBOM and blocks GPL/AGPL Python dependencies; `license-checker` enforces the same on the frontend.
 - **Tenant isolation:** `tenant_id` extracted from validated JWT only — NEVER from request body.
 
 ## Related Repositories

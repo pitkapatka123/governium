@@ -1,5 +1,5 @@
 """
-Tests for fidic_agent/state/dynamo_store.py — DynamoDB-backed store.
+Tests for contract_agent/state/dynamo_store.py — DynamoDB-backed store.
 
 Run from project root:
     python -m pytest tests/test_dynamo_store.py -v
@@ -24,7 +24,7 @@ import boto3
 import pytest
 from moto import mock_aws
 
-from fidic_agent.state.dynamo_store import (
+from contract_agent.state.dynamo_store import (
     DynamoStore,
     SESSION_TTL_HOURS,
     AUDIT_TTL_DAYS,
@@ -352,3 +352,205 @@ class TestTenantIsolation:
         assert trail_a[0]["note"] == "A"
         assert len(trail_b) == 1
         assert trail_b[0]["note"] == "B"
+
+
+# =============================================================
+# Tenant config — get/save (Phase 2, ADR #13)
+# =============================================================
+
+class TestTenantConfig:
+    """Tests for get_tenant_config and save_tenant_config."""
+
+    def test_save_and_get_config_roundtrip(self, store):
+        """Config saved via save_tenant_config must be loadable via get_tenant_config.
+        Contract (ADR #13): tenant RBAC and book_context are stored in DynamoDB
+        with PK=TENANT#{tenant_id}, SK=CONFIG#{config_key}."""
+        config_data = {"roles": {"admin": {"allowed_levels": [0, 1, 2, 3, 4, 5, 6]}}}
+        store.save_tenant_config("tenant-1", "rbac", config_data)
+        loaded = store.get_tenant_config("tenant-1", "rbac")
+
+        assert loaded is not None
+        assert loaded["roles"]["admin"]["allowed_levels"] == [0, 1, 2, 3, 4, 5, 6]
+
+    def test_get_nonexistent_config_returns_none(self, store):
+        """Reading a config key that doesn't exist returns None (not an error).
+        Contract: new tenants won't have config yet — missing config is normal."""
+        result = store.get_tenant_config("tenant-1", "nonexistent")
+        assert result is None
+
+    def test_save_config_overwrites_existing(self, store):
+        """Saving to the same config key overwrites the previous value.
+        Contract: admin API can update RBAC without delete-then-recreate."""
+        store.save_tenant_config("tenant-1", "rbac", {"version": 1})
+        store.save_tenant_config("tenant-1", "rbac", {"version": 2})
+        loaded = store.get_tenant_config("tenant-1", "rbac")
+        assert loaded["version"] == 2
+
+    def test_config_scoped_to_tenant(self, store):
+        """Tenant A's config must not be visible to tenant B.
+        Contract: PK=TENANT#{tenant_id} ensures tenant isolation."""
+        store.save_tenant_config("tenant-A", "rbac", {"note": "A"})
+        store.save_tenant_config("tenant-B", "rbac", {"note": "B"})
+
+        config_a = store.get_tenant_config("tenant-A", "rbac")
+        config_b = store.get_tenant_config("tenant-B", "rbac")
+
+        assert config_a["note"] == "A"
+        assert config_b["note"] == "B"
+
+    def test_different_config_keys_are_independent(self, store):
+        """Different config keys for the same tenant are independent items.
+        Contract: book_context and rbac are separate CONFIG# items."""
+        store.save_tenant_config("tenant-1", "rbac", {"type": "rbac"})
+        store.save_tenant_config("tenant-1", "book_context", {"type": "book"})
+
+        rbac = store.get_tenant_config("tenant-1", "rbac")
+        book = store.get_tenant_config("tenant-1", "book_context")
+
+        assert rbac["type"] == "rbac"
+        assert book["type"] == "book"
+
+    def test_config_pk_sk_pattern(self, store, dynamodb):
+        """Config PK must be TENANT#{tenant_id}, SK must be CONFIG#{config_key}.
+        Contract: single-table design convention."""
+        store.save_tenant_config("tenant-1", "rbac", {"test": True})
+
+        table = dynamodb.Table(TABLE_NAME)
+        response = table.get_item(Key={
+            "PK": "TENANT#tenant-1",
+            "SK": "CONFIG#rbac",
+        })
+        assert "Item" in response
+        assert response["Item"]["PK"] == "TENANT#tenant-1"
+        assert response["Item"]["SK"] == "CONFIG#rbac"
+
+    def test_config_has_no_ttl(self, store, dynamodb):
+        """Config items must NOT have TTL — they persist until explicitly updated.
+        Contract: tenant configuration is permanent, not ephemeral like sessions."""
+        store.save_tenant_config("tenant-1", "rbac", {"test": True})
+
+        table = dynamodb.Table(TABLE_NAME)
+        response = table.get_item(Key={
+            "PK": "TENANT#tenant-1",
+            "SK": "CONFIG#rbac",
+        })
+        assert "ttl" not in response["Item"]
+
+    def test_config_complex_data_roundtrip(self, store):
+        """Complex nested config data must survive JSON serialization roundtrip."""
+        config_data = {
+            "contract_context": "Sample 2017 EPC contract",
+            "books": [
+                {"type": "primary", "name": "Primary Book"},
+                {"type": "secondary", "name": "Secondary Book"},
+            ],
+            "settings": {"language": "bg", "currency": "BGN"},
+        }
+        store.save_tenant_config("tenant-1", "book_context", config_data)
+        loaded = store.get_tenant_config("tenant-1", "book_context")
+
+        assert loaded["contract_context"] == "Sample 2017 EPC contract"
+        assert len(loaded["books"]) == 2
+        assert loaded["books"][0]["type"] == "primary"
+        assert loaded["settings"]["language"] == "bg"
+
+
+# =============================================================
+# Design consent — get/save (Phase 2, ZAPSP Art.18)
+# =============================================================
+
+class TestDesignConsent:
+    """Tests for get_design_consent and save_design_consent."""
+
+    def test_save_and_get_consent_roundtrip(self, store):
+        """Consent saved via save_design_consent must be loadable.
+        Contract (Whitepaper Section 20): design document copyright consent
+        records track ZAPSP Art.18 compliance per specialty."""
+        consent_data = {
+            "consenting_party": "Architect Studio Ltd",
+            "consent_date": "2026-01-15",
+            "consent_reference": "s3://docs/consent-arch.pdf",
+            "consent_verified": True,
+            "verified_by": "admin@company.bg",
+            "expiry_date": "2027-01-15",
+        }
+        store.save_design_consent("tenant-1", "arch", consent_data)
+        loaded = store.get_design_consent("tenant-1", "arch")
+
+        assert loaded is not None
+        assert loaded["consenting_party"] == "Architect Studio Ltd"
+        assert loaded["consent_date"] == "2026-01-15"
+        assert loaded["consent_verified"] is True
+        assert loaded["specialty"] == "arch"
+
+    def test_get_nonexistent_consent_returns_none(self, store):
+        """Reading consent for a specialty without a record returns None.
+        Contract: new tenants without consent must not raise errors."""
+        result = store.get_design_consent("tenant-1", "struct")
+        assert result is None
+
+    def test_consent_pk_sk_pattern(self, store, dynamodb):
+        """Consent PK must be TENANT#{tenant_id}, SK must be CONSENT#design_{specialty}.
+        Contract: single-table design — consent items use CONSENT# prefix."""
+        store.save_design_consent("tenant-1", "mep", {"consenting_party": "MEP Corp"})
+
+        table = dynamodb.Table(TABLE_NAME)
+        response = table.get_item(Key={
+            "PK": "TENANT#tenant-1",
+            "SK": "CONSENT#design_mep",
+        })
+        assert "Item" in response
+        assert response["Item"]["PK"] == "TENANT#tenant-1"
+        assert response["Item"]["SK"] == "CONSENT#design_mep"
+
+    def test_consent_scoped_to_tenant(self, store):
+        """Tenant A's consent must not be visible to tenant B.
+        Contract: PK-based tenant isolation applies to consent records."""
+        store.save_design_consent("tenant-A", "arch", {"consenting_party": "A-Arch"})
+        store.save_design_consent("tenant-B", "arch", {"consenting_party": "B-Arch"})
+
+        consent_a = store.get_design_consent("tenant-A", "arch")
+        consent_b = store.get_design_consent("tenant-B", "arch")
+
+        assert consent_a["consenting_party"] == "A-Arch"
+        assert consent_b["consenting_party"] == "B-Arch"
+
+    def test_consent_different_specialties_are_independent(self, store):
+        """Consent for different specialties within the same tenant are separate items."""
+        store.save_design_consent("tenant-1", "arch", {"consenting_party": "Arch Co"})
+        store.save_design_consent("tenant-1", "struct", {"consenting_party": "Struct Co"})
+
+        arch = store.get_design_consent("tenant-1", "arch")
+        struct = store.get_design_consent("tenant-1", "struct")
+
+        assert arch["consenting_party"] == "Arch Co"
+        assert struct["consenting_party"] == "Struct Co"
+
+    def test_consent_overwrite_updates_record(self, store):
+        """Saving consent for the same specialty overwrites the previous record.
+        Contract: consent can be updated (e.g., renewed expiry date)."""
+        store.save_design_consent("tenant-1", "arch", {
+            "consenting_party": "Old Architect",
+            "consent_verified": False,
+        })
+        store.save_design_consent("tenant-1", "arch", {
+            "consenting_party": "New Architect",
+            "consent_verified": True,
+        })
+        loaded = store.get_design_consent("tenant-1", "arch")
+        assert loaded["consenting_party"] == "New Architect"
+        assert loaded["consent_verified"] is True
+
+    def test_consent_has_updated_timestamp(self, store, dynamodb):
+        """Consent records must include an 'updated' timestamp."""
+        store.save_design_consent("tenant-1", "fire", {"consenting_party": "Fire Safety Ltd"})
+
+        table = dynamodb.Table(TABLE_NAME)
+        response = table.get_item(Key={
+            "PK": "TENANT#tenant-1",
+            "SK": "CONSENT#design_fire",
+        })
+        item = response["Item"]
+        assert "updated" in item
+        # Must be ISO format timestamp
+        assert "T" in item["updated"]

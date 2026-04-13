@@ -1,5 +1,5 @@
 """
-Tests for fidic_agent/config.py — production configuration module.
+Tests for contract_agent/config.py — production configuration module.
 
 Run from project root:
     python -m pytest tests/test_config.py -v
@@ -28,14 +28,14 @@ def _reload_config(**env_overrides):
     Removes RUNTIME/ENVIRONMENT/resource overrides not explicitly provided
     to ensure clean defaults.
     """
-    import fidic_agent.config as cfg
+    import contract_agent.config as cfg
 
     # Build a clean env: start from current, apply overrides
     clean_env = {k: v for k, v in os.environ.items()}
     # Remove config keys so defaults take effect unless overridden
     for key in ["RUNTIME", "ENVIRONMENT", "DYNAMODB_TABLE", "S3_BUCKET",
                 "SQS_QUEUE_URL", "EFS_MOUNT_PATH", "COGNITO_USER_POOL_ID",
-                "COGNITO_CLIENT_ID", "LOG_LEVEL"]:
+                "COGNITO_CLIENT_ID", "LOG_LEVEL", "PII_TABLE"]:
         clean_env.pop(key, None)
     clean_env.update(env_overrides)
 
@@ -231,32 +231,133 @@ class TestSecretsManagerFailure:
 # =============================================================
 
 class TestModelConstants:
-    """Tests for pinned model strings that must not be overridable."""
+    """Tests for pinned model strings that must not be overridable.
 
-    def test_main_model_is_pinned(self):
-        """MAIN_MODEL must be exactly 'claude-opus-4-6'.
-        Contract (compliance #76): audit trail needs deterministic model
-        versions. Changing model requires code change + PR + test."""
-        cfg = _reload_config()
-        assert cfg.MAIN_MODEL == "claude-opus-4-6"
+    After ADR #15 the primary MAIN_MODEL / CLASSIFIER_MODEL constants use
+    AWS Bedrock EU cross-region inference profile identifiers. The
+    dormant MAIN_MODEL_ANTHROPIC / CLASSIFIER_MODEL_ANTHROPIC constants
+    hold the direct-Anthropic model IDs for the killswitch path.
+    """
 
-    def test_classifier_model_is_pinned(self):
-        """CLASSIFIER_MODEL must be exactly 'claude-sonnet-4-20250514'.
-        Contract (ADR #4): Sonnet for classification/reranking."""
+    def test_main_model_is_pinned_to_bedrock_eu_profile(self):
+        """MAIN_MODEL must be the Bedrock EU inference profile for Opus 4.6.
+        Contract (compliance #76, ADR #15): the audit trail needs a
+        deterministic model version. The EU profile id routes Opus 4.6
+        to 6 EU destination regions only (Schrems II)."""
         cfg = _reload_config()
-        assert cfg.CLASSIFIER_MODEL == "claude-sonnet-4-20250514"
+        assert cfg.MAIN_MODEL == "eu.anthropic.claude-opus-4-6-v1"
+
+    def test_classifier_model_is_pinned_to_bedrock_eu_profile(self):
+        """CLASSIFIER_MODEL must be the Bedrock EU inference profile for
+        Sonnet 4.6. ADR #4: Sonnet for classification/reranking. The
+        Sonnet profile id intentionally has no `-v1` suffix (AWS
+        convention — see AWS Bedrock inference profile docs)."""
+        cfg = _reload_config()
+        assert cfg.CLASSIFIER_MODEL == "eu.anthropic.claude-sonnet-4-6"
+
+    def test_main_model_anthropic_fallback_is_pinned(self):
+        """MAIN_MODEL_ANTHROPIC is the dormant killswitch fallback.
+        Contract (ADR #15): LLM_PROVIDER=anthropic flips invoke() to
+        the direct Anthropic SDK path with these IDs. Must be kept
+        current so the killswitch is ready without a code change."""
+        cfg = _reload_config()
+        assert cfg.MAIN_MODEL_ANTHROPIC == "claude-opus-4-6"
+
+    def test_classifier_model_anthropic_fallback_is_pinned(self):
+        """CLASSIFIER_MODEL_ANTHROPIC is the dormant killswitch fallback
+        for the classifier. Updated from a stale 4.0 string that predated
+        Sonnet 4.6."""
+        cfg = _reload_config()
+        assert cfg.CLASSIFIER_MODEL_ANTHROPIC == "claude-sonnet-4-6"
 
     def test_main_model_not_overridable_by_env(self):
         """Setting MAIN_MODEL env var must NOT change the constant.
-        Contract (compliance #76): a silent model swap via env var
-        bypasses code review and could alter compliance behavior."""
+        Contract (compliance #76, DEC-021): a silent model swap via env
+        var bypasses code review and could alter compliance behavior.
+        Only LLM_PROVIDER (see TestLLMProvider) may be overridden."""
         cfg = _reload_config(MAIN_MODEL="claude-haiku-4-5-20251001")
-        assert cfg.MAIN_MODEL == "claude-opus-4-6"
+        assert cfg.MAIN_MODEL == "eu.anthropic.claude-opus-4-6-v1"
 
     def test_classifier_model_not_overridable_by_env(self):
         """Setting CLASSIFIER_MODEL env var must NOT change the constant."""
         cfg = _reload_config(CLASSIFIER_MODEL="claude-haiku-4-5-20251001")
-        assert cfg.CLASSIFIER_MODEL == "claude-sonnet-4-20250514"
+        assert cfg.CLASSIFIER_MODEL == "eu.anthropic.claude-sonnet-4-6"
+
+
+# =============================================================
+# LLM_PROVIDER (ADR #15 — Bedrock killswitch)
+# =============================================================
+
+
+class TestLLMProvider:
+    """Tests for the LLM_PROVIDER config constant and its env-var override."""
+
+    def test_default_provider_is_bedrock(self):
+        """LLM_PROVIDER defaults to 'bedrock' when the env var is not set.
+        Contract (ADR #15): production routes LLM traffic through AWS
+        Bedrock in eu-central-1. The direct Anthropic path is dormant."""
+        cfg = _reload_config()
+        assert cfg.LLM_PROVIDER == "bedrock"
+
+    def test_provider_env_override_to_anthropic(self):
+        """Setting LLM_PROVIDER=anthropic flips to the dormant killswitch.
+        Contract (ADR #15): an admin flip of this env var must swap
+        providers without a code change or Lambda redeploy."""
+        cfg = _reload_config(LLM_PROVIDER="anthropic")
+        assert cfg.LLM_PROVIDER == "anthropic"
+
+    def test_provider_env_override_to_bedrock_explicit(self):
+        """Explicitly setting LLM_PROVIDER=bedrock still works."""
+        cfg = _reload_config(LLM_PROVIDER="bedrock")
+        assert cfg.LLM_PROVIDER == "bedrock"
+
+
+# =============================================================
+# Bedrock client factory (ADR #15)
+# =============================================================
+
+
+class TestBedrockClient:
+    """Tests for get_bedrock_client — shared boto3 client factory."""
+
+    def test_bedrock_client_uses_eu_central_1(self, monkeypatch):
+        """get_bedrock_client() passes region_name=eu-central-1 to boto3.
+        Contract (ADR #15): the client must target eu-central-1 for data
+        residency. The EU inference profiles route to 6 EU regions only."""
+        cfg = _reload_config()
+        # Reset the cached client via monkeypatch so the next test inherits
+        # a clean state even if this one raises mid-flight.
+        monkeypatch.setattr(cfg, "_bedrock_client", None)
+        fake_client = MagicMock()
+        with patch("boto3.client", return_value=fake_client) as mock_boto:
+            result = cfg.get_bedrock_client()
+        assert result is fake_client
+        mock_boto.assert_called_once_with(
+            "bedrock-runtime", region_name="eu-central-1"
+        )
+
+    def test_bedrock_client_is_cached(self, monkeypatch):
+        """get_bedrock_client() caches the boto3 client across calls.
+        Contract: cold-start optimisation — building the client adds
+        noticeable latency. One per Lambda container is enough."""
+        cfg = _reload_config()
+        monkeypatch.setattr(cfg, "_bedrock_client", None)
+        fake_client = MagicMock()
+        with patch("boto3.client", return_value=fake_client) as mock_boto:
+            c1 = cfg.get_bedrock_client()
+            c2 = cfg.get_bedrock_client()
+        assert c1 is c2 is fake_client
+        assert mock_boto.call_count == 1
+
+    def test_bedrock_client_fail_closed_on_build_error(self, monkeypatch):
+        """If boto3.client raises, get_bedrock_client() raises RuntimeError.
+        Contract (DEC-020): fail closed. The killswitch to Anthropic is
+        an explicit LLM_PROVIDER flip, never an on-error fallback."""
+        cfg = _reload_config()
+        monkeypatch.setattr(cfg, "_bedrock_client", None)
+        with patch("boto3.client", side_effect=Exception("no credentials")):
+            with pytest.raises(RuntimeError, match="Failed to build Bedrock"):
+                cfg.get_bedrock_client()
 
 
 # =============================================================
@@ -328,7 +429,7 @@ class TestUtilityFunctions:
     def test_today_iso_format(self):
         """today_iso() returns YYYY-MM-DD format.
         Contract: used in audit records and deadline calculations."""
-        from fidic_agent.config import today_iso
+        from contract_agent.config import today_iso
         result = today_iso()
         assert len(result) == 10
         assert result[4] == "-" and result[7] == "-"
@@ -336,7 +437,83 @@ class TestUtilityFunctions:
     def test_today_bg_format(self):
         """today_bg() returns DD.MM.YYYY format.
         Contract: Bulgarian date convention used in bilingual notices."""
-        from fidic_agent.config import today_bg
+        from contract_agent.config import today_bg
         result = today_bg()
         assert len(result) == 10
         assert result[2] == "." and result[5] == "."
+
+
+# =============================================================
+# PII table constant (Phase 2, compliance #19)
+# =============================================================
+
+class TestPIITable:
+    """Tests for PII_TABLE constant — separate DynamoDB table for PII mappings."""
+
+    @pytest.mark.parametrize("env", ["dev", "staging", "prod"])
+    def test_pii_table_interpolation(self, env):
+        """PII table follows governium-{env}-pii-mappings pattern.
+        Contract (compliance #19): PII mappings are isolated in a separate
+        table for least-privilege access — only the PII module needs it."""
+        cfg = _reload_config(ENVIRONMENT=env)
+        assert cfg.PII_TABLE == f"governium-{env}-pii-mappings"
+
+    def test_pii_table_default_is_dev(self):
+        """PII table defaults to dev environment."""
+        cfg = _reload_config()
+        assert cfg.PII_TABLE == "governium-dev-pii-mappings"
+
+    def test_pii_table_env_override(self):
+        """PII_TABLE can be overridden by env var (for Lambda mode).
+        Contract: Terraform may set PII_TABLE as a Lambda env var."""
+        cfg = _reload_config(PII_TABLE="custom-pii-table")
+        assert cfg.PII_TABLE == "custom-pii-table"
+
+
+# =============================================================
+# Default tenant ID (Phase 2)
+# =============================================================
+
+class TestDefaultTenantID:
+    """Tests for DEFAULT_TENANT_ID constant."""
+
+    def test_default_tenant_id_value(self):
+        """DEFAULT_TENANT_ID must be 'default'.
+        Contract: local development and single-tenant mode use this
+        as the implicit tenant identifier."""
+        cfg = _reload_config()
+        assert cfg.DEFAULT_TENANT_ID == "default"
+
+    def test_default_tenant_id_is_string(self):
+        """DEFAULT_TENANT_ID must be a string (not None or int)."""
+        cfg = _reload_config()
+        assert isinstance(cfg.DEFAULT_TENANT_ID, str)
+
+
+# =============================================================
+# Empty API key guard — local mode (C-07)
+# =============================================================
+
+class TestEmptyApiKeyGuard:
+    """Tests for empty ANTHROPIC_API_KEY raising RuntimeError in local mode."""
+
+    def test_empty_api_key_raises_runtime_error(self):
+        """Empty ANTHROPIC_API_KEY in local mode raises RuntimeError.
+        Contract (C-07): an empty key would cause cryptic Anthropic API
+        errors. Fail early with a clear message instead."""
+        cfg = _reload_config(RUNTIME="local")
+        cfg._cached_api_key = None
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}, clear=False):
+            # Ensure the env var is set but empty
+            os.environ["ANTHROPIC_API_KEY"] = ""
+            with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY not set"):
+                cfg.get_api_key()
+
+    def test_missing_api_key_raises_runtime_error(self):
+        """Missing ANTHROPIC_API_KEY env var in local mode raises RuntimeError."""
+        cfg = _reload_config(RUNTIME="local")
+        cfg._cached_api_key = None
+        env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+        with patch.dict(os.environ, env, clear=True):
+            with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY not set"):
+                cfg.get_api_key()
