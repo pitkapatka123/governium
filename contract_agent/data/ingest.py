@@ -894,6 +894,9 @@ def _process_pii(chunks, filename, pii_store, dry_run, opus_result=None):
             else:
                 chunk["data_subject_ids"] = []
     except Exception as e:
+        # ACCEPTED RISK: fail-open for ingestion infra. If PII detection
+        # fails, chunks are stored with original text. Instrument CloudWatch
+        # alarm on this log pattern for operational alerting.
         logger.warning("PII detection failed for %s: %s. Proceeding without pseudonymization.", filename, e)
         for chunk in chunks:
             chunk["data_subject_ids"] = []

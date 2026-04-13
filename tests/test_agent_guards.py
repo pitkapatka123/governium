@@ -285,13 +285,15 @@ class TestMessageSanitization:
 class TestStoreSanitization:
     """Tests for empty-message stripping in save_session."""
 
-    def test_local_store_strips_empty_messages(self, tmp_path):
+    def test_local_store_strips_empty_messages(self, tmp_path, monkeypatch):
         """LocalStore.save_session must strip empty messages before writing.
-        Contract: prevents corrupt sessions from accumulating on disk."""
-        import os
-        from contract_agent.state.local_store import LocalStore, STORE_DIR
+        Contract: prevents corrupt sessions from accumulating on disk.
+        T03-TQ: monkeypatch STORE_DIR to tmp_path so cleanup is automatic
+        via pytest -- no manual os.remove that could skip on assertion failure."""
+        import contract_agent.state.local_store as ls_mod
+        monkeypatch.setattr(ls_mod, "STORE_DIR", str(tmp_path))
 
-        store = LocalStore()
+        store = ls_mod.LocalStore()
         messages = [
             {"role": "user", "content": "hello"},
             {"role": "assistant", "content": ""},
@@ -304,11 +306,6 @@ class TestStoreSanitization:
         assert len(loaded) == 2
         assert loaded[0]["content"] == "hello"
         assert loaded[1]["content"] == "world"
-
-        # Cleanup
-        path = os.path.join(STORE_DIR, "session_test-sanitize.json")
-        if os.path.exists(path):
-            os.remove(path)
 
 
 # =============================================================

@@ -394,3 +394,44 @@ class TestGetToolsForCall:
         names = {t["name"] for t in tools}
         assert "search_contract" in names  # below cap
         assert "search_external_case_law" in names  # gate open
+
+
+# =============================================================
+# T02-TQ — Classifier cache hit test
+# =============================================================
+
+
+class TestClassifierCacheHit:
+    """Verify the per-turn classifier cache avoids redundant LLM calls.
+
+    The autouse _clear_classifier_cache fixture ensures a clean slate
+    before each test."""
+
+    @patch("contract_agent.agent.llm_client.invoke")
+    def test_second_call_uses_cache(self, mock_invoke):
+        """Call _is_case_law_question_llm twice with the same message.
+        Second call must NOT invoke the LLM (cache hit)."""
+        mock_invoke.return_value = _mock_classifier_response("yes")
+
+        result1 = _is_case_law_question_llm("same message")
+        assert result1 is True
+        assert mock_invoke.call_count == 1
+
+        result2 = _is_case_law_question_llm("same message")
+        assert result2 is True
+        # Still 1 -- second call used cache
+        assert mock_invoke.call_count == 1
+
+    @patch("contract_agent.agent.llm_client.invoke")
+    def test_cache_clear_forces_new_call(self, mock_invoke):
+        """After clearing the cache, the same message triggers a new
+        LLM call."""
+        mock_invoke.return_value = _mock_classifier_response("yes")
+
+        _is_case_law_question_llm("same message")
+        assert mock_invoke.call_count == 1
+
+        # Clear cache and call again
+        _classifier_cache.clear()
+        _is_case_law_question_llm("same message")
+        assert mock_invoke.call_count == 2

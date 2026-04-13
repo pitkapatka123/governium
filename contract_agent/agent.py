@@ -1,6 +1,7 @@
 import re
 import json
 import time
+import hashlib
 import logging
 from . import llm_client
 from .prompts.system_prompt import build_system_prompt, PROMPT_VERSION
@@ -91,7 +92,7 @@ _KEYWORDS_BG = frozenset([
 # twice per turn (once in _get_tools_for_call, once in the dispatcher
 # re-check via _should_offer_external_search). Caching avoids the
 # second LLM call. Cleared at the start of each handle_message turn.
-_classifier_cache: dict[int, bool] = {}
+_classifier_cache: dict[str, bool] = {}
 
 # Bilingual error returned when the agent produces a response without
 # searching contract documents. This is NOT a suggestion to the model —
@@ -711,7 +712,9 @@ def _is_case_law_question_llm(user_message: str) -> bool:
         return False
 
     # S02-AC: check per-turn cache before making the LLM call.
-    cache_key = hash(user_message)
+    # S01-SEC: use hashlib.sha256 instead of hash() — hash() is not
+    # collision-resistant and varies across Python sessions (PYTHONHASHSEED).
+    cache_key = hashlib.sha256(user_message.encode()).hexdigest()
     if cache_key in _classifier_cache:
         return _classifier_cache[cache_key]
 

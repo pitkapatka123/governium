@@ -944,3 +944,144 @@ class TestPerChunkMerge:
         ]
         merged = merge_pii_detections([], opus)
         assert len(merged) == 2
+
+
+# =============================================================
+# 14. Integration: regex fires when Opus fails (T01-TQ)
+# =============================================================
+
+
+class TestRegexSovereignFloorOnOpusFailure:
+    """Defense-in-depth contract: regex PII detection is the sovereign
+    floor. When Opus fails, regex MUST still detect structured PII
+    (emails, phone numbers) without any mock on detect_pii."""
+
+    @patch("contract_agent.data.ingest._run_opus_analysis")
+    @patch("contract_agent.data.ingest.store_in_chromadb")
+    @patch("contract_agent.data.ingest._detect_and_chunk")
+    @patch("contract_agent.data.ingest._extract_text")
+    def test_regex_detects_pii_when_opus_fails(
+        self, mock_extract, mock_chunk, mock_store, mock_opus
+    ):
+        """Opus returns success=False. detect_pii is NOT mocked -- the
+        real regex pipeline runs. Chunks containing an email and phone
+        number must still have PII pseudonymized."""
+        from contract_agent.data.ingest import ingest_file
+        import tempfile, os
+
+        # Chunk text deliberately contains PII that regex will catch
+        chunk_text = (
+            "Contact person: someone at test@example.com or call "
+            "+359 888 123 456 for further details."
+        )
+
+        with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as f:
+            f.write(chunk_text.encode())
+            tmp_path = f.name
+
+        try:
+            mock_extract.return_value = [{"page": 1, "text": chunk_text}]
+            mock_chunk.return_value = ("prose", [
+                {"text": chunk_text, "pages": [1], "heading": "H1"},
+            ])
+            # Opus fails -- regex must still run
+            mock_opus.return_value = DocumentAnalysisResult(
+                success=False,
+                error="Bedrock timed out",
+            )
+            mock_store.return_value = 1
+
+            result = ingest_file(
+                tmp_path,
+                tenant_id="tenant_regex_floor",
+                sensitivity_level=0,
+            )
+
+            assert result["status"] == "ingested"
+            # _process_pii mutates chunks in place, so the chunk list
+            # passed to _detect_and_chunk (same object) has been modified.
+            # The mock_chunk return value is the same list object.
+            chunk_after = mock_chunk.return_value[1][0]["text"]
+            # Original email and phone should be replaced by regex
+            assert "test@example.com" not in chunk_after
+            assert "+359 888 123 456" not in chunk_after
+            # PII mapping count should be > 0
+            assert result.get("pii_entities_found", 0) > 0
+        finally:
+            os.unlink(tmp_path)
+
+
+# =============================================================
+# 15. Trust boundary tags in user message (S02-SEC)
+# =============================================================
+
+
+class TestTrustBoundaryTags:
+    """Verify chunk text is wrapped in <document_content> tags."""
+
+    def test_document_content_tags_present(self):
+        """Each chunk's text is wrapped in <document_content> tags."""
+        chunks = _sample_chunks(2)
+        msg = _build_user_message(chunks, "test.pdf")
+        assert msg.count("<document_content>") == 2
+        assert msg.count("</document_content>") == 2
+        for chunk in chunks:
+            assert f"<document_content>\n{chunk['text']}\n</document_content>" in msg
+
+    def test_filename_sanitized(self):
+        """S03-SEC: filenames are sanitized in the user message."""
+        chunks = _sample_chunks(1)
+        msg = _build_user_message(chunks, "evil<script>alert(1)</script>.pdf")
+        assert "<script>" not in msg
+        assert "evil_script_alert_1___script_.pdf" in msg
+
+    def test_filename_truncated(self):
+        """S03-SEC: filenames longer than 100 chars are truncated."""
+        long_name = "a" * 200 + ".pdf"
+        chunks = _sample_chunks(1)
+        msg = _build_user_message(chunks, long_name)
+        # The sanitized name should use at most 100 chars of the original
+        assert "Document: " in msg
+        # Find the filename in the message
+        doc_line = [l for l in msg.split("\n") if l.startswith("Document: ")][0]
+        actual_name = doc_line.replace("Document: ", "")
+        assert len(actual_name) <= 100
+
+
+# =============================================================
+# 16. Sensitivity/language lookup index caching (P01-PERF)
+# =============================================================
+
+
+class TestLookupIndexCaching:
+    """Verify dict index is built once and reused."""
+
+    def test_sensitivity_index_cached(self):
+        """Index is built on first call, reused on subsequent calls."""
+        result = DocumentAnalysisResult(
+            sensitivity_per_chunk=[
+                {"chunk_index": 0, "level": "CONFIDENTIAL", "reasoning": "t"},
+                {"chunk_index": 1, "level": "PUBLIC", "reasoning": "t"},
+            ],
+            success=True,
+        )
+        assert get_sensitivity_for_chunk(result, 0) == "CONFIDENTIAL"
+        assert hasattr(result, '_sensitivity_index')
+        # Subsequent call uses cache
+        assert get_sensitivity_for_chunk(result, 1) == "PUBLIC"
+        # Unknown chunk still returns default
+        assert get_sensitivity_for_chunk(result, 99) == SENSITIVITY_DEFAULT
+
+    def test_language_index_cached(self):
+        """Index is built on first call, reused on subsequent calls."""
+        result = DocumentAnalysisResult(
+            languages_detected=[
+                {"chunk_index": 0, "language": "bg"},
+                {"chunk_index": 1, "language": "ar"},
+            ],
+            success=True,
+        )
+        assert get_language_for_chunk(result, 0) == "bg"
+        assert hasattr(result, '_language_index')
+        assert get_language_for_chunk(result, 1) == "ar"
+        assert get_language_for_chunk(result, 99) == "en"

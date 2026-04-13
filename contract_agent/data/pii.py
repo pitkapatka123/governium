@@ -37,8 +37,8 @@ _EMAIL_RE = re.compile(r'[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}')
 _SIGNATURE_RE = re.compile(
     r'(?:подпис|signature|signed by|от името на|for and on behalf of'
     r'|توقيع|签名|签署|서명)'
-    r'\s*[:\-—]?\s*([A-ZА-Яa-zа-я\u0600-\u06FF\u4E00-\u9FFF]+'
-    r'(?:\s+[A-ZА-Яa-zа-я\u0600-\u06FF\u4E00-\u9FFF]+){0,3})',
+    r'\s*[:\-—]?\s*([A-ZА-Яa-zа-я\u0600-\u06FF\u4E00-\u9FFF\uAC00-\uD7AF]+'
+    r'(?:\s+[A-ZА-Яa-zа-я\u0600-\u06FF\u4E00-\u9FFF\uAC00-\uD7AF]+){0,3})',
     re.IGNORECASE | re.UNICODE,
 )
 
