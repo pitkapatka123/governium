@@ -742,6 +742,239 @@ class TestLoadSpacyModelEfs:
         assert "en" in _MODEL_CACHE  # survived because it was touched
         assert "fr" not in _MODEL_CACHE  # evicted
 
+    def test_lru_holds_exactly_five_at_capacity(self, monkeypatch):
+        """Cycle 1 Stage 3 M03 — loading EXACTLY _LRU_CAPACITY distinct
+        languages must NOT evict any entries.
+
+        Why this test exists: ``pii._load_spacy_model`` guards the
+        eviction loop with ``while len(_MODEL_CACHE) > _LRU_CAPACITY``.
+        The mutation-testing pass flagged that flipping ``>`` to ``>=``
+        would not be caught by ``test_lru_eviction_at_capacity_plus_one``
+        alone — that test loads 6 models and checks the final 5-entry
+        state, which matches regardless of whether eviction fired at
+        5 or 6. A ``>=`` mutant would evict the oldest at load #5 and
+        still end up with {fr, es, it, pt, nl} (one earlier than
+        intended), which is indistinguishable from the correct
+        behavior when you only look at the end state.
+
+        The strong signal here: AFTER loading exactly 5 distinct langs
+        and BEFORE loading a 6th, all 5 must coexist. If the bound is
+        ``>=``, one of the 5 would already have been evicted and the
+        count / membership assertion would fail.
+
+        Paired with ``test_lru_eviction_at_capacity_plus_one`` this
+        covers both ends of the boundary: exactly-at-capacity (no
+        eviction) and past-capacity (evict oldest). Together they
+        pin the eviction threshold to exactly ``> _LRU_CAPACITY``."""
+        from contract_agent.data.pii import (
+            _load_spacy_model,
+            _MODEL_CACHE,
+            _LRU_CAPACITY,
+            _build_model_name,
+        )
+
+        assert _LRU_CAPACITY == 5, (
+            "This test is wired to _LRU_CAPACITY=5; adjust if that "
+            "binding ever changes."
+        )
+
+        # Five distinct languages, each with a dedicated primary
+        # model in _LANG_SUFFIX_MAP (so _build_model_name returns
+        # a real name and the loader takes the primary branch,
+        # which is the branch the bound-check guards).
+        langs = ["en", "fr", "es", "it", "pt"]
+        load_map = {
+            "en_core_web_sm": "EN_NLP",
+            "fr_core_news_sm": "FR_NLP",
+            "es_core_news_sm": "ES_NLP",
+            "it_core_news_sm": "IT_NLP",
+            "pt_core_news_sm": "PT_NLP",
+        }
+        self._install_fake_spacy(monkeypatch, load_map)
+
+        for lang in langs:
+            _load_spacy_model(lang)
+
+        # Boundary invariant: cache holds exactly _LRU_CAPACITY
+        # entries, no evictions have fired yet. A ``>=`` mutant
+        # would have evicted one, dropping this count to 4.
+        assert len(_MODEL_CACHE) == _LRU_CAPACITY, (
+            f"Cache size drift at exactly-at-capacity boundary: "
+            f"expected {_LRU_CAPACITY}, got {len(_MODEL_CACHE)}. "
+            f"A ``>=`` off-by-one mutant would fail here by "
+            f"triggering premature eviction."
+        )
+
+        # Explicit per-entry presence check: iterate through the
+        # cache keys and assert each expected lang resolved into
+        # the cache via its model-name route. This catches a
+        # mutant that evicts a specific entry (not just the size
+        # mismatch) — e.g., a mutation that changed the recency
+        # refresh order.
+        for lang in langs:
+            assert lang in _MODEL_CACHE, (
+                f"Language {lang!r} unexpectedly absent from cache "
+                f"at the exactly-at-capacity boundary; cache keys "
+                f"observed: {list(_MODEL_CACHE.keys())!r}. If the "
+                f"eviction bound regressed to ``>=`` this is where "
+                f"the first symptom surfaces."
+            )
+            # And the build_model_name → cache-routing contract:
+            # the cache key is the bare lang code, and each lang
+            # here has a primary model name.
+            primary_name = _build_model_name(lang)
+            assert primary_name is not None, (
+                f"Test pre-condition broken: {lang!r} no longer has "
+                f"a primary model in _LANG_SUFFIX_MAP"
+            )
+
+    def test_path_traversal_lang_code_falls_back_to_xx(
+        self, tmp_path, monkeypatch,
+    ):
+        """Cycle 1 Stage 3 M04 — adversarial lang codes containing
+        path-traversal or absolute-path characters must NOT escape
+        the ``_EFS_MODEL_ROOT`` sandbox.
+
+        Why this test exists: ``_build_model_name`` looks up the lang
+        in ``_LANG_SUFFIX_MAP`` and returns ``None`` for any code not
+        in the map. Any path-like lang code (``"../etc"``,
+        ``"/absolute/path"``, ``"..\\windows"``) therefore yields
+        ``None`` → the loader skips the primary branch entirely and
+        routes straight to ``xx_ent_wiki_sm`` under the EFS root. The
+        attacker-controlled string is NEVER substituted into a path
+        composition.
+
+        This test is a defense-in-depth check for a future refactor
+        that might accidentally bypass the suffix-map lookup (e.g.
+        using ``lang`` directly in path composition, or concatenating
+        a raw lang code into a model-name template without first
+        validating via ``_build_model_name``). If such a regression
+        ever lands, this test will fail because the captured
+        spacy.load path would contain ``..`` or an absolute-path
+        prefix.
+
+        Assertions:
+          1. The loader does NOT raise on adversarial input.
+          2. Exactly ONE spacy.load call (direct xx fallback, no
+             attempted primary on the malicious string).
+          3. The composed path starts with the patched EFS root
+             (no absolute-path escape).
+          4. The composed path contains no ``..`` segment (no
+             relative-path escape).
+          5. The composed path ends in the ``xx_ent_wiki_sm`` model
+             name (correct fallback routing).
+        """
+        import os
+        import sys
+        import types
+        from contract_agent.data import pii as pii_mod
+        from contract_agent.data.pii import (
+            _load_spacy_model,
+            _build_model_name,
+        )
+
+        monkeypatch.setattr(pii_mod, "_EFS_MODEL_ROOT", str(tmp_path))
+
+        # Adversarial lang codes that would be dangerous if the
+        # loader ever placed the raw lang string into a path:
+        #   "../etc"          — parent-dir traversal
+        #   "/absolute/path"  — absolute-path escape
+        adversarial_langs = ["../etc", "/absolute/path"]
+
+        for bad_lang in adversarial_langs:
+            # Pre-condition — the suffix-map lookup must refuse to
+            # compose a primary model name for a path-like lang.
+            # This is the first-line contract that M04 protects.
+            assert _build_model_name(bad_lang) is None, (
+                f"_build_model_name({bad_lang!r}) unexpectedly "
+                f"returned a model name. This is the critical "
+                f"fail-closed contract for M04: path-like lang "
+                f"codes MUST NOT yield a primary name that would "
+                f"feed into os.path.join(_EFS_MODEL_ROOT, ...). "
+                f"If this invariant is broken the attack surface "
+                f"becomes real, not hypothetical."
+            )
+
+            # Reset the cache so each adversarial case is isolated
+            # (a prior bad_lang's load would otherwise be cached).
+            pii_mod._reset_spacy_cache()
+
+            captured_paths: list = []
+            SENTINEL = object()
+
+            def _fake_load(path):
+                # Record the EXACT path string passed to spacy.load
+                # — no normalization, no os.path tricks. If the
+                # loader ever passes an attacker-controlled string,
+                # it will show up here verbatim.
+                captured_paths.append(str(path))
+                return SENTINEL
+
+            fake = types.ModuleType("spacy")
+            fake.load = _fake_load
+            monkeypatch.setitem(sys.modules, "spacy", fake)
+
+            nlp = _load_spacy_model(bad_lang)
+            # Contract 1: no crash.
+            assert nlp is SENTINEL, (
+                f"Loader returned unexpected object for adversarial "
+                f"lang={bad_lang!r}: {nlp!r}"
+            )
+
+            # Contract 2: exactly one spacy.load call (direct xx
+            # fallback, no primary attempt). If the loader had tried
+            # a primary first with the malicious string, we'd see
+            # TWO calls here — one attempted-primary, one xx.
+            assert len(captured_paths) == 1, (
+                f"Adversarial lang={bad_lang!r} triggered "
+                f"{len(captured_paths)} spacy.load calls; expected "
+                f"exactly 1 (direct xx fallback). Observed paths: "
+                f"{captured_paths!r}. A >1 count means the loader "
+                f"attempted to compose a primary path with the "
+                f"malicious string — that's a regression."
+            )
+            composed = captured_paths[0]
+
+            # Contract 3: path is rooted under the patched EFS root.
+            # An absolute-path lang code ("/absolute/path") would
+            # otherwise let ``os.path.join`` discard the EFS root
+            # prefix (POSIX os.path.join semantics: a later absolute
+            # component replaces earlier components).
+            assert composed.startswith(str(tmp_path)), (
+                f"Composed path for adversarial lang={bad_lang!r} "
+                f"escaped the EFS root sandbox: "
+                f"{composed!r} does NOT start with "
+                f"{str(tmp_path)!r}. This is the M04 critical "
+                f"boundary — any regression that lets attacker "
+                f"input into the path would surface here."
+            )
+
+            # Contract 4: no ``..`` component survives. ``..`` in
+            # the lang code would let a relative-path escape past
+            # the root (../../etc/passwd style attack). If the
+            # suffix-map filter ever loses its ``None`` return for
+            # path-like codes, this assertion catches the leak.
+            assert ".." not in composed, (
+                f"Composed path contains '..' traversal segment "
+                f"for adversarial lang={bad_lang!r}: {composed!r}. "
+                f"Suffix-map lookup regression — raw lang string "
+                f"is reaching path composition."
+            )
+
+            # Contract 5: the fallback routing landed on xx, not
+            # on the malicious string.
+            expected = os.path.join(str(tmp_path), "xx_ent_wiki_sm")
+            assert composed == expected, (
+                f"Adversarial lang={bad_lang!r} did not route to "
+                f"xx_ent_wiki_sm fallback under EFS root: "
+                f"expected {expected!r}, got {composed!r}"
+            )
+            assert composed.endswith("xx_ent_wiki_sm"), (
+                f"Adversarial lang={bad_lang!r} composed path "
+                f"does not end in xx fallback model name: "
+                f"{composed!r}"
+            )
+
     def test_thread_safety_single_underlying_load(self, monkeypatch):
         """Cycle 1 T01 — strengthened.
 

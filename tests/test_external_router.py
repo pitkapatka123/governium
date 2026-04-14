@@ -1366,6 +1366,150 @@ class TestScrubPiiFailClosed:
         assert result != original
         assert result == "[PII_SCRUB_FAILED]"
 
+    def test_scrub_pii_never_returns_raw_text_under_mid_scrub_exceptions(
+        self, monkeypatch,
+    ):
+        """Cycle 1 Stage 3 M08 — the ``_scrub_pii`` fail-closed boundary
+        must hold for exceptions raised ANYWHERE inside the function
+        body, not just at ``detect_pii``.
+
+        Why this test exists: the existing ``test_scrub_pii_returns_sentinel_on_exception``
+        only covers a crash at the very first call (``detect_pii``).
+        A mutation like ``except Exception: return text`` inserted
+        INSIDE the function body (e.g. by a careless "fix" to bubble
+        up more context) would pass that test because detect_pii is
+        the only mocked crash point and the test asserts the sentinel
+        is returned — which a raw-text return would fail, BUT the
+        subtler regression is the converse: a mutation that catches
+        a DIFFERENT internal crash (e.g. in pseudonymize or inside
+        _load_spacy_model) and returns text would slip through.
+
+        This test pins the invariant: under THREE distinct internal
+        crash points, the sentinel must come back and the raw text
+        canary must NEVER appear in the return value. The canary
+        string is unique enough ("SECRET_CANARY_STRING_12345") that
+        any substring match on the output is a genuine leak signal,
+        not a coincidence.
+
+        Three crash-point variants:
+          (a) ``pii_module.detect_pii`` raises  → catches a crash in
+              the regex/spaCy entity-detection pipeline.
+          (b) ``pii_module.pseudonymize`` raises → catches a crash in
+              the UUID-substitution step that runs AFTER entities are
+              collected.
+          (c) ``pii_module._load_spacy_model`` raises PiiScrubFailed
+              via the LLM name-extraction spaCy sub-call path. This
+              catches a crash on the fail-closed EFS-chain-exhausted
+              boundary.
+
+        Catches mutations like: ``except: return text``,
+        ``except: return original``, ``except: return raw_text``,
+        or any surrounding handler that lets the input text through
+        on ANY exception along the scrub chain.
+        """
+        from contract_agent.data.external.router import (
+            _scrub_pii,
+            _PII_SCRUB_FAILED_SENTINEL,
+        )
+        from contract_agent.data.external import router as router_mod
+        from contract_agent.data import pii as pii_module
+
+        # The canary is embedded verbatim in the input. If ANY
+        # mutation lets raw text through on any exception path,
+        # a substring search on the return value will find it.
+        CANARY = "SECRET_CANARY_STRING_12345"
+        raw_text = (
+            f"Please review case file {CANARY} for tomorrow's hearing."
+        )
+
+        # --- Variant (a): detect_pii raises mid-scrub ---
+        def _raise_in_detect(text, lang="en"):
+            raise RuntimeError("simulated mid-NER crash in detect_pii")
+
+        monkeypatch.setattr(pii_module, "detect_pii", _raise_in_detect)
+        # Bypass the LLM name-extraction so the crash path is
+        # deterministic (no Bedrock call in tests).
+        monkeypatch.setattr(
+            router_mod, "_extract_names_via_llm",
+            lambda text, lang: [],
+        )
+
+        result_a = _scrub_pii(raw_text, lang="en")
+        assert result_a == _PII_SCRUB_FAILED_SENTINEL, (
+            f"Variant (a) detect_pii crash: expected sentinel, got "
+            f"{result_a!r}. A mutation like ``except: return text`` "
+            f"would fail this check."
+        )
+        assert CANARY not in result_a, (
+            f"Variant (a) detect_pii crash: raw-text canary "
+            f"{CANARY!r} leaked into return value {result_a!r}. "
+            f"This is a DEC-020 fail-closed violation — the raw "
+            f"input must NEVER survive a scrub exception."
+        )
+
+        # --- Variant (b): pseudonymize raises mid-scrub ---
+        # Reset detect_pii to succeed with an empty entity list
+        # so the flow reaches pseudonymize before crashing.
+        monkeypatch.setattr(
+            pii_module, "detect_pii", lambda text, lang="en": [],
+        )
+
+        def _raise_in_pseudonymize(text, entities):
+            raise RuntimeError(
+                "simulated mid-scrub crash in pseudonymize"
+            )
+
+        monkeypatch.setattr(
+            pii_module, "pseudonymize", _raise_in_pseudonymize,
+        )
+
+        result_b = _scrub_pii(raw_text, lang="en")
+        assert result_b == _PII_SCRUB_FAILED_SENTINEL, (
+            f"Variant (b) pseudonymize crash: expected sentinel, "
+            f"got {result_b!r}. A mutation like ``except: return "
+            f"scrubbed_or_text`` would fail this check."
+        )
+        assert CANARY not in result_b, (
+            f"Variant (b) pseudonymize crash: raw-text canary "
+            f"{CANARY!r} leaked into return value {result_b!r}. "
+            f"The pseudonymize step failing must NOT cause raw "
+            f"input to survive."
+        )
+
+        # --- Variant (c): _load_spacy_model raises PiiScrubFailed ---
+        # This exercises the fail-closed branch distinct from the
+        # generic Exception branch. The BG path uses the dual-path
+        # detector which explicitly raises PiiScrubFailed when both
+        # Sonnet and spaCy fail. For the single-detector path (EN),
+        # spacy.load raises PiiScrubFailed via the EFS chain. Force
+        # detect_pii to raise PiiScrubFailed directly to exercise
+        # the dedicated except branch.
+        def _raise_pii_scrub_failed(text, lang="en"):
+            raise pii_module.PiiScrubFailed(
+                "simulated EFS chain exhausted"
+            )
+
+        monkeypatch.setattr(
+            pii_module, "detect_pii", _raise_pii_scrub_failed,
+        )
+        # Restore pseudonymize — the crash is before it.
+        monkeypatch.setattr(
+            pii_module, "pseudonymize",
+            lambda text, entities: (text, []),
+        )
+
+        result_c = _scrub_pii(raw_text, lang="en")
+        assert result_c == _PII_SCRUB_FAILED_SENTINEL, (
+            f"Variant (c) PiiScrubFailed: expected sentinel, got "
+            f"{result_c!r}. The dedicated PiiScrubFailed except "
+            f"branch must NOT return raw text."
+        )
+        assert CANARY not in result_c, (
+            f"Variant (c) PiiScrubFailed: raw-text canary "
+            f"{CANARY!r} leaked into return value {result_c!r}. "
+            f"The fail-closed boundary is broken."
+        )
+
     def test_search_external_aborts_on_en_scrub_failure(
         self, monkeypatch, cache, budget,
     ):
@@ -1981,33 +2125,67 @@ class TestBulgarianDualPath:
         assert result == router_mod._PII_SCRUB_FAILED_SENTINEL
 
     def test_bg_dual_path_detectors_run_in_parallel(self, monkeypatch):
-        """Cycle 1 F06 — the two detectors (Sonnet + spaCy) must run
-        concurrently, not serially. We stub each to sleep briefly and
-        record its start time; if parallel, both starts happen within
-        a tight window relative to each other. If the implementation
-        ever regresses to serial, the second detector would not start
-        until the first slept detector returned, pushing its start
-        far outside the overlap window."""
+        """Cycle 1 F06 + Stage 3 M07 — the two detectors (Sonnet +
+        spaCy) must run concurrently, not serially.
+
+        Flake-fix rationale (M07): the earlier form asserted a tight
+        50ms start-time gap between the two detectors, which is
+        prone to false failures under GitHub Actions CI contention
+        (ThreadPoolExecutor task dispatch can spike past 50ms on a
+        noisy runner). Replaced with a ``threading.Barrier(2)``
+        rendezvous that makes serialization detection deterministic
+        instead of timing-dependent:
+
+          - If the two detectors truly run in parallel, both reach
+            the barrier and release together; the sleep happens
+            concurrently; wall clock is ~SLEEP_SEC.
+          - If the implementation regresses to serial, the SECOND
+            detector never reaches the barrier (the first is busy
+            sleeping under serial dispatch, holding its thread
+            slot), the barrier times out, and the test fails
+            deterministically — no timing bound to tune.
+
+        Paired with a relaxed wall-clock upper bound (SLEEP_SEC *
+        1.8) as a secondary safety net: if the barrier somehow
+        passes but the code still ran serially, the wall-clock
+        bound catches the regression. Under true parallelism the
+        wall clock approaches SLEEP_SEC. Under serial execution
+        it would be ~2 * SLEEP_SEC. The 1.8x bound is loose enough
+        for CI jitter but tight enough to fail on serialization.
+        """
         import time
         import threading
 
         from contract_agent.data.external.router import _extract_names_via_llm
         from contract_agent.data.external import router as router_mod
-        from contract_agent.data import pii as pii_mod
 
-        start_times: dict = {}
-        started = threading.Event()
         SLEEP_SEC = 0.15
+        # Barrier(2) requires BOTH detectors to call .wait() before
+        # any of them proceeds. Under serial dispatch the second
+        # detector never reaches the barrier within the timeout,
+        # turning a timing test into a deterministic one.
+        rendezvous = threading.Barrier(2, timeout=2.0)
+        barrier_results: dict = {}
 
         def _fake_sonnet(text, lang):
-            start_times["sonnet"] = time.monotonic()
-            started.set()
+            # Rendezvous BEFORE the sleep so both detectors have
+            # to be concurrently in-flight to cross the barrier.
+            try:
+                rendezvous.wait()
+                barrier_results["sonnet"] = "passed"
+            except threading.BrokenBarrierError:
+                barrier_results["sonnet"] = "broken"
+                return [], True
             time.sleep(SLEEP_SEC)
             return [], True  # no names, successful
 
         def _fake_spacy(text, lang):
-            start_times["spacy"] = time.monotonic()
-            started.set()
+            try:
+                rendezvous.wait()
+                barrier_results["spacy"] = "passed"
+            except threading.BrokenBarrierError:
+                barrier_results["spacy"] = "broken"
+                return [], True
             time.sleep(SLEEP_SEC)
             return [], True
 
@@ -2022,20 +2200,34 @@ class TestBulgarianDualPath:
         _extract_names_via_llm("Иван Петров", lang="bg")
         wall_total = time.monotonic() - wall_start
 
-        # Both detectors started. Their start-time gap must be tight —
-        # 50 ms is generous for ThreadPoolExecutor task dispatch on any
-        # hardware. If the path went serial the gap would be ~SLEEP_SEC
-        # (150 ms) at minimum.
-        assert "sonnet" in start_times and "spacy" in start_times
-        gap = abs(start_times["sonnet"] - start_times["spacy"])
-        assert gap < 0.05, (
-            f"BG dual-path detectors must start within 50ms of each "
-            f"other (parallel execution). Observed gap={gap:.3f}s — "
-            f"likely regressed to serial dispatch."
+        # Primary assertion (deterministic): both detectors crossed
+        # the barrier, meaning they were both in-flight at the same
+        # moment. A serial implementation would have one detector
+        # waiting at the barrier indefinitely (until the 2s timeout)
+        # because the other never gets scheduled concurrently —
+        # BrokenBarrierError would fire on both sides and this
+        # assertion would catch it.
+        assert barrier_results.get("sonnet") == "passed", (
+            f"BG dual-path Sonnet detector failed to rendezvous "
+            f"with spaCy at the barrier (observed "
+            f"{barrier_results.get('sonnet')!r}). This is a "
+            f"deterministic parallelism check — a broken barrier "
+            f"means the executor ran the two detectors serially."
         )
-        # Wall-clock of the whole call should be ~SLEEP_SEC, not
-        # ~2 * SLEEP_SEC, confirming real parallelism. Give some slack
-        # for thread startup + Python overhead.
+        assert barrier_results.get("spacy") == "passed", (
+            f"BG dual-path spaCy detector failed to rendezvous "
+            f"with Sonnet at the barrier (observed "
+            f"{barrier_results.get('spacy')!r}). Serial dispatch "
+            f"would cause this."
+        )
+
+        # Secondary assertion (safety net): wall clock confirms
+        # real parallelism. SLEEP_SEC * 1.8 is loose enough for
+        # CI jitter (previously 1.8x was already in place, keep it
+        # as the robust upper bound; don't tighten further).
+        # Under true parallelism wall ~= SLEEP_SEC + barrier +
+        # overhead, well under 1.8x. Under serial it would be
+        # ~= 2 * SLEEP_SEC + overhead, exceeding the bound.
         assert wall_total < SLEEP_SEC * 1.8, (
             f"BG dual-path wall clock {wall_total:.3f}s exceeds parallel "
             f"upper bound {SLEEP_SEC * 1.8:.3f}s — likely serial."

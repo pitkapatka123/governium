@@ -799,3 +799,114 @@ class TestUnknownLanguagePiiScrubAdversarial:
             "Unknown-lang scrub unexpectedly fail-closed despite "
             "a healthy xx_ent_wiki_sm fallback."
         )
+
+    def test_path_traversal_lang_code_does_not_crash_or_leak(
+        self, monkeypatch,
+    ):
+        """Cycle 1 Stage 3 M04 — adversarial path-like lang code at
+        the external-search surface.
+
+        If an attacker controlled the ``lang`` argument to
+        ``_scrub_pii`` (via a future code path that forwards JWT
+        claims or request metadata into the scrubber), a path-like
+        string such as ``"../../../etc/passwd"`` must:
+
+          1. NOT crash the scrubber (no DoS on the external-search
+             surface; no unhandled exception leak to the agent).
+          2. NOT leak the raw input (no fail-open; PII-like content
+             in the text must still be pseudonymized by the regex
+             backstop OR the call must fail-closed via the
+             sentinel).
+          3. NOT cause spaCy to load a path outside the EFS root
+             (tested in ``test_pii.py::test_path_traversal_lang_code_falls_back_to_xx``
+             at the loader layer; this test exercises the same
+             contract one layer up, at the scrubber boundary).
+
+        The scrubber's contract per DEC-020 is fail-closed: either
+        the text comes back scrubbed (via xx fallback), or the
+        sentinel is returned. Raw input MUST never survive
+        unchanged, and the call MUST never raise out to the agent.
+        """
+        import sys
+        import types
+        from contract_agent.data.external import router as router_mod
+
+        # Fake spacy with a no-op xx pipeline so the xx fallback
+        # succeeds and the success path is exercised.
+        class _FakeDoc:
+            ents = ()
+
+        class _FakeNlp:
+            def __call__(self, text):
+                return _FakeDoc()
+
+        captured_paths: list = []
+
+        def _fake_load(path):
+            captured_paths.append(str(path))
+            # Critical: the composed path for any path-like lang
+            # must route to xx_ent_wiki_sm, never to a path
+            # derived from the malicious lang string.
+            assert str(path).endswith("xx_ent_wiki_sm"), (
+                f"Adversarial lang routing escaped the suffix-map "
+                f"filter: spacy.load was called with {path!r}, "
+                f"which does not end in xx_ent_wiki_sm. This is "
+                f"an M04 regression — the malicious lang string "
+                f"is reaching path composition."
+            )
+            assert ".." not in str(path), (
+                f"Adversarial lang routing produced a path with "
+                f"'..' traversal: {path!r}. Suffix-map filter "
+                f"regression."
+            )
+            return _FakeNlp()
+
+        fake_spacy = types.ModuleType("spacy")
+        fake_spacy.load = _fake_load
+        monkeypatch.setitem(sys.modules, "spacy", fake_spacy)
+
+        # Bypass the LLM name-extraction pass so no Bedrock call
+        # is attempted in the test env.
+        monkeypatch.setattr(
+            router_mod, "_extract_names_via_llm",
+            lambda text, lang: [],
+        )
+
+        # Payload carries regex-detectable PII (email) so we can
+        # assert fail-open did NOT occur even on the adversarial
+        # lang route.
+        raw = "Contact alice@example.com about the case."
+        adversarial = "../../../etc/passwd"
+
+        # Contract 1: no crash. If the scrubber raised, the test
+        # would fail here with the original exception.
+        scrubbed = router_mod._scrub_pii(raw, lang=adversarial)
+
+        # Contract 2a: not fail-open — raw input must NOT survive
+        # unchanged. Either the regex scrubbed the email, or the
+        # scrubber returned the sentinel. Raw text through = fail.
+        assert scrubbed != raw, (
+            f"Adversarial lang={adversarial!r} caused fail-open: "
+            f"scrubber returned raw text unchanged. This is a "
+            f"DEC-020 regression."
+        )
+
+        # Contract 2b: the email must not survive (either scrubbed
+        # or replaced with the sentinel).
+        assert "alice@example.com" not in scrubbed, (
+            f"Email PII leaked through adversarial-lang scrub: "
+            f"{scrubbed!r}"
+        )
+
+        # Contract 3 (cross-check): spacy.load was reached and
+        # only received the expected xx path (the per-path
+        # assertion inside _fake_load fires on any regression).
+        # If it was reached, we should have at least one capture.
+        # If the suffix-map filter excluded the malicious string
+        # entirely (the expected behavior), spacy.load was called
+        # exactly ONCE for the xx fallback.
+        assert len(captured_paths) == 1, (
+            f"Expected exactly one spacy.load call (xx fallback) "
+            f"for adversarial lang={adversarial!r}; got "
+            f"{len(captured_paths)} calls: {captured_paths!r}"
+        )
