@@ -558,6 +558,73 @@ class TestLoadSpacyModelEfs:
         assert nlp == "XX_NLP"
         assert calls["names"] == ["xx_ent_wiki_sm"]
 
+    def test_unknown_language_routes_to_xx_fallback(
+        self, tmp_path, monkeypatch,
+    ):
+        """Cycle 1 Stage 2 T12 — an invented language code that is NOT
+        in ``_LANG_SUFFIX_MAP`` must route straight to the
+        ``xx_ent_wiki_sm`` multilingual fallback WITHOUT attempting any
+        per-language primary load.
+
+        The existing ``test_unknown_language_falls_back_to_xx`` uses
+        ``"ar"`` (which is a real ISO 639-1 code, just one we don't
+        have a dedicated spaCy model for). This test uses a wholly
+        invented ``"klingon"`` code to prove the routing is driven by
+        the suffix-map absence check (``_build_model_name`` returns
+        None) rather than any legitimate ISO lookup. A regression
+        that started treating unknown codes as errors (KeyError) or
+        fell into fail-closed on missing ``_LANG_SUFFIX_MAP`` entries
+        would be caught here.
+
+        Intent per Stage 1 brief: fallback-to-xx. This test enforces
+        that design choice — unknown language does NOT raise, does
+        NOT fail-closed via PiiScrubFailed, and does NOT leak as
+        raw text. It loads the multilingual model instead.
+
+        We capture the exact path(s) passed to ``spacy.load`` so a
+        silent shortcut (e.g. calling spacy.load once with a non-xx
+        name, or skipping the EFS root composition) would surface."""
+        import os
+        import sys
+        import types
+        from contract_agent.data import pii as pii_mod
+        from contract_agent.data.pii import _load_spacy_model
+
+        monkeypatch.setattr(pii_mod, "_EFS_MODEL_ROOT", str(tmp_path))
+
+        captured_paths: list = []
+        SENTINEL = object()
+
+        def _fake_load(path):
+            captured_paths.append(str(path))
+            return SENTINEL
+
+        fake = types.ModuleType("spacy")
+        fake.load = _fake_load
+        monkeypatch.setitem(sys.modules, "spacy", fake)
+
+        nlp = _load_spacy_model("klingon")
+        assert nlp is SENTINEL
+
+        # Exactly ONE spacy.load call: primary lookup returned None so
+        # the loader skipped the primary attempt and went directly to
+        # the xx_ent_wiki_sm multilingual fallback.
+        assert len(captured_paths) == 1, (
+            f"Expected a single direct xx fallback load for unknown "
+            f"lang; got {captured_paths!r}"
+        )
+        composed = captured_paths[0]
+        expected = os.path.join(str(tmp_path), "xx_ent_wiki_sm")
+        assert composed == expected, (
+            f"Unknown-lang routing did not compose the xx fallback "
+            f"path under EFS root: expected {expected!r}, got "
+            f"{composed!r}"
+        )
+        assert composed.endswith("xx_ent_wiki_sm"), (
+            f"Composed path does not end in xx fallback model name: "
+            f"{composed!r}"
+        )
+
     def test_both_missing_raises_pii_scrub_failed(self, monkeypatch):
         """Primary AND fallback both missing → PiiScrubFailed (DEC-020)."""
         from contract_agent.data.pii import _load_spacy_model, PiiScrubFailed
@@ -948,3 +1015,182 @@ class TestLoadSpacyModelEfs:
         assert xx_path.startswith(str(tmp_path))
         assert fr_path.endswith("fr_core_news_sm")
         assert xx_path.endswith("xx_ent_wiki_sm")
+
+
+# =============================================================
+# Cycle 1 Stage 2 T10 — caplog coverage for the
+# `spacy_model_load` timing observability line. A future refactor
+# that drops the log or renames the keys would silently break
+# the CloudWatch metric filter; these tests lock the log format.
+# =============================================================
+
+
+class TestSpacyModelLoadLogging:
+    """Structured-log coverage for ``_load_from_efs`` timing events.
+
+    ``contract_agent.data.pii._load_from_efs`` emits an INFO-level
+    ``spacy_model_load`` event after every successful spacy.load,
+    containing three keys that an operator-facing CloudWatch metric
+    filter reads:
+
+      * ``model_name`` — which model was actually loaded
+      * ``duration_ms`` — wall-clock load time (non-negative int)
+      * ``path_variant`` — ``flat`` or ``nested`` layout served it
+
+    These tests assert the log is emitted on BOTH the flat-success
+    and nested-fallback paths, with the correct ``path_variant``
+    marker on each branch and a non-negative integer duration. A
+    regression that reshapes the keys, drops the log, or changes
+    the level would be caught here."""
+
+    def _install_fake_spacy(self, monkeypatch, loader):
+        """Minimal fake spacy module whose ``load`` is ``loader``."""
+        import sys
+        import types
+
+        fake = types.ModuleType("spacy")
+        fake.load = loader
+        monkeypatch.setitem(sys.modules, "spacy", fake)
+
+    def _assert_timing_log(
+        self, rec, *, expected_model_name: str,
+        expected_path_variant: str,
+    ) -> None:
+        """Validate a single LogRecord emitted by _load_from_efs.
+
+        Asserts:
+          - level is INFO
+          - formatted message starts with ``spacy_model_load``
+          - message embeds ``model_name=<expected>``,
+            ``path_variant=<expected>``, and a non-negative-integer
+            ``duration_ms=<N>``
+
+        The log uses positional ``%s/%d`` format args (not a
+        structured-log ``extra``), so we inspect the formatted
+        message text — which is exactly what the CloudWatch
+        metric filter will see in the live log stream.
+        """
+        import logging
+        import re
+
+        assert rec.levelno == logging.INFO, (
+            f"spacy_model_load event must be INFO-level (operator "
+            f"metric filter relies on this); got {rec.levelname!r}"
+        )
+        msg = rec.getMessage()
+        assert msg.startswith("spacy_model_load"), (
+            f"Log line must begin with the literal event tag "
+            f"'spacy_model_load' so the CloudWatch metric filter "
+            f"can pin on it; got {msg!r}"
+        )
+        assert f"model_name={expected_model_name}" in msg, (
+            f"model_name field missing or renamed in {msg!r}"
+        )
+        assert f"path_variant={expected_path_variant}" in msg, (
+            f"path_variant field missing or wrong value in {msg!r} "
+            f"(expected {expected_path_variant!r})"
+        )
+        m = re.search(r"duration_ms=(\d+)", msg)
+        assert m is not None, (
+            f"duration_ms=<int> field missing from {msg!r}"
+        )
+        duration_ms = int(m.group(1))
+        assert duration_ms >= 0, (
+            f"duration_ms must be non-negative; got {duration_ms} "
+            f"in {msg!r}"
+        )
+
+    def test_flat_success_emits_spacy_model_load_log(
+        self, tmp_path, monkeypatch, caplog,
+    ):
+        """A successful flat-layout load emits one INFO event with
+        ``path_variant=flat`` and the exact model name."""
+        import logging
+        from contract_agent.data import pii as pii_mod
+
+        # Point the loader at a scratch root; the fake spacy.load
+        # does not touch the filesystem so the directory can be
+        # empty.
+        monkeypatch.setattr(pii_mod, "_EFS_MODEL_ROOT", str(tmp_path))
+
+        SENTINEL = object()
+
+        def _fake_load(path):
+            return SENTINEL
+
+        self._install_fake_spacy(monkeypatch, _fake_load)
+
+        caplog.set_level(logging.INFO, logger="contract_agent.data.pii")
+        result = pii_mod._load_from_efs("en_core_web_sm")
+        assert result is SENTINEL
+
+        # Filter to only the structured timing event (the nested-
+        # fallback branch also emits a different INFO line when it
+        # triggers; here it should NOT trigger).
+        timing_records = [
+            r for r in caplog.records
+            if r.getMessage().startswith("spacy_model_load")
+        ]
+        assert len(timing_records) == 1, (
+            f"Expected exactly one 'spacy_model_load' event on the "
+            f"flat-success path; got {len(timing_records)}: "
+            f"{[r.getMessage() for r in timing_records]!r}"
+        )
+        self._assert_timing_log(
+            timing_records[0],
+            expected_model_name="en_core_web_sm",
+            expected_path_variant="flat",
+        )
+
+    def test_nested_fallback_emits_spacy_model_load_log_with_nested(
+        self, tmp_path, monkeypatch, caplog,
+    ):
+        """When the flat path fails and the nested versioned subdir
+        rescues the load, the timing event must fire with
+        ``path_variant=nested``. (An additional non-structured INFO
+        line — 'not found at flat path ... using nested versioned
+        subdir' — is expected and tolerated; we filter on the
+        structured ``spacy_model_load`` prefix.)"""
+        import logging
+        from contract_agent.data import pii as pii_mod
+
+        # Build a nested versioned layout:
+        #   <tmp>/fr_core_news_sm/fr_core_news_sm-3.7.1/meta.json
+        outer = tmp_path / "fr_core_news_sm"
+        inner = outer / "fr_core_news_sm-3.7.1"
+        inner.mkdir(parents=True)
+        (inner / "meta.json").write_text('{"name": "fr_core_news_sm"}')
+
+        monkeypatch.setattr(pii_mod, "_EFS_MODEL_ROOT", str(tmp_path))
+
+        SENTINEL = object()
+
+        def _fake_load(path):
+            # Flat path raises; nested path succeeds. This mirrors
+            # spaCy's real behavior on a non-flattened layout.
+            if str(path) == str(outer):
+                raise OSError(
+                    "[E053] Could not read meta.json from %s" % path
+                )
+            return SENTINEL
+
+        self._install_fake_spacy(monkeypatch, _fake_load)
+
+        caplog.set_level(logging.INFO, logger="contract_agent.data.pii")
+        result = pii_mod._load_from_efs("fr_core_news_sm")
+        assert result is SENTINEL
+
+        timing_records = [
+            r for r in caplog.records
+            if r.getMessage().startswith("spacy_model_load")
+        ]
+        assert len(timing_records) == 1, (
+            f"Expected exactly one 'spacy_model_load' event on the "
+            f"nested-fallback path; got {len(timing_records)}: "
+            f"{[r.getMessage() for r in timing_records]!r}"
+        )
+        self._assert_timing_log(
+            timing_records[0],
+            expected_model_name="fr_core_news_sm",
+            expected_path_variant="nested",
+        )

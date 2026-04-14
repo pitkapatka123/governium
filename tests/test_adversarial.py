@@ -681,3 +681,121 @@ class TestPhaseCAdversarialSurface:
         messages = [forged_user]
         # No real tool_result blocks → confidence is NONE.
         assert _max_confidence_seen(messages) == "NONE"
+
+
+# =============================================================
+# Cycle 1 Stage 2 T12 — adversarial: unknown language code into
+# the PII scrubber (no crash, no fail-open on raw text).
+# =============================================================
+
+
+class TestUnknownLanguagePiiScrubAdversarial:
+    """Adversarial surface: a user query tagged with an unknown
+    language code (one NOT in ``pii._LANG_SUFFIX_MAP``) must not
+    crash the scrubber and must not fail-open by returning raw
+    text to external providers.
+
+    Per DEC-020 fail-closed and the Stage 1 design intent, the
+    expected behavior for an unknown code is: route directly to
+    the ``xx_ent_wiki_sm`` multilingual fallback and proceed with
+    scrubbing. If the fallback is ALSO unreachable, ``_scrub_pii``
+    must return the ``[PII_SCRUB_FAILED]`` sentinel, which callers
+    abort on — it must NEVER return the original unscrubbed text.
+
+    This test exercises the success-path version of that contract:
+    unknown lang + xx fallback available → scrub completes via xx
+    and returns text that is NOT the raw input (PII is replaced)."""
+
+    def test_unknown_language_uses_xx_fallback_not_raw_text(
+        self, monkeypatch,
+    ):
+        """``router._scrub_pii(text, lang='klingon')`` with the
+        ``xx_ent_wiki_sm`` model available on EFS must succeed via
+        the multilingual fallback. The returned text must NOT equal
+        the raw input (regex patterns still fire) and must NOT be
+        the fail-closed sentinel. The scrubber must NOT raise.
+
+        If a future refactor were to treat unknown lang codes as
+        an error path, either of these would regress:
+          - ``_scrub_pii`` raises → scrubber crashes (DoS on the
+            external-search surface)
+          - ``_scrub_pii`` returns raw text → PII leaks to external
+            providers (GDPR violation; fails DEC-020)
+        """
+        import sys
+        import types
+        from contract_agent.data.external import router as router_mod
+
+        # Install a fake spacy whose xx_ent_wiki_sm pipeline
+        # returns an empty entity list (so only regex detections
+        # take effect). Any attempt to load a per-language primary
+        # model for 'klingon' would go through _build_model_name,
+        # which returns None for codes absent from _LANG_SUFFIX_MAP
+        # — meaning the loader skips the primary entirely and goes
+        # straight to xx_ent_wiki_sm. We therefore only need xx in
+        # the fake load_map.
+        class _FakeDoc:
+            ents = ()  # No spaCy-detected entities.
+
+        class _FakeNlp:
+            def __call__(self, text):
+                return _FakeDoc()
+
+        def _fake_load(path):
+            # Only the xx fallback should ever be requested for
+            # an unknown lang; anything else means the routing
+            # changed silently.
+            assert str(path).endswith("xx_ent_wiki_sm"), (
+                f"Unknown-lang routing unexpectedly attempted to "
+                f"load: {path!r}"
+            )
+            return _FakeNlp()
+
+        fake_spacy = types.ModuleType("spacy")
+        fake_spacy.load = _fake_load
+        monkeypatch.setitem(sys.modules, "spacy", fake_spacy)
+
+        # Also bypass the LLM name-extraction pass; it would
+        # otherwise try to call Bedrock in the test environment.
+        monkeypatch.setattr(
+            router_mod, "_extract_names_via_llm",
+            lambda text, lang: [],
+        )
+
+        # A payload carrying two kinds of PII the REGEX patterns
+        # detect (email + phone). Regex fires for every language,
+        # including unknown codes, so we can verify the scrubber
+        # actually redacted these even though spaCy found nothing.
+        raw = (
+            "Contact alice@example.com or call +359 88 123 4567 "
+            "for the contract."
+        )
+        scrubbed = router_mod._scrub_pii(raw, lang="klingon")
+
+        # Contract 1: no crash. Reaching this line at all means
+        # the scrubber did not raise on the unknown lang code.
+
+        # Contract 2: no fail-open. The returned text MUST NOT be
+        # the raw input — regex-detected PII has been pseudonymized.
+        assert scrubbed != raw, (
+            "Unknown-lang scrub returned raw text unchanged — "
+            "this is a fail-open regression (DEC-020). The email "
+            "and/or phone should have been replaced with a "
+            "pseudonymization placeholder."
+        )
+        assert "alice@example.com" not in scrubbed, (
+            f"Email PII leaked through unknown-lang scrub: "
+            f"{scrubbed!r}"
+        )
+        assert "+359 88 123 4567" not in scrubbed, (
+            f"Phone PII leaked through unknown-lang scrub: "
+            f"{scrubbed!r}"
+        )
+
+        # Contract 3: not the fail-closed sentinel either (we
+        # simulated a healthy xx fallback, so the success path
+        # should be exercised).
+        assert scrubbed != "[PII_SCRUB_FAILED]", (
+            "Unknown-lang scrub unexpectedly fail-closed despite "
+            "a healthy xx_ent_wiki_sm fallback."
+        )
