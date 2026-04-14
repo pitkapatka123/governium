@@ -910,24 +910,36 @@ def _scrub_pii(text: str, lang: str = "en") -> str:
 
     Two-layer approach for ALL languages:
 
-    1. Deterministic regex + spaCy: ``pii.detect_pii(text, lang)``
-       runs regex patterns (phones, emails, UNIK, signatures) for
-       every language, plus spaCy NER for English (en_core_web_sm).
+    1. Deterministic regex + spaCy (DEC-063): ``pii.detect_pii(text, lang)``
+       runs regex patterns (phones, emails, UNIK, signatures) for every
+       language, plus spaCy NER backed by per-language models loaded from
+       EFS. The model chain is ``{lang}_core_{suffix}_sm`` (primary) with
+       ``xx_ent_wiki_sm`` (multilingual, ~170 languages) as fallback.
+       Bulgarian has no dedicated spaCy model, so it routes directly to
+       ``xx_ent_wiki_sm`` and relies on the Sonnet pass below for name
+       detection (DEC-059 dual-path merge).
 
-    2. LLM-based name extraction: ``_extract_names_via_llm(text, lang)``
-       runs a focused Bedrock Sonnet call for personal name detection
-       in any language/script. Sonnet catches names that spaCy misses
-       (transliterated names, unusual formats, non-Latin scripts).
+    2. LLM-based name extraction (DEC-059): ``_extract_names_via_llm(text,
+       lang)`` runs a focused Bedrock Sonnet call for personal name
+       detection in any language/script. Sonnet catches names that the
+       local spaCy model misses — transliterated Cyrillic / Arabic
+       names, unusual formats, CJK scripts, and names in languages
+       whose spaCy model is only the ``xx`` fallback (like Bulgarian).
 
-    DEC-059 (expanded): originally BG-only LLM name extraction, now
-    fires for ALL languages including English. The Sonnet call catches
-    names that en_core_web_sm misses (e.g. transliterated Cyrillic
-    names in English text, Arabic names in Latin transliteration).
-    The regex patterns remain the deterministic backstop regardless.
+    Originally DEC-059 was BG-only; it was expanded in S07 to fire for
+    ALL languages, and in Cycle 1 (DEC-063) the spaCy layer was moved
+    from a single baked-in ``en_core_web_sm`` to per-language EFS
+    models with ``xx_ent_wiki_sm`` fallback. The regex patterns remain
+    the deterministic backstop regardless of which language or model
+    chain is active.
 
     On ANY exception, returns ``"[PII_SCRUB_FAILED]"`` -- never the
     original unscrubbed text. This is a security boundary: returning
     the raw text on failure would leak PII to external providers.
+    Two distinct log events (``pii_scrub_efs_chain_exhausted`` vs
+    ``pii_scrub_pseudonymize_error``) differentiate systemic EFS
+    model-availability failures from one-shot transient errors so
+    CloudWatch alarms can target the right failure mode.
     """
     try:
         # Step 1: regex-based detection (phones, emails, UNIK, signatures)

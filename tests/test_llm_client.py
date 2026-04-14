@@ -480,3 +480,309 @@ class TestProviderParity:
                 messages=[{"role": "user", "content": "hi"}],
                 max_tokens=100,
             )
+
+
+# =============================================================
+# Bedrock timeout wiring (Cycle 2 — DEC-020 fail-closed determinism)
+# =============================================================
+
+
+class TestBedrockTimeoutWiring:
+    """Tests that invoke(timeout=N) actually reaches the Bedrock client.
+
+    Previously the Bedrock path silently ignored the timeout kwarg,
+    turning all documented deadlines (3s classifier, 5s name extraction,
+    8s translation, 60s Opus ingestion) into paper promises. These tests
+    lock down the Cycle 2 fix: a per-timeout cached client with
+    botocore.config.Config(read_timeout=N, connect_timeout=5.0,
+    retries={'max_attempts': 1}).
+    """
+
+    def _reset_bedrock_timeout_cache(self, monkeypatch):
+        """Force a fresh per-timeout client cache so each test starts
+        from a clean slate. The cache is a module-level dict so tests
+        must reset it explicitly."""
+        monkeypatch.setattr(llm_client, "_BEDROCK_TIMEOUT_CLIENTS", {})
+        monkeypatch.setattr(llm_client, "_BEDROCK_TIMEOUT_LOCKS", {})
+
+    def test_bedrock_timeout_forwards_to_botocore_config(self, monkeypatch):
+        """invoke(timeout=3.0) builds a boto3 client whose Config has
+        read_timeout=3.0. Contract: the caller's deadline budget must
+        reach the botocore layer, not be silently dropped."""
+        monkeypatch.setattr(config, "LLM_PROVIDER", "bedrock")
+        self._reset_bedrock_timeout_cache(monkeypatch)
+
+        captured_configs = []
+        fake_client = MagicMock()
+        fake_client.invoke_model.return_value = {
+            "body": _fake_streaming_body(_anthropic_format_response_dict())
+        }
+
+        def fake_boto3_client(service_name, region_name=None, config=None):
+            captured_configs.append(config)
+            return fake_client
+
+        import boto3
+        monkeypatch.setattr(boto3, "client", fake_boto3_client)
+
+        llm_client.invoke(
+            model="eu.anthropic.claude-opus-4-6-v1",
+            system="sys",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=100,
+            timeout=3.0,
+        )
+
+        assert len(captured_configs) == 1
+        cfg = captured_configs[0]
+        assert cfg.read_timeout == 3.0
+        assert cfg.connect_timeout == 5.0
+        # retries may appear as dict or botocore-normalised form; just
+        # verify max_attempts is 1 so adaptive retry is disabled.
+        assert cfg.retries["max_attempts"] == 1
+
+    def test_bedrock_different_timeouts_produce_different_clients(
+        self, monkeypatch
+    ):
+        """invoke(timeout=3) and invoke(timeout=60) must use different
+        cached clients so their read deadlines do not leak across
+        call sites. The classifier (3s) must not inherit the Opus (60s)
+        deadline on a second call."""
+        monkeypatch.setattr(config, "LLM_PROVIDER", "bedrock")
+        self._reset_bedrock_timeout_cache(monkeypatch)
+
+        build_count = [0]
+        clients_built = []
+
+        def fake_boto3_client(service_name, region_name=None, config=None):
+            build_count[0] += 1
+            c = MagicMock()
+            c.invoke_model.return_value = {
+                "body": _fake_streaming_body(_anthropic_format_response_dict())
+            }
+            c._config_read_timeout = config.read_timeout
+            clients_built.append(c)
+            return c
+
+        import boto3
+        monkeypatch.setattr(boto3, "client", fake_boto3_client)
+
+        llm_client.invoke(
+            model="eu.anthropic.claude-opus-4-6-v1",
+            system="sys",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=100,
+            timeout=3.0,
+        )
+        llm_client.invoke(
+            model="eu.anthropic.claude-opus-4-6-v1",
+            system="sys",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=100,
+            timeout=60.0,
+        )
+
+        assert build_count[0] == 2
+        assert clients_built[0]._config_read_timeout == 3.0
+        assert clients_built[1]._config_read_timeout == 60.0
+
+    def test_bedrock_same_timeout_reuses_cached_client(self, monkeypatch):
+        """Second invoke(timeout=3) must reuse the first cached client —
+        no second boto3.client() call. Contract: warm-container
+        performance is not regressed by the timeout wiring."""
+        monkeypatch.setattr(config, "LLM_PROVIDER", "bedrock")
+        self._reset_bedrock_timeout_cache(monkeypatch)
+
+        build_count = [0]
+
+        def fake_boto3_client(service_name, region_name=None, config=None):
+            build_count[0] += 1
+            c = MagicMock()
+            c.invoke_model.return_value = {
+                "body": _fake_streaming_body(_anthropic_format_response_dict())
+            }
+            return c
+
+        import boto3
+        monkeypatch.setattr(boto3, "client", fake_boto3_client)
+
+        for _ in range(3):
+            llm_client.invoke(
+                model="eu.anthropic.claude-opus-4-6-v1",
+                system="sys",
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=100,
+                timeout=5.0,
+            )
+
+        assert build_count[0] == 1
+
+    def test_bedrock_no_timeout_uses_legacy_shared_client(self, monkeypatch):
+        """invoke() without a timeout must NOT touch the per-timeout
+        cache. It uses config.get_bedrock_client() so backward
+        compatibility with existing call sites is preserved."""
+        monkeypatch.setattr(config, "LLM_PROVIDER", "bedrock")
+        self._reset_bedrock_timeout_cache(monkeypatch)
+
+        legacy_client = MagicMock()
+        legacy_client.invoke_model.return_value = {
+            "body": _fake_streaming_body(_anthropic_format_response_dict())
+        }
+        monkeypatch.setattr(
+            config, "get_bedrock_client", lambda: legacy_client
+        )
+
+        llm_client.invoke(
+            model="eu.anthropic.claude-opus-4-6-v1",
+            system="sys",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=100,
+        )
+
+        legacy_client.invoke_model.assert_called_once()
+        # Per-timeout cache untouched
+        assert llm_client._BEDROCK_TIMEOUT_CLIENTS == {}
+
+    def test_bedrock_read_timeout_propagates_to_caller(self, monkeypatch):
+        """A ReadTimeoutError raised by the Bedrock client propagates
+        out of invoke() unchanged. Contract (DEC-020): fail closed —
+        the caller (router / classifier / Opus ingestion) decides whether
+        to return a safe default, not the wrapper."""
+        monkeypatch.setattr(config, "LLM_PROVIDER", "bedrock")
+        self._reset_bedrock_timeout_cache(monkeypatch)
+
+        from botocore.exceptions import ReadTimeoutError
+
+        fake_client = MagicMock()
+        fake_client.invoke_model.side_effect = ReadTimeoutError(
+            endpoint_url="https://bedrock-runtime.eu-central-1.amazonaws.com"
+        )
+
+        def fake_boto3_client(service_name, region_name=None, config=None):
+            return fake_client
+
+        import boto3
+        monkeypatch.setattr(boto3, "client", fake_boto3_client)
+
+        with pytest.raises(ReadTimeoutError):
+            llm_client.invoke(
+                model="eu.anthropic.claude-opus-4-6-v1",
+                system="sys",
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=100,
+                timeout=3.0,
+            )
+
+    def test_bedrock_connect_timeout_always_5_seconds(self, monkeypatch):
+        """connect_timeout is always 5.0, regardless of read_timeout.
+        Contract: the Bedrock endpoint should be reachable within 5s;
+        anything longer is a network-level issue worth failing fast on."""
+        monkeypatch.setattr(config, "LLM_PROVIDER", "bedrock")
+        self._reset_bedrock_timeout_cache(monkeypatch)
+
+        captured_configs = []
+
+        def fake_boto3_client(service_name, region_name=None, config=None):
+            captured_configs.append(config)
+            c = MagicMock()
+            c.invoke_model.return_value = {
+                "body": _fake_streaming_body(_anthropic_format_response_dict())
+            }
+            return c
+
+        import boto3
+        monkeypatch.setattr(boto3, "client", fake_boto3_client)
+
+        for t in (3.0, 8.0, 60.0):
+            llm_client.invoke(
+                model="eu.anthropic.claude-opus-4-6-v1",
+                system="sys",
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=100,
+                timeout=t,
+            )
+
+        assert len(captured_configs) == 3
+        for cfg in captured_configs:
+            assert cfg.connect_timeout == 5.0
+
+    def test_bedrock_retries_disabled_for_deterministic_timeout(
+        self, monkeypatch
+    ):
+        """retries.max_attempts must be 1 so a 5-second timeout is a
+        hard bound on wall clock. Contract (DEC-020): botocore's default
+        adaptive retry can turn a 5s timeout into 15-25s of wall clock,
+        silently violating caller deadlines."""
+        monkeypatch.setattr(config, "LLM_PROVIDER", "bedrock")
+        self._reset_bedrock_timeout_cache(monkeypatch)
+
+        captured_configs = []
+
+        def fake_boto3_client(service_name, region_name=None, config=None):
+            captured_configs.append(config)
+            c = MagicMock()
+            c.invoke_model.return_value = {
+                "body": _fake_streaming_body(_anthropic_format_response_dict())
+            }
+            return c
+
+        import boto3
+        monkeypatch.setattr(boto3, "client", fake_boto3_client)
+
+        llm_client.invoke(
+            model="eu.anthropic.claude-opus-4-6-v1",
+            system="sys",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=100,
+            timeout=8.0,
+        )
+
+        assert captured_configs[0].retries["max_attempts"] == 1
+
+    def test_anthropic_and_bedrock_both_honor_timeout_kwarg(
+        self, monkeypatch
+    ):
+        """Parity: invoke(timeout=N) reaches the underlying SDK on BOTH
+        providers. The Anthropic SDK path was always honoring it; the
+        Bedrock path now also does (Cycle 2 fix)."""
+        # Anthropic branch
+        monkeypatch.setattr(config, "LLM_PROVIDER", "anthropic")
+        fake_response = MagicMock()
+        fake_response.model_dump.return_value = _anthropic_format_response_dict()
+        fake_anth = MagicMock()
+        fake_anth.messages.create.return_value = fake_response
+        monkeypatch.setattr(config, "get_anthropic_client", lambda: fake_anth)
+
+        llm_client.invoke(
+            model="claude-opus-4-6",
+            system="sys",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=100,
+            timeout=7.5,
+        )
+        assert fake_anth.messages.create.call_args.kwargs["timeout"] == 7.5
+
+        # Bedrock branch
+        monkeypatch.setattr(config, "LLM_PROVIDER", "bedrock")
+        self._reset_bedrock_timeout_cache(monkeypatch)
+        captured_configs = []
+
+        def fake_boto3_client(service_name, region_name=None, config=None):
+            captured_configs.append(config)
+            c = MagicMock()
+            c.invoke_model.return_value = {
+                "body": _fake_streaming_body(_anthropic_format_response_dict())
+            }
+            return c
+
+        import boto3
+        monkeypatch.setattr(boto3, "client", fake_boto3_client)
+
+        llm_client.invoke(
+            model="eu.anthropic.claude-opus-4-6-v1",
+            system="sys",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=100,
+            timeout=7.5,
+        )
+        assert captured_configs[0].read_timeout == 7.5

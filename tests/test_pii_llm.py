@@ -1085,3 +1085,244 @@ class TestLookupIndexCaching:
         assert hasattr(result, '_language_index')
         assert get_language_for_chunk(result, 1) == "ar"
         assert get_language_for_chunk(result, 99) == "en"
+
+
+# =============================================================
+# Opus input-size guard (Cycle 2)
+# =============================================================
+
+
+class TestOpusInputSizeGuard:
+    """Tests for the Cycle 2 input-size guard.
+
+    Before Cycle 2, a 200+ page document could be fed to Opus and blow
+    past the 200K context window — wasting $0.975 and 60 seconds per
+    guaranteed failure. The guard:
+
+      - Estimates tokens via len(text) / 4
+      - Soft cap 150K: split chunks into halves and recurse once
+      - Hard cap 180K: skip with structured log, fall back to regex-only
+      - Max recursion depth 1: one pass of halving is enough
+    """
+
+    def test_small_chunks_call_opus_once_no_split(self, monkeypatch):
+        """Chunks under the soft cap call Opus exactly once with no
+        splitting. Contract: the guard is transparent to typical
+        small/medium documents."""
+        from contract_agent.data import pii_llm
+
+        chunks = _sample_chunks(3)
+        call_count = [0]
+
+        def fake_invoke(**kwargs):
+            call_count[0] += 1
+            return _mock_invoke_response(_valid_opus_response_json(3))
+
+        monkeypatch.setattr(pii_llm.llm_client, "invoke", fake_invoke)
+
+        result = analyze_document_with_opus(chunks, "small.pdf", "tenant-a")
+
+        assert call_count[0] == 1
+        assert result.success is True
+        assert len(result.pii_entities) == 3
+
+    def test_oversized_chunks_split_into_halves_and_merge(self, monkeypatch):
+        """Chunks over the soft cap are split into halves; each half
+        triggers its own Opus call; results are merged into a single
+        DocumentAnalysisResult. Contract: the caller sees one merged
+        result even though Opus was called twice."""
+        from contract_agent.data import pii_llm
+
+        # Build chunks whose combined token estimate clearly exceeds
+        # the 150K soft cap (but below the 180K hard cap so we get the
+        # split path, not the skip path). 16 chunks of ~10K tokens each
+        # => ~160K tokens total.
+        big_text = "x" * 40_000  # ~10K tokens each
+        chunks = [{"text": big_text, "pages": [i]} for i in range(16)]
+
+        call_count = [0]
+        call_chunk_counts = []
+
+        def fake_invoke(**kwargs):
+            call_count[0] += 1
+            # Inspect the user message to see how many chunks this call received
+            user_msg = kwargs["messages"][0]["content"]
+            call_chunk_counts.append(user_msg.count("--- CHUNK "))
+            return _mock_invoke_response({
+                "pii_entities": [],
+                "sensitivity_per_chunk": [],
+                "document_type": "construction_contract",
+                "is_valid_document": True,
+                "languages_detected": [],
+                "validation_reasoning": "analyzed half",
+            })
+
+        monkeypatch.setattr(pii_llm.llm_client, "invoke", fake_invoke)
+
+        result = analyze_document_with_opus(chunks, "big.pdf", "tenant-a")
+
+        # Opus was called for each half
+        assert call_count[0] == 2
+        # Each call received approximately half the chunks (8 each)
+        assert sum(call_chunk_counts) == 16
+        # Successful merge
+        assert result.success is True
+
+    def test_hard_cap_exceeds_triggers_skip_with_log(self, monkeypatch, caplog):
+        """A chunk list above the hard cap is skipped entirely with
+        a structured opus_ingestion_skipped log event. Contract: the
+        caller sees success=False with error starting 'chunk_too_large'
+        so the regex-only fallback path in ingest.py kicks in."""
+        from contract_agent.data import pii_llm
+
+        # 100 chunks * 40_000 chars = 4M chars ~ 1M tokens >> hard cap
+        huge_text = "x" * 40_000
+        chunks = [{"text": huge_text, "pages": [i]} for i in range(100)]
+
+        call_count = [0]
+
+        def fake_invoke(**kwargs):
+            call_count[0] += 1
+            return _mock_invoke_response(_valid_opus_response_json(3))
+
+        monkeypatch.setattr(pii_llm.llm_client, "invoke", fake_invoke)
+
+        import logging
+        caplog.set_level(logging.WARNING)
+        result = analyze_document_with_opus(chunks, "huge.pdf", "tenant-a")
+
+        # Opus never called
+        assert call_count[0] == 0
+        # Fail-closed result
+        assert result.success is False
+        assert "chunk_too_large" in (result.error or "")
+        # Structured log event present
+        skipped_events = [
+            r for r in caplog.records
+            if getattr(r, "event", "") == "opus_ingestion_skipped"
+        ]
+        assert len(skipped_events) >= 1
+
+    def test_single_block_above_soft_cap_skipped(self, monkeypatch, caplog):
+        """A single chunk of ~500K tokens (no peers to split off against)
+        is skipped — splitting peers cannot help when one chunk alone
+        exceeds the cap. Contract: no infinite recursion, deterministic
+        skip with log."""
+        from contract_agent.data import pii_llm
+
+        # 1 chunk of ~200K tokens (800K chars)
+        chunks = [{"text": "y" * 800_000, "pages": [1]}]
+
+        call_count = [0]
+
+        def fake_invoke(**kwargs):
+            call_count[0] += 1
+            return _mock_invoke_response(_valid_opus_response_json(1))
+
+        monkeypatch.setattr(pii_llm.llm_client, "invoke", fake_invoke)
+
+        import logging
+        caplog.set_level(logging.WARNING)
+        result = analyze_document_with_opus(chunks, "single.pdf", "tenant-a")
+
+        assert call_count[0] == 0
+        assert result.success is False
+        assert "chunk_too_large" in (result.error or "")
+
+    def test_estimate_tokens_edge_cases(self):
+        """Token estimator handles empty string, whitespace, and
+        unicode-heavy text. Contract: the guard cannot divide-by-zero
+        on edge cases."""
+        from contract_agent.data.pii_llm import _estimate_tokens
+
+        assert _estimate_tokens("") == 0
+        assert _estimate_tokens("    ") == 1  # 4 chars / 4 = 1
+        assert _estimate_tokens("hello") == 1  # 5 chars / 4 = 1
+        # Unicode chars count as 1 each for len(); estimator does not
+        # care about script.
+        assert _estimate_tokens("абвгде") == 1  # 6 chars / 4 = 1
+
+    def test_chunk_index_offset_after_split(self, monkeypatch):
+        """When Opus is called on the second half of a split, its
+        returned chunk_index values (0, 1, ...) must be shifted back to
+        the global indexing (mid, mid+1, ...) so the merged result
+        references the correct chunks."""
+        from contract_agent.data import pii_llm
+
+        # 16 chunks triggering a split at mid=8
+        big_text = "x" * 40_000
+        chunks = [{"text": big_text, "pages": [i]} for i in range(16)]
+
+        call_num = [0]
+
+        def fake_invoke(**kwargs):
+            call_num[0] += 1
+            # Each half gets 8 chunks; Opus returns chunk_index 0..7
+            # for both halves. After offset adjustment the merged
+            # result should reference indices 0..15 globally.
+            return _mock_invoke_response({
+                "pii_entities": [
+                    {"text": "entity", "label": "PERSON",
+                     "chunk_index": 0, "start": 0, "end": 6},
+                    {"text": "entity", "label": "PERSON",
+                     "chunk_index": 7, "start": 0, "end": 6},
+                ],
+                "sensitivity_per_chunk": [
+                    {"chunk_index": 0, "level": "PUBLIC", "reasoning": "t"},
+                    {"chunk_index": 7, "level": "CONFIDENTIAL", "reasoning": "t"},
+                ],
+                "document_type": "construction_contract",
+                "is_valid_document": True,
+                "languages_detected": [],
+                "validation_reasoning": "half",
+            })
+
+        monkeypatch.setattr(pii_llm.llm_client, "invoke", fake_invoke)
+
+        result = analyze_document_with_opus(chunks, "split.pdf", "tenant-a")
+
+        # First half returned indices 0, 7 (kept as-is)
+        # Second half returned 0, 7 — shifted to 8, 15 by the offset
+        pii_indices = sorted(e["chunk_index"] for e in result.pii_entities)
+        assert pii_indices == [0, 7, 8, 15]
+        sens_indices = sorted(
+            s["chunk_index"] for s in result.sensitivity_per_chunk
+        )
+        assert sens_indices == [0, 7, 8, 15]
+
+    def test_split_partial_failure_still_merges(self, monkeypatch):
+        """If one half fails but the other succeeds, the merged result
+        reports success=True and includes what was analyzable.
+        Contract: partial analysis is still useful, don't throw it away."""
+        from contract_agent.data import pii_llm
+
+        big_text = "x" * 40_000
+        chunks = [{"text": big_text, "pages": [i]} for i in range(16)]
+
+        call_num = [0]
+
+        def fake_invoke(**kwargs):
+            call_num[0] += 1
+            if call_num[0] == 1:
+                # First half succeeds
+                return _mock_invoke_response({
+                    "pii_entities": [],
+                    "sensitivity_per_chunk": [
+                        {"chunk_index": 0, "level": "PUBLIC", "reasoning": "x"}
+                    ],
+                    "document_type": "construction_contract",
+                    "is_valid_document": True,
+                    "languages_detected": [],
+                    "validation_reasoning": "first",
+                })
+            # Second half raises (exception is caught by _invoke_opus_once)
+            raise RuntimeError("second-half failed")
+
+        monkeypatch.setattr(pii_llm.llm_client, "invoke", fake_invoke)
+
+        result = analyze_document_with_opus(chunks, "half.pdf", "tenant-a")
+
+        assert call_num[0] == 2
+        # Merged result succeeds because at least one half did
+        assert result.success is True
+        assert len(result.sensitivity_per_chunk) == 1

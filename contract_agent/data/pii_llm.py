@@ -61,8 +61,67 @@ VALID_PII_LABELS = frozenset({
 # truncation and silent fallback to default sensitivity levels.
 _MAX_OUTPUT_TOKENS = 8192
 
-# Timeout for large documents (seconds)
+# Timeout for large documents (seconds). Now wired through to botocore
+# via llm_client._invoke_bedrock (Cycle 2 — previously a paper promise).
 _INVOKE_TIMEOUT = 60.0
+
+# ============================================================
+# Opus input-size guard (Cycle 2)
+# ============================================================
+# Anthropic's claude-opus-4-6 has a 200K input context window. A 200+
+# page document chunked at ~1000 chars per chunk would blow past this,
+# costing $0.975 + 60 seconds for a guaranteed failure that only
+# surfaces as a timeout error.
+#
+# Approach: estimate tokens via len(text) / 4 — the ratio that holds
+# for most English + Latin-script text. Ingestion input is either
+# natively English or was translated to English upstream, so the
+# English ratio is the right one. Sum over all chunks plus the system
+# prompt length.
+#
+# _OPUS_INPUT_SOFT_CAP_TOKENS: above this, split the chunk list into
+# halves and recurse once. Each half is analyzed independently and
+# results are merged. 150K leaves ~50K headroom for the system prompt
+# plus the JSON completion.
+#
+# _OPUS_INPUT_HARD_CAP_TOKENS: refuse to call Opus above this even
+# after splitting. Defense against infinite recursion when a single
+# chunk list entry itself exceeds the cap — splitting its peers does
+# not help, so fall through to the skip-with-log path.
+#
+# Recursion depth is bounded at 1 level. One pass of halving is
+# sufficient for the common 200K-ish overflow case. Beyond that the
+# document is too extreme for the single-Opus-call intent of DEC-060.
+_OPUS_INPUT_SOFT_CAP_TOKENS = 150_000
+_OPUS_INPUT_HARD_CAP_TOKENS = 180_000
+_MAX_OPUS_SPLIT_DEPTH = 1
+
+
+def _estimate_tokens(text: str) -> int:
+    """Approximate token count via len(text) / 4.
+
+    This is the standard English + Latin-script ratio. Ingestion text
+    is either natively English or pre-translated to English, so the
+    English ratio applies. Empty strings return 0.
+    """
+    if not text:
+        return 0
+    return len(text) // 4
+
+
+def _estimate_chunks_tokens(chunks: list[dict]) -> int:
+    """Sum token estimates across all chunks plus the system prompt.
+
+    Each chunk's ``text`` field is summed via _estimate_tokens; the
+    system prompt is fixed and counted once. Chunk boundary markers
+    (``--- CHUNK N ---``, ``<document_content>``) add constant overhead
+    per chunk — roughly 10 tokens per chunk for the marker lines.
+    """
+    total = _estimate_tokens(_SYSTEM_PROMPT)
+    for chunk in chunks:
+        total += _estimate_tokens(chunk.get("text", ""))
+        total += 10  # marker overhead per chunk
+    return total
 
 _SYSTEM_PROMPT = """\
 You are a document intelligence system for a construction contract analysis platform.
@@ -290,6 +349,21 @@ def analyze_document_with_opus(
     result with ``success=False`` and safe defaults. The caller merges
     regex PII detections regardless of success (defense-in-depth).
 
+    Input-size guard (Cycle 2):
+        If the estimated token count exceeds
+        ``_OPUS_INPUT_SOFT_CAP_TOKENS`` (150K), the chunk list is split
+        into halves and each half is analyzed independently via a
+        recursive call; results are merged so the caller sees one
+        DocumentAnalysisResult. Recursion is bounded by
+        ``_MAX_OPUS_SPLIT_DEPTH`` (1 level) — one pass of halving is
+        enough for the common 200K-ish overflow case. When splitting
+        cannot reduce below the hard cap (single-block chunk of
+        extreme size, or already-halved chunks still too large), the
+        Opus call is skipped with a structured log event and the
+        caller falls back to regex-only PII via the DEC-060 merge
+        policy. The document is still ingested — sensitivity defaults
+        to INTERNAL per SENSITIVITY_DEFAULT.
+
     Args:
         chunks: List of chunk dicts with at least a ``text`` key.
         filename: Original filename for context.
@@ -304,6 +378,183 @@ def analyze_document_with_opus(
             validation_reasoning="Empty document — no chunks to analyze.",
         )
 
+    return _analyze_with_guard(
+        chunks, filename, tenant_id, depth=0, chunk_index_offset=0
+    )
+
+
+def _analyze_with_guard(
+    chunks: list[dict],
+    filename: str,
+    tenant_id: str,
+    depth: int,
+    chunk_index_offset: int,
+) -> DocumentAnalysisResult:
+    """Input-size-guarded Opus analysis.
+
+    Checks the estimated token count against the soft cap before
+    calling Opus. Recurses once (max depth 1) on oversized chunk lists
+    by halving them. Skips-with-log when splitting cannot help.
+
+    ``chunk_index_offset`` is the index offset for the current sub-list
+    relative to the original caller's chunk list. When recursing on
+    the second half, Opus sees chunk_index values starting at 0 but
+    the caller's merged result needs them shifted back to the global
+    indexing. This offset is added to every chunk_index in the parsed
+    result before returning.
+    """
+    estimated_tokens = _estimate_chunks_tokens(chunks)
+
+    # Hard cap: any chunk list this large cannot be safely sent to Opus
+    # even after splitting. A single block of text exceeding the cap
+    # cannot be split without breaking chunk semantics, so fall through
+    # to skip-with-log.
+    if estimated_tokens > _OPUS_INPUT_HARD_CAP_TOKENS:
+        return _skip_opus_too_large(
+            chunks, filename, tenant_id, estimated_tokens, depth,
+            reason="hard_cap_exceeded",
+        )
+
+    # Soft cap: above this, split into halves and recurse (one level).
+    # If we're already at max recursion depth, we cannot split further —
+    # skip with log.
+    if estimated_tokens > _OPUS_INPUT_SOFT_CAP_TOKENS:
+        if depth >= _MAX_OPUS_SPLIT_DEPTH or len(chunks) < 2:
+            return _skip_opus_too_large(
+                chunks, filename, tenant_id, estimated_tokens, depth,
+                reason="cannot_split_further",
+            )
+        mid = len(chunks) // 2
+        first_half = chunks[:mid]
+        second_half = chunks[mid:]
+        logger.info(
+            "DEC-060 Opus input-size guard: splitting tenant=%s file=%s "
+            "token_estimate=%d chunks=%d depth=%d",
+            tenant_id, filename, estimated_tokens, len(chunks), depth,
+        )
+        r1 = _analyze_with_guard(
+            first_half, filename, tenant_id,
+            depth=depth + 1, chunk_index_offset=chunk_index_offset,
+        )
+        r2 = _analyze_with_guard(
+            second_half, filename, tenant_id,
+            depth=depth + 1, chunk_index_offset=chunk_index_offset + mid,
+        )
+        return _merge_split_results(r1, r2)
+
+    # Under the soft cap — normal single-call path.
+    return _invoke_opus_once(
+        chunks, filename, tenant_id, chunk_index_offset=chunk_index_offset
+    )
+
+
+def _skip_opus_too_large(
+    chunks: list[dict],
+    filename: str,
+    tenant_id: str,
+    estimated_tokens: int,
+    depth: int,
+    reason: str,
+) -> DocumentAnalysisResult:
+    """Emit a structured skip log and return a fail-closed default.
+
+    Called when the input-size guard determines the chunk list cannot
+    safely be sent to Opus. The caller falls back to regex-only PII
+    via the DEC-060 merge policy; sensitivity defaults to INTERNAL
+    (SENSITIVITY_DEFAULT) per the existing safe-default pattern.
+
+    The log event name ``opus_ingestion_skipped`` is load-bearing for
+    CloudWatch metric filters — operators key alarms on this event
+    to monitor oversized-document rates across tenants.
+    """
+    # Note: we name the field ``source_filename`` (not ``filename``)
+    # because ``filename`` is a reserved LogRecord attribute (it holds
+    # the Python source file the log originated from). Using it in
+    # extra= raises KeyError. ``source_filename`` is unambiguous and
+    # still machine-parseable by CloudWatch metric filters.
+    logger.warning(
+        "DEC-060 Opus analysis skipped — chunk too large",
+        extra={
+            "event": "opus_ingestion_skipped",
+            "reason": reason,
+            "token_estimate": estimated_tokens,
+            "chunk_count": len(chunks),
+            "depth": depth,
+            "tenant_id": tenant_id,
+            "source_filename": filename,
+        },
+    )
+    return DocumentAnalysisResult(
+        success=False,
+        error=f"chunk_too_large: token_estimate={estimated_tokens} "
+              f"reason={reason}",
+    )
+
+
+def _merge_split_results(
+    r1: DocumentAnalysisResult,
+    r2: DocumentAnalysisResult,
+) -> DocumentAnalysisResult:
+    """Merge two DocumentAnalysisResults from a split Opus analysis.
+
+    Both halves were analyzed with chunk_index values already adjusted
+    to the global indexing by ``_invoke_opus_once`` using the
+    ``chunk_index_offset`` argument. This merge is a straightforward
+    concatenation of the list fields plus a success policy:
+
+      - success: True if either half succeeded. A partial analysis is
+        still useful — the caller merges what we got with regex PII.
+      - document_type: taken from r1 (first half is usually more
+        representative of the document's nature for construction
+        contracts). Could be improved by voting but not worth the
+        complexity given how rare split cases are.
+      - is_valid_document: True if either half is valid.
+      - validation_reasoning: concatenated with a separator.
+      - error: concatenated if both failed; otherwise None.
+    """
+    success = r1.success or r2.success
+    reasoning_parts = []
+    if r1.validation_reasoning:
+        reasoning_parts.append(r1.validation_reasoning)
+    if r2.validation_reasoning:
+        reasoning_parts.append(r2.validation_reasoning)
+    reasoning = " | ".join(reasoning_parts)[:500]
+
+    error = None
+    if not success:
+        parts = [e for e in (r1.error, r2.error) if e]
+        error = " | ".join(parts) if parts else "both halves failed"
+
+    return DocumentAnalysisResult(
+        pii_entities=list(r1.pii_entities) + list(r2.pii_entities),
+        sensitivity_per_chunk=(
+            list(r1.sensitivity_per_chunk)
+            + list(r2.sensitivity_per_chunk)
+        ),
+        document_type=r1.document_type if r1.success else r2.document_type,
+        is_valid_document=r1.is_valid_document or r2.is_valid_document,
+        languages_detected=(
+            list(r1.languages_detected) + list(r2.languages_detected)
+        ),
+        validation_reasoning=reasoning,
+        success=success,
+        error=error,
+    )
+
+
+def _invoke_opus_once(
+    chunks: list[dict],
+    filename: str,
+    tenant_id: str,
+    chunk_index_offset: int = 0,
+) -> DocumentAnalysisResult:
+    """Call Opus exactly once for the given chunk list.
+
+    Separated from ``analyze_document_with_opus`` so the input-size
+    guard can wrap it with split-and-recurse logic. ``chunk_index_offset``
+    is added to every chunk_index in the parsed result, so a recursive
+    caller analyzing chunks[mid:] gets global indexing back.
+    """
     model = llm_client.resolve_main_model()
     user_message = _build_user_message(chunks, filename)
 
@@ -347,6 +598,23 @@ def analyze_document_with_opus(
                     entity["end"] = chunk_len
                 if entity["end"] < entity["start"]:
                     entity["end"] = entity["start"]
+
+        # Apply chunk_index_offset so recursive-split callers see
+        # global indexing. When offset=0 (the normal single-call path)
+        # this is a no-op.
+        if chunk_index_offset:
+            for entity in result.pii_entities:
+                entity["chunk_index"] = (
+                    entity.get("chunk_index", 0) + chunk_index_offset
+                )
+            for entry in result.sensitivity_per_chunk:
+                entry["chunk_index"] = (
+                    entry.get("chunk_index", 0) + chunk_index_offset
+                )
+            for entry in result.languages_detected:
+                entry["chunk_index"] = (
+                    entry.get("chunk_index", 0) + chunk_index_offset
+                )
 
         logger.info(
             "DEC-060 Opus analysis complete for tenant=%s file=%s: "
