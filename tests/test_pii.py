@@ -638,41 +638,63 @@ class TestLoadSpacyModelEfs:
         assert "fr" not in _MODEL_CACHE  # evicted
 
     def test_thread_safety_single_underlying_load(self, monkeypatch):
-        """Concurrent _load_spacy_model("en") calls produce a bounded
-        number of real spacy.load() invocations. The LRU's double-
-        checked re-entry means threads that race the miss all try
-        to load, but only the first-to-publish wins and the rest
-        observe the published entry on the fast path thereafter.
+        """Cycle 1 T01 — strengthened.
 
-        We assert the weaker (and true) property: every thread
-        returns the SAME sentinel object, and the cache ends with
-        exactly one entry."""
+        Under a ``threading.Barrier(N)`` all N threads miss the cache
+        simultaneously. The per-language loading lock serializes the
+        slow path: the first thread performs the spacy.load() call,
+        publishes to the cache, and releases the lock; all other
+        threads, on acquiring the lock, re-check the cache and find
+        the published entry — they do NOT call spacy.load() again.
+
+        Strong assertion (upgrades from the prior "each thread got a
+        sentinel + cache has 1 entry" form): the underlying loader is
+        called exactly ONCE even when all callers race the miss. The
+        docstring for ``_load_spacy_model`` promises "exactly one
+        load in the common case"; this test verifies that promise
+        under the worst-case race condition."""
         import threading
         from contract_agent.data.pii import _load_spacy_model, _MODEL_CACHE
 
         # Use a shared sentinel so every load returns the same object.
         SENTINEL = object()
-        self._install_fake_spacy(monkeypatch, {
+        calls = self._install_fake_spacy(monkeypatch, {
             "en_core_web_sm": SENTINEL,
         })
 
-        results = []
-        lock = threading.Lock()
+        N = 8
+        barrier = threading.Barrier(N)
+        results: list = []
+        results_lock = threading.Lock()
 
         def worker():
+            # All threads arrive at the barrier and release
+            # simultaneously, maximising the probability that N > 1
+            # of them observe the initial cache miss on entry.
+            barrier.wait(timeout=5.0)
             nlp = _load_spacy_model("en")
-            with lock:
+            with results_lock:
                 results.append(nlp)
 
-        threads = [threading.Thread(target=worker) for _ in range(8)]
+        threads = [threading.Thread(target=worker) for _ in range(N)]
         for t in threads:
             t.start()
         for t in threads:
             t.join()
 
-        assert len(results) == 8
+        assert len(results) == N
         assert all(r is SENTINEL for r in results)
         assert list(_MODEL_CACHE.keys()) == ["en"]
+        # Strong property: the per-language loading lock guarantees
+        # exactly ONE underlying spacy.load() call even under a
+        # Barrier-forced race. If someone ever relaxes that lock
+        # (or regresses the double-checked publish), this count
+        # will jump to N and this test will catch it.
+        assert calls["load_count"] == 1, (
+            f"Expected exactly 1 spacy.load() call under Barrier race, "
+            f"got {calls['load_count']}. Per-language loading lock "
+            f"contract violated."
+        )
 
     def test_get_model_graceful_on_pii_scrub_failed(self, monkeypatch):
         """_get_model returns None (fail-open) when the EFS chain is
@@ -683,3 +705,92 @@ class TestLoadSpacyModelEfs:
 
         self._install_fake_spacy(monkeypatch, {})
         assert _get_model("fr") is None
+
+    def test_load_model_with_nested_versioned_subdir(
+        self, tmp_path, monkeypatch
+    ):
+        """Cycle 1 F01 — _load_from_efs must tolerate pip's nested
+        versioned model layout.
+
+        pip install spacy-model-wheel unpacks as
+        ``<root>/<model>/<model-version>/meta.json``. The infra
+        engineer's ``upload.sh`` is expected to flatten this, but
+        if that step ever drifts (a pip upgrade changes install
+        tree), the loader must fall back to globbing one level
+        deep for ``*/meta.json`` before raising OSError. This test
+        builds that nested layout in ``tmp_path`` and verifies
+        spaCy is invoked with the deeper directory."""
+        import os
+        import sys
+        import types
+        from contract_agent.data import pii as pii_mod
+
+        # Build fake EFS layout:
+        #   <tmp>/en_core_web_sm/en_core_web_sm-3.7.1/meta.json
+        #   <tmp>/en_core_web_sm/en_core_web_sm-3.7.1/config.cfg
+        outer = tmp_path / "en_core_web_sm"
+        inner = outer / "en_core_web_sm-3.7.1"
+        inner.mkdir(parents=True)
+        (inner / "meta.json").write_text('{"name": "en_core_web_sm"}')
+        (inner / "config.cfg").write_text("# minimal spaCy config")
+
+        # Point the loader at our fake root.
+        monkeypatch.setattr(pii_mod, "_EFS_MODEL_ROOT", str(tmp_path))
+
+        # Fake spacy where load(flat) raises E053 but load(nested) works.
+        load_paths: list = []
+        SENTINEL = object()
+
+        def _fake_load(path):
+            path_str = str(path)
+            load_paths.append(path_str)
+            # Flat path has no meta.json — simulate spaCy's OSError
+            if path_str == str(outer):
+                raise OSError(
+                    "[E053] Could not read meta.json from %s" % path_str
+                )
+            return SENTINEL
+
+        fake = types.ModuleType("spacy")
+        fake.load = _fake_load
+        monkeypatch.setitem(sys.modules, "spacy", fake)
+
+        # Call the low-level loader directly.
+        result = pii_mod._load_from_efs("en_core_web_sm")
+
+        assert result is SENTINEL
+        # Flat path tried first (errors), then nested path used.
+        assert len(load_paths) == 2
+        assert load_paths[0] == str(outer)
+        assert load_paths[1] == str(inner)
+
+    def test_load_model_both_flat_and_nested_missing_reraises(
+        self, tmp_path, monkeypatch
+    ):
+        """Cycle 1 F01 — fail-closed boundary preserved.
+
+        If neither the flat path NOR the nested glob yields a valid
+        model, ``_load_from_efs`` must re-raise the original OSError
+        so that ``_load_spacy_model`` converts it into PiiScrubFailed
+        (fail-closed per DEC-020). The defensive fallback must NEVER
+        silently succeed on a broken layout."""
+        import os
+        import sys
+        import types
+        from contract_agent.data import pii as pii_mod
+
+        # Fake EFS where the model directory exists but has NO content
+        outer = tmp_path / "en_core_web_sm"
+        outer.mkdir(parents=True)
+        monkeypatch.setattr(pii_mod, "_EFS_MODEL_ROOT", str(tmp_path))
+
+        def _fake_load(path):
+            raise OSError("[E053] Could not read meta.json from %s" % path)
+
+        fake = types.ModuleType("spacy")
+        fake.load = _fake_load
+        monkeypatch.setitem(sys.modules, "spacy", fake)
+
+        # No nested meta.json exists, so glob returns empty → re-raise.
+        with pytest.raises(OSError):
+            pii_mod._load_from_efs("en_core_web_sm")

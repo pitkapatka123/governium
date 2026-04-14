@@ -215,8 +215,14 @@ DEFAULT_TENANT_ID = "default"
 # Locally: ./vector_store directory in the project root.
 # WHY different: EFS is not available on dev machines. The local vector_store
 # directory mimics the same ChromaDB layout for development parity.
-EFS_MOUNT_PATH = os.environ.get(
-    "EFS_MOUNT_PATH",
+#
+# Env-var naming (Cycle 1 F03): infrastructure/governium-infra/modules/lambda
+# sets CHROMADB_PATH (plus SPACY_MODELS_PATH for pii.py). Backend reads the
+# exact same names so the infra contract is one-to-one. The Python symbol is
+# CHROMADB_PATH (no more EFS_MOUNT_PATH) so callers self-document what they
+# are pointing at.
+CHROMADB_PATH = os.environ.get(
+    "CHROMADB_PATH",
     "/mnt/efs/chromadb" if RUNTIME == "lambda" else "./vector_store"
 )
 

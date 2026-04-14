@@ -1859,3 +1859,64 @@ class TestBulgarianDualPath:
 
         result = router_mod._scrub_pii("Иван Петров", lang="bg")
         assert result == router_mod._PII_SCRUB_FAILED_SENTINEL
+
+    def test_bg_dual_path_detectors_run_in_parallel(self, monkeypatch):
+        """Cycle 1 F06 — the two detectors (Sonnet + spaCy) must run
+        concurrently, not serially. We stub each to sleep briefly and
+        record its start time; if parallel, both starts happen within
+        a tight window relative to each other. If the implementation
+        ever regresses to serial, the second detector would not start
+        until the first slept detector returned, pushing its start
+        far outside the overlap window."""
+        import time
+        import threading
+
+        from contract_agent.data.external.router import _extract_names_via_llm
+        from contract_agent.data.external import router as router_mod
+        from contract_agent.data import pii as pii_mod
+
+        start_times: dict = {}
+        started = threading.Event()
+        SLEEP_SEC = 0.15
+
+        def _fake_sonnet(text, lang):
+            start_times["sonnet"] = time.monotonic()
+            started.set()
+            time.sleep(SLEEP_SEC)
+            return [], True  # no names, successful
+
+        def _fake_spacy(text, lang):
+            start_times["spacy"] = time.monotonic()
+            started.set()
+            time.sleep(SLEEP_SEC)
+            return [], True
+
+        monkeypatch.setattr(
+            router_mod, "_run_sonnet_name_extraction", _fake_sonnet
+        )
+        monkeypatch.setattr(
+            router_mod, "_run_spacy_name_extraction", _fake_spacy
+        )
+
+        wall_start = time.monotonic()
+        _extract_names_via_llm("Иван Петров", lang="bg")
+        wall_total = time.monotonic() - wall_start
+
+        # Both detectors started. Their start-time gap must be tight —
+        # 50 ms is generous for ThreadPoolExecutor task dispatch on any
+        # hardware. If the path went serial the gap would be ~SLEEP_SEC
+        # (150 ms) at minimum.
+        assert "sonnet" in start_times and "spacy" in start_times
+        gap = abs(start_times["sonnet"] - start_times["spacy"])
+        assert gap < 0.05, (
+            f"BG dual-path detectors must start within 50ms of each "
+            f"other (parallel execution). Observed gap={gap:.3f}s — "
+            f"likely regressed to serial dispatch."
+        )
+        # Wall-clock of the whole call should be ~SLEEP_SEC, not
+        # ~2 * SLEEP_SEC, confirming real parallelism. Give some slack
+        # for thread startup + Python overhead.
+        assert wall_total < SLEEP_SEC * 1.8, (
+            f"BG dual-path wall clock {wall_total:.3f}s exceeds parallel "
+            f"upper bound {SLEEP_SEC * 1.8:.3f}s — likely serial."
+        )

@@ -9,7 +9,7 @@ import boto3
 
 from contract_agent.config import (
     RUNTIME, DYNAMODB_TABLE, S3_BUCKET, S3_BUCKET_OWNER, PII_TABLE,
-    EFS_MOUNT_PATH, AWS_REGION, S3_CLIENT_CONFIG, today_iso,
+    CHROMADB_PATH, AWS_REGION, S3_CLIENT_CONFIG, today_iso,
     AUDIT_HMAC_KEY_VERSION,
 )
 # NOTE: This import creates a dependency chain: handler → upload_validator → ingest.
@@ -381,7 +381,7 @@ def _erasure_delete_chromadb_chunks(tenant_id, subject_id):
     chunks_deleted = 0
     errors = []
     try:
-        chroma_client = _get_chromadb_client(EFS_MOUNT_PATH)
+        chroma_client = _get_chromadb_client(CHROMADB_PATH)
         for level in range(MAX_SENSITIVITY_LEVEL):
             collection_name = f"tenant_{tenant_id}_level_{level}"
             try:
@@ -660,7 +660,7 @@ def ingestion_handler(event, context):
         # ---- Run ingestion pipeline ----
         result = ingest_file(
             filepath=tmp_path,
-            vector_store_path=EFS_MOUNT_PATH,
+            vector_store_path=CHROMADB_PATH,
             tenant_id=tenant_id,
             sensitivity_level=sensitivity_level,
             ingestion_meta=ingestion_meta,

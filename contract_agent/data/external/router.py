@@ -815,6 +815,17 @@ def _extract_names_via_llm(text: str, lang: str) -> list:
         Sonnet fail + spaCy ok → spaCy result stands alone
         Sonnet fail + spaCy fail → raise PiiScrubFailed
 
+    The two detectors run in a ``ThreadPoolExecutor(max_workers=2)``
+    with an 8s per-future timeout (matching the per-provider HTTP
+    timeout). spaCy's NER releases the GIL around the C step and the
+    Bedrock call is blocking HTTP, so parallelism is real — the BG
+    dual-path wall clock is max(Sonnet, spaCy), not their sum. If a
+    future times out it is treated as a detector failure (ok=False)
+    so the error-policy table still governs the outcome. The executor
+    shuts down via its context manager to guarantee no dangling
+    threads survive into the next warm Lambda invocation (Cycle 1
+    F06).
+
     For non-BG languages the spaCy pass is NOT invoked here —
     ``pii.detect_pii`` already runs spaCy through its standard
     per-language path inside ``_scrub_pii``.
@@ -834,17 +845,36 @@ def _extract_names_via_llm(text: str, lang: str) -> list:
     patterns in ``pii.detect_pii()`` still fire for phones/emails/UNIK
     as the deterministic backstop.
     """
-    sonnet_entities, sonnet_ok = _run_sonnet_name_extraction(text, lang)
-
     if lang != "bg":
         # Non-BG: Sonnet is the sole LLM-tier detector in this
         # function. Regex + spaCy for the language (if any) run
-        # in pii.detect_pii.
+        # in pii.detect_pii. Single call, no executor overhead.
+        sonnet_entities, _ = _run_sonnet_name_extraction(text, lang)
         return sonnet_entities
 
-    # BG dual-path — Sonnet is DEC-059 primary, spaCy is
-    # xx_ent_wiki_sm secondary (bg has no dedicated spaCy model).
-    spacy_entities, spacy_ok = _run_spacy_name_extraction(text, "bg")
+    # BG dual-path — Sonnet (DEC-059 primary) + spaCy xx_ent_wiki_sm
+    # (secondary, bg has no dedicated model) run in parallel. Context
+    # manager guarantees clean shutdown; `wait=True` is the default.
+    sonnet_entities: list = []
+    sonnet_ok: bool = False
+    spacy_entities: list = []
+    spacy_ok: bool = False
+    with cf.ThreadPoolExecutor(max_workers=2) as pool:
+        sonnet_future = pool.submit(_run_sonnet_name_extraction, text, lang)
+        spacy_future = pool.submit(_run_spacy_name_extraction, text, "bg")
+        try:
+            sonnet_entities, sonnet_ok = sonnet_future.result(timeout=8.0)
+        except Exception as e:
+            # TimeoutError or any other exception leaking out of the
+            # future = treat as a Sonnet failure so the error-policy
+            # table handles it the same as an LLM transport crash.
+            logger.warning("BG dual-path Sonnet future failed: %s", e)
+            sonnet_entities, sonnet_ok = [], False
+        try:
+            spacy_entities, spacy_ok = spacy_future.result(timeout=8.0)
+        except Exception as e:
+            logger.warning("BG dual-path spaCy future failed: %s", e)
+            spacy_entities, spacy_ok = [], False
 
     if not sonnet_ok and not spacy_ok:
         # Both detectors failed — fail-closed per DEC-020 /
@@ -924,10 +954,36 @@ def _scrub_pii(text: str, lang: str = "en") -> str:
 
         scrubbed, _ = pii_module.pseudonymize(text, entities)
         return scrubbed
-    except Exception as e:
+    except pii_module.PiiScrubFailed as e:
+        # EFS model chain exhausted — both the per-language primary
+        # AND the xx_ent_wiki_sm fallback are unreachable, or the
+        # BG dual-path had both detectors fail. CloudWatch alarms
+        # can key on the distinct `event=` marker below to page on
+        # EFS-wide model corruption without being noised up by the
+        # one-shot exception path beneath.
         logger.warning(
-            "PII scrub failed for lang=%s: %s -- returning safe "
-            "placeholder to prevent PII leak", lang, e,
+            "PII scrub failed -- returning safe placeholder",
+            extra={
+                "event": "pii_scrub_efs_chain_exhausted",
+                "lang": lang,
+                "error_type": type(e).__name__,
+                "error_message": str(e),
+            },
+        )
+        return _PII_SCRUB_FAILED_SENTINEL
+    except Exception as e:
+        # One-shot pseudonymize/tokenize/etc. failure — not a systemic
+        # model-availability issue. Distinct event= marker lets
+        # CloudWatch ignore this (transient) bucket but still
+        # differentiates from the fail-closed case above.
+        logger.warning(
+            "PII scrub failed -- returning safe placeholder",
+            extra={
+                "event": "pii_scrub_pseudonymize_error",
+                "lang": lang,
+                "error_type": type(e).__name__,
+                "error_message": str(e),
+            },
         )
         return _PII_SCRUB_FAILED_SENTINEL
 

@@ -94,7 +94,11 @@ _UK_NI_RE = re.compile(r'\b[A-CEGHJ-PR-TW-Z]{2}\d{6}[A-D]\b')
 
 # Root of the spaCy model tree on the Lambda-mounted EFS volume.
 # Overridable via env var for local development and tests.
-_EFS_MODEL_ROOT = os.environ.get("SPACY_MODEL_ROOT", "/mnt/efs/models/spacy")
+#
+# Env-var name (Cycle 1 F03): infrastructure/governium-infra/modules/lambda
+# sets SPACY_MODELS_PATH (plural, matches CHROMADB_PATH in config.py).
+# Backend reads the exact same name so the infra contract is one-to-one.
+_EFS_MODEL_ROOT = os.environ.get("SPACY_MODELS_PATH", "/mnt/efs/models/spacy")
 
 # Per-language suffix map. English and Chinese use "_core_web_sm";
 # Japanese, Korean, and the 17 European languages use "_core_news_sm".
@@ -125,6 +129,32 @@ _LRU_CAPACITY = 5
 _MODEL_CACHE: "OrderedDict[str, object]" = OrderedDict()
 _CACHE_LOCK = threading.Lock()
 
+# Per-language loading locks (Cycle 1 T01). The fast-path cache read
+# uses _CACHE_LOCK only briefly. For cache misses, we take a
+# per-language lock so that N concurrent callers for the SAME lang
+# serialize into exactly ONE spacy.load() call — the first wins, the
+# rest observe the published cache entry on re-check. Different langs
+# load in parallel because they have distinct locks. This preserves
+# the "no blocking across languages" property while honoring the
+# docstring contract "exactly one load in the common case" even under
+# a `threading.Barrier(N)` stress test.
+_LOADING_LOCKS: dict[str, threading.Lock] = {}
+_LOADING_LOCKS_GUARD = threading.Lock()
+
+
+def _get_loading_lock(lang: str) -> threading.Lock:
+    """Return the per-language loading lock, creating it lazily under
+    a short-lived guard lock."""
+    lock = _LOADING_LOCKS.get(lang)
+    if lock is not None:
+        return lock
+    with _LOADING_LOCKS_GUARD:
+        lock = _LOADING_LOCKS.get(lang)
+        if lock is None:
+            lock = threading.Lock()
+            _LOADING_LOCKS[lang] = lock
+    return lock
+
 
 def _build_model_name(lang: str) -> str | None:
     """Compose the spaCy model name for a language code.
@@ -142,9 +172,44 @@ def _build_model_name(lang: str) -> str | None:
 def _load_from_efs(model_name: str):
     """Low-level spacy.load from the EFS model root. Raises OSError
     on missing model. Import spacy lazily to keep cold starts cheap
-    when no PII scrub runs on a given invocation."""
+    when no PII scrub runs on a given invocation.
+
+    Defense-in-depth (Cycle 1 F01): pip-installed spaCy model wheels
+    typically unpack as ``<root>/<model_name>/<model_name-version>/meta.json``
+    (nested versioned subdir). The infra-engineer's ``upload.sh`` is
+    expected to flatten the layout so ``<root>/<model_name>/meta.json``
+    resolves directly. If layout drift ever reappears (e.g. a pip
+    version bump changes the install tree), we fall back to a
+    single level of globbing ``<root>/<model_name>/*/meta.json`` and
+    load from that subdir. Both layouts raise the SAME OSError if
+    neither yields a valid model, so the fail-closed contract in
+    ``_load_spacy_model`` (raise PiiScrubFailed) is preserved.
+    """
     import spacy
-    return spacy.load(os.path.join(_EFS_MODEL_ROOT, model_name))
+    import glob
+
+    flat_path = os.path.join(_EFS_MODEL_ROOT, model_name)
+    try:
+        return spacy.load(flat_path)
+    except OSError as flat_err:
+        # spaCy raises OSError with codes like "[E053] Could not read
+        # meta.json". Glob one level deep for a versioned subdir that
+        # does contain meta.json (tolerates pip's default unpack tree).
+        nested_candidates = sorted(
+            glob.glob(os.path.join(flat_path, "*", "meta.json"))
+        )
+        if not nested_candidates:
+            # No nested meta.json either — re-raise the original
+            # flat-path error so callers see the first, most
+            # informative failure.
+            raise
+        nested_dir = os.path.dirname(nested_candidates[0])
+        logger.info(
+            "spaCy model '%s' not found at flat path (%s); "
+            "using nested versioned subdir %s",
+            model_name, type(flat_err).__name__, nested_dir,
+        )
+        return spacy.load(nested_dir)
 
 
 def _load_spacy_model(lang: str = "en"):
@@ -156,10 +221,19 @@ def _load_spacy_model(lang: str = "en"):
         3. Failure: raise PiiScrubFailed (fail-closed per DEC-020)
 
     The cache is a bounded OrderedDict; the 6th distinct model
-    evicts the oldest. Access order is refreshed on hit. All
-    mutations of ``_MODEL_CACHE`` happen under ``_CACHE_LOCK``;
-    hits on an already-resident key take the lock only long
-    enough to mark the entry most-recently-used.
+    evicts the oldest. Access order is refreshed on hit.
+
+    Locking strategy (Cycle 1 T01 — strengthened from prior version):
+      - ``_CACHE_LOCK`` guards ``_MODEL_CACHE`` mutations. Cache hits
+        take it only to bump recency. Cheap.
+      - ``_get_loading_lock(lang)`` is a per-language mutex around
+        the actual spacy.load() call. Under a ``threading.Barrier(N)``
+        stress test, N concurrent misses for the same lang all
+        contend on this per-language lock; the FIRST thread performs
+        the load and publishes, the rest re-check the cache inside
+        the lock and return the published entry WITHOUT calling
+        spacy.load. Different languages still load in parallel
+        because they hold distinct per-lang locks.
 
     Observability: logs which model was actually used (primary vs
     fallback) but NEVER logs the scrubbed text.
@@ -175,68 +249,75 @@ def _load_spacy_model(lang: str = "en"):
             _MODEL_CACHE.move_to_end(cache_key)
             return cached
 
-    # Slow path — perform the actual load OUTSIDE any lock (spaCy
-    # can take 100s of ms), then double-check on re-entry. This
-    # guarantees that two concurrent misses for the same lang
-    # produce exactly one spacy.load() call in the common case
-    # (the second caller wins the re-entry race, drops its load,
-    # and uses the first caller's result).
-    primary_name = _build_model_name(lang)
-    loaded = None
-    chosen_name = None
-    try:
-        if primary_name is not None:
-            try:
-                loaded = _load_from_efs(primary_name)
-                chosen_name = primary_name
-            except (OSError, IOError) as primary_err:
-                logger.info(
-                    "spaCy primary model '%s' unavailable on EFS (%s); "
-                    "falling back to '%s'",
-                    primary_name, type(primary_err).__name__,
-                    _XX_MODEL_NAME,
-                )
+    # Slow path — serialize per-language loads so that N racing
+    # misses for the same lang produce exactly one spacy.load() call.
+    loading_lock = _get_loading_lock(cache_key)
+    with loading_lock:
+        # Re-check inside the per-lang lock: if another thread just
+        # finished loading and published, use its result.
+        with _CACHE_LOCK:
+            cached = _MODEL_CACHE.get(cache_key)
+            if cached is not None:
+                _MODEL_CACHE.move_to_end(cache_key)
+                return cached
+
+        primary_name = _build_model_name(lang)
+        loaded = None
+        chosen_name = None
+        try:
+            if primary_name is not None:
+                try:
+                    loaded = _load_from_efs(primary_name)
+                    chosen_name = primary_name
+                except (OSError, IOError) as primary_err:
+                    logger.info(
+                        "spaCy primary model '%s' unavailable on EFS (%s); "
+                        "falling back to '%s'",
+                        primary_name, type(primary_err).__name__,
+                        _XX_MODEL_NAME,
+                    )
+                    loaded = _load_from_efs(_XX_MODEL_NAME)
+                    chosen_name = _XX_MODEL_NAME
+            else:
+                # No dedicated model for this language (e.g. Bulgarian,
+                # unknown codes) — go straight to the multilingual model.
                 loaded = _load_from_efs(_XX_MODEL_NAME)
                 chosen_name = _XX_MODEL_NAME
-        else:
-            # No dedicated model for this language (e.g. Bulgarian,
-            # unknown codes) — go straight to the multilingual model.
-            loaded = _load_from_efs(_XX_MODEL_NAME)
-            chosen_name = _XX_MODEL_NAME
-    except (OSError, IOError) as fallback_err:
-        # Second failure — both primary and xx_ent_wiki_sm are
-        # unreachable. Fail-closed so external-search paths abort
-        # rather than leak unscrubbed PII.
-        logger.error(
-            "spaCy fallback '%s' also unavailable on EFS (%s) — "
-            "fail-closed for lang=%s",
-            _XX_MODEL_NAME, type(fallback_err).__name__, lang,
-        )
-        raise PiiScrubFailed(
-            f"spaCy model load exhausted fallback chain for lang={lang}: "
-            f"{fallback_err}"
-        ) from fallback_err
+        except (OSError, IOError) as fallback_err:
+            # Second failure — both primary and xx_ent_wiki_sm are
+            # unreachable. Fail-closed so external-search paths abort
+            # rather than leak unscrubbed PII.
+            logger.error(
+                "spaCy fallback '%s' also unavailable on EFS (%s) — "
+                "fail-closed for lang=%s",
+                _XX_MODEL_NAME, type(fallback_err).__name__, lang,
+            )
+            raise PiiScrubFailed(
+                f"spaCy model load exhausted fallback chain for lang={lang}: "
+                f"{fallback_err}"
+            ) from fallback_err
 
-    logger.debug("spaCy model '%s' loaded for lang=%s", chosen_name, lang)
+        logger.debug("spaCy model '%s' loaded for lang=%s", chosen_name, lang)
 
-    # Publish to cache under the lock. Re-check so a concurrent
-    # load does not double-insert; evict LRU if at capacity.
-    with _CACHE_LOCK:
-        existing = _MODEL_CACHE.get(cache_key)
-        if existing is not None:
+        # Publish to cache under the cache lock. No re-check race is
+        # possible here (per-lang lock guarantees single writer).
+        with _CACHE_LOCK:
+            _MODEL_CACHE[cache_key] = loaded
             _MODEL_CACHE.move_to_end(cache_key)
-            return existing
-        _MODEL_CACHE[cache_key] = loaded
-        _MODEL_CACHE.move_to_end(cache_key)
-        while len(_MODEL_CACHE) > _LRU_CAPACITY:
-            _MODEL_CACHE.popitem(last=False)
-        return loaded
+            while len(_MODEL_CACHE) > _LRU_CAPACITY:
+                _MODEL_CACHE.popitem(last=False)
+            return loaded
 
 
 def _reset_spacy_cache() -> None:
-    """Test helper — clear the LRU cache between tests."""
+    """Test helper — clear the LRU cache and per-language locks
+    between tests. Without the lock dict reset, a test that stressed
+    thread-safety under a Barrier would inherit a stale lock from a
+    prior test run and mask real contention."""
     with _CACHE_LOCK:
         _MODEL_CACHE.clear()
+    with _LOADING_LOCKS_GUARD:
+        _LOADING_LOCKS.clear()
 
 
 # Legacy per-test compatibility: some existing tests monkeypatch
