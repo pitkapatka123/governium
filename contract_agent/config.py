@@ -207,13 +207,17 @@ PII_TABLE = os.environ.get("PII_TABLE", f"governium-{ENVIRONMENT}-pii-mappings")
 DEFAULT_TENANT_ID = "default"
 
 # ---- EFS / vector store path ----
-# In Lambda: EFS access point mounted at /mnt/chromadb (fs-06a406f43ed80e87b).
+# In Lambda: EFS access point mounted at /mnt/efs (root access point, fs-06a406f43ed80e87b).
+# ChromaDB data lives under /mnt/efs/chromadb/; spaCy models live under
+# /mnt/efs/models/spacy/ (DEC-063 pending — Option X single-access-point
+# topology). Prior topology mounted a chromadb-scoped access point at
+# /mnt/chromadb; migration is safe because dev has zero customer data.
 # Locally: ./vector_store directory in the project root.
 # WHY different: EFS is not available on dev machines. The local vector_store
 # directory mimics the same ChromaDB layout for development parity.
 EFS_MOUNT_PATH = os.environ.get(
     "EFS_MOUNT_PATH",
-    "/mnt/chromadb" if RUNTIME == "lambda" else "./vector_store"
+    "/mnt/efs/chromadb" if RUNTIME == "lambda" else "./vector_store"
 )
 
 # ---- Logging ----

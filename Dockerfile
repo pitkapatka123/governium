@@ -9,7 +9,9 @@
 #   - sentence-transformers model pinned by name (HF revision)
 #
 # ChromaDB data is NOT baked into the image (GDPR Art.17).
-# Vector store lives on EFS, mounted at /mnt/chromadb.
+# Vector store lives on EFS at /mnt/efs/chromadb/ (DEC-063 pending —
+# Option X single-access-point topology; prior path was /mnt/chromadb
+# via a chromadb-scoped access point).
 #
 # spaCy models live on EFS at /mnt/efs/models/spacy/{model_name}/
 # (DEC-063 pending). The image only ships the spaCy library; all

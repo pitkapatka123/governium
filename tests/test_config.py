@@ -148,11 +148,14 @@ class TestLambdaMode:
         assert mock_client.get_secret_value.call_count == 1
 
     def test_lambda_mode_efs_path(self):
-        """Lambda mode uses /mnt/chromadb (EFS access point mount).
-        Contract: Lambda mounts EFS at /mnt/chromadb via access point
-        fs-06a406f43ed80e87b. This is where ChromaDB persists vectors."""
+        """Lambda mode uses /mnt/efs/chromadb (EFS single-access-point mount).
+        Contract (DEC-063 pending — Option X): Lambda mounts EFS at /mnt/efs
+        via a root access point (fs-06a406f43ed80e87b). ChromaDB persists
+        vectors under /mnt/efs/chromadb/; spaCy models live under
+        /mnt/efs/models/spacy/. Prior topology scoped the access point to
+        /chromadb and mounted at /mnt/chromadb; Option X consolidates."""
         cfg = _reload_config(RUNTIME="lambda")
-        assert cfg.EFS_MOUNT_PATH == "/mnt/chromadb"
+        assert cfg.EFS_MOUNT_PATH == "/mnt/efs/chromadb"
 
     def test_lambda_mode_region_hardcoded(self):
         """AWS region is always eu-central-1.
@@ -415,7 +418,7 @@ class TestEFSPath:
         lambda_path = cfg_lambda.EFS_MOUNT_PATH
 
         assert local_path == "./vector_store"
-        assert lambda_path == "/mnt/chromadb"
+        assert lambda_path == "/mnt/efs/chromadb"
         assert local_path != lambda_path
 
 
