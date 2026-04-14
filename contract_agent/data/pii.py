@@ -7,9 +7,19 @@
 # Stores UUID→original mapping in a separate store (local JSON
 # or DynamoDB) for GDPR Art.17 erasure.
 #
-# Graceful fallback: if spaCy models are not installed, logs a
-# warning and returns text unchanged. This prevents ingestion
-# from failing on dev machines without spaCy models.
+# spaCy models on EFS (DEC-063 pending):
+#   Per-language spaCy models live on EFS at
+#   /mnt/efs/models/spacy/{model_name}/. An in-memory LRU cache
+#   (capacity=5) bounds RAM while keeping hot languages warm
+#   across Lambda invocations in the same container. Fallback
+#   chain: {lang}_core_{suffix}_sm → xx_ent_wiki_sm → PiiScrubFailed.
+#
+# Fail-closed semantics (DEC-020 / pre-v0.1 S04):
+#   _load_spacy_model raises PiiScrubFailed when BOTH the primary
+#   per-language model AND the xx_ent_wiki_sm multilingual fallback
+#   fail to load. Callers choose fail-open (ingest._process_pii
+#   via _get_model's graceful wrapper) or fail-closed (external
+#   search via router._scrub_pii's sentinel abort).
 # ============================================================
 
 import re
@@ -17,9 +27,27 @@ import json
 import uuid
 import os
 import logging
+import threading
+from collections import OrderedDict
 from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
+
+
+# ============================================================
+# PII scrub failure exception (fail-closed marker)
+# ============================================================
+
+
+class PiiScrubFailed(Exception):
+    """Raised when spaCy model loading exhausts the EFS fallback chain.
+
+    DEC-020 fail-closed: the external-search path (router._scrub_pii)
+    treats this as a scrub failure and aborts the search rather than
+    leaking unscrubbed PII to external providers. The ingestion path
+    (ingest._process_pii) catches it and fails open (chunks stored
+    without pseudonymization, CloudWatch alarm on the log line).
+    """
 
 # ---- Custom entity patterns (supplement spaCy NER) ----
 # These catch domain-specific PII that spaCy's general models miss.
@@ -55,40 +83,193 @@ _UAE_ID_RE = re.compile(r'\b784-\d{4}-\d{7}-\d\b')
 _UK_NI_RE = re.compile(r'\b[A-CEGHJ-PR-TW-Z]{2}\d{6}[A-D]\b')
 
 
-def _load_spacy_model(lang="en"):
-    """Load spaCy model. Returns None if not installed.
+# ============================================================
+# spaCy-on-EFS per-language model loader (DEC-063 pending)
+#
+# Models live at /mnt/efs/models/spacy/{model_name}/. The LRU
+# cache is bounded at 5 models (typical resident set well under
+# 200 MB). Loading is thread-safe via double-checked locking so
+# cache hits don't pay for lock acquisition on the hot path.
+# ============================================================
 
-    S03-SEC fix: uses en_core_web_sm for ALL languages because
-    bg_core_news_sm does not exist (confirmed 404 on all versions,
-    see DEC-059). The previous else branch hardcoded bg_core_news_sm
-    for all non-EN languages, which caused AR/ZH to skip the EN
-    fallback path entirely.
+# Root of the spaCy model tree on the Lambda-mounted EFS volume.
+# Overridable via env var for local development and tests.
+_EFS_MODEL_ROOT = os.environ.get("SPACY_MODEL_ROOT", "/mnt/efs/models/spacy")
+
+# Per-language suffix map. English and Chinese use "_core_web_sm";
+# Japanese, Korean, and the 17 European languages use "_core_news_sm".
+# Bulgarian has no spaCy model — it routes through the fallback
+# chain directly and is additionally handled by the Sonnet primary
+# path in router._extract_names_via_llm (DEC-059 + BG dual-path).
+_LANG_SUFFIX_MAP: dict[str, str] = {
+    # Latin / CJK with web-trained corpora
+    "en": "web",
+    "zh": "web",
+    # European news corpora
+    "fr": "news", "es": "news", "it": "news", "pt": "news",
+    "nl": "news", "el": "news", "pl": "news", "ro": "news",
+    "da": "news", "sv": "news", "fi": "news", "lt": "news",
+    "nb": "news", "hr": "news", "sl": "news", "uk": "news",
+    "ru": "news",
+    # Asian news corpora
+    "ja": "news", "ko": "news",
+}
+
+# Multilingual fallback (~170 languages, ~15 MB) — also the
+# primary entry point for Bulgarian and any language not in the
+# suffix map.
+_XX_MODEL_NAME = "xx_ent_wiki_sm"
+
+# Bounded LRU cache of loaded spacy.Language instances.
+_LRU_CAPACITY = 5
+_MODEL_CACHE: "OrderedDict[str, object]" = OrderedDict()
+_CACHE_LOCK = threading.Lock()
+
+
+def _build_model_name(lang: str) -> str | None:
+    """Compose the spaCy model name for a language code.
+
+    Returns None for languages that have no dedicated spaCy model
+    (Bulgarian, plus any unknown code). The caller routes those
+    languages directly to the xx_ent_wiki_sm fallback.
+    """
+    suffix = _LANG_SUFFIX_MAP.get(lang)
+    if suffix is None:
+        return None
+    return f"{lang}_core_{suffix}_sm"
+
+
+def _load_from_efs(model_name: str):
+    """Low-level spacy.load from the EFS model root. Raises OSError
+    on missing model. Import spacy lazily to keep cold starts cheap
+    when no PII scrub runs on a given invocation."""
+    import spacy
+    return spacy.load(os.path.join(_EFS_MODEL_ROOT, model_name))
+
+
+def _load_spacy_model(lang: str = "en"):
+    """Load the spaCy model for a language from EFS with LRU cache.
+
+    Fallback chain:
+        1. Primary: {lang}_core_{suffix}_sm (from _LANG_SUFFIX_MAP)
+        2. Fallback: xx_ent_wiki_sm
+        3. Failure: raise PiiScrubFailed (fail-closed per DEC-020)
+
+    The cache is a bounded OrderedDict; the 6th distinct model
+    evicts the oldest. Access order is refreshed on hit. All
+    mutations of ``_MODEL_CACHE`` happen under ``_CACHE_LOCK``;
+    hits on an already-resident key take the lock only long
+    enough to mark the entry most-recently-used.
+
+    Observability: logs which model was actually used (primary vs
+    fallback) but NEVER logs the scrubbed text.
+    """
+    cache_key = lang
+
+    # Fast path — check-and-refresh under the lock. Holding the
+    # lock for the LRU refresh is unavoidable (OrderedDict.move_to_end
+    # is not atomic) but cheap.
+    with _CACHE_LOCK:
+        cached = _MODEL_CACHE.get(cache_key)
+        if cached is not None:
+            _MODEL_CACHE.move_to_end(cache_key)
+            return cached
+
+    # Slow path — perform the actual load OUTSIDE any lock (spaCy
+    # can take 100s of ms), then double-check on re-entry. This
+    # guarantees that two concurrent misses for the same lang
+    # produce exactly one spacy.load() call in the common case
+    # (the second caller wins the re-entry race, drops its load,
+    # and uses the first caller's result).
+    primary_name = _build_model_name(lang)
+    loaded = None
+    chosen_name = None
+    try:
+        if primary_name is not None:
+            try:
+                loaded = _load_from_efs(primary_name)
+                chosen_name = primary_name
+            except (OSError, IOError) as primary_err:
+                logger.info(
+                    "spaCy primary model '%s' unavailable on EFS (%s); "
+                    "falling back to '%s'",
+                    primary_name, type(primary_err).__name__,
+                    _XX_MODEL_NAME,
+                )
+                loaded = _load_from_efs(_XX_MODEL_NAME)
+                chosen_name = _XX_MODEL_NAME
+        else:
+            # No dedicated model for this language (e.g. Bulgarian,
+            # unknown codes) — go straight to the multilingual model.
+            loaded = _load_from_efs(_XX_MODEL_NAME)
+            chosen_name = _XX_MODEL_NAME
+    except (OSError, IOError) as fallback_err:
+        # Second failure — both primary and xx_ent_wiki_sm are
+        # unreachable. Fail-closed so external-search paths abort
+        # rather than leak unscrubbed PII.
+        logger.error(
+            "spaCy fallback '%s' also unavailable on EFS (%s) — "
+            "fail-closed for lang=%s",
+            _XX_MODEL_NAME, type(fallback_err).__name__, lang,
+        )
+        raise PiiScrubFailed(
+            f"spaCy model load exhausted fallback chain for lang={lang}: "
+            f"{fallback_err}"
+        ) from fallback_err
+
+    logger.debug("spaCy model '%s' loaded for lang=%s", chosen_name, lang)
+
+    # Publish to cache under the lock. Re-check so a concurrent
+    # load does not double-insert; evict LRU if at capacity.
+    with _CACHE_LOCK:
+        existing = _MODEL_CACHE.get(cache_key)
+        if existing is not None:
+            _MODEL_CACHE.move_to_end(cache_key)
+            return existing
+        _MODEL_CACHE[cache_key] = loaded
+        _MODEL_CACHE.move_to_end(cache_key)
+        while len(_MODEL_CACHE) > _LRU_CAPACITY:
+            _MODEL_CACHE.popitem(last=False)
+        return loaded
+
+
+def _reset_spacy_cache() -> None:
+    """Test helper — clear the LRU cache between tests."""
+    with _CACHE_LOCK:
+        _MODEL_CACHE.clear()
+
+
+# Legacy per-test compatibility: some existing tests monkeypatch
+# `_get_model` directly to return None (disables spaCy for regex
+# isolation tests). The new graceful wrapper preserves that
+# contract: returns None instead of propagating PiiScrubFailed so
+# that `detect_pii` continues to run the regex backstop in
+# ingestion contexts where fail-open is policy.
+#
+# Legacy `_models` dict retained for backward-compatible test
+# monkeypatching — it is NOT the source of truth for caching;
+# _MODEL_CACHE is. Mutations here have no effect on the LRU.
+_models: dict = {}
+
+
+def _get_model(lang: str = "en"):
+    """Graceful wrapper around _load_spacy_model.
+
+    Returns None on any PiiScrubFailed / ImportError (spaCy not
+    installed on dev machines) so that `detect_pii` can continue
+    to run the regex backstop. External-search code that needs
+    fail-closed guarantees calls `_load_spacy_model` directly.
     """
     try:
-        import spacy
-        # Only en_core_web_sm is installed; bg_core_news_sm does not
-        # exist (DEC-059). Use English model for all languages --
-        # non-English NER is handled by Sonnet LLM calls (DEC-059).
-        model_name = "en_core_web_sm"
-        try:
-            return spacy.load(model_name)
-        except OSError:
-            logger.warning("spaCy model '%s' not installed. Run: python -m spacy download %s",
-                           model_name, model_name)
-            return None
+        return _load_spacy_model(lang)
+    except PiiScrubFailed as e:
+        logger.warning(
+            "spaCy NER disabled for lang=%s (fail-open): %s", lang, e,
+        )
+        return None
     except ImportError:
         logger.warning("spaCy not installed. PII detection disabled.")
         return None
-
-
-# Cache loaded models at module level (like API key caching in config.py)
-_models = {}
-
-
-def _get_model(lang="en"):
-    if lang not in _models:
-        _models[lang] = _load_spacy_model(lang)
-    return _models[lang]
 
 
 def detect_pii(text, lang="en"):

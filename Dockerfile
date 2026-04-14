@@ -5,11 +5,19 @@
 # REPRODUCIBILITY (Audit C-08):
 #   - Base image pinned to specific Python 3.12 tag
 #   - requirements.txt uses == pinned versions
-#   - spaCy model pinned to version 3.7.x
+#   - spaCy LIBRARY pinned via requirements.txt (no model download)
 #   - sentence-transformers model pinned by name (HF revision)
 #
 # ChromaDB data is NOT baked into the image (GDPR Art.17).
 # Vector store lives on EFS, mounted at /mnt/chromadb.
+#
+# spaCy models live on EFS at /mnt/efs/models/spacy/{model_name}/
+# (DEC-063 pending). The image only ships the spaCy library; all
+# 22+1 per-language models and the xx_ent_wiki_sm multilingual
+# fallback are loaded at runtime via pii._load_spacy_model. This
+# keeps the image small (~15-20 MB smaller than the previous
+# en_core_web_sm bundle) and lets the model roster be updated
+# without rebuilding the container.
 # ============================================================
 
 # Pinned to SHA256 manifest digest (DEC-040 hardened 2026-04-12).
@@ -28,20 +36,13 @@ RUN dnf install -y gcc gcc-c++ && dnf clean all && rm -rf /var/cache/dnf
 COPY requirements.txt ${LAMBDA_TASK_ROOT}/
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Pre-download spaCy model at build time (compliance #19: PII detection)
-# Pin to specific version for reproducibility. Validate model loads.
-#
-# en_core_web_sm-3.7.1 — English PII NER for EN queries and as
-# fallback NER for other languages. Personal name detection for
-# all languages (EN, BG, AR, ZH, etc.) is supplemented by a
-# focused Bedrock Sonnet call (DEC-059 expanded) in the external
-# search path (router._extract_names_via_llm). bg_core_news_sm
-# does NOT exist in spaCy's official model registry (confirmed
-# 2026-04-12: 404 on GitHub for every version). Regex PII
-# patterns (phone, email, UNIK) fire for all languages regardless
-# of the NER model.
-RUN python -m spacy download en_core_web_sm-3.7.1 --direct && \
-    python -c "import spacy; nlp = spacy.load('en_core_web_sm'); print(f'spaCy: {nlp.meta[\"name\"]} v{nlp.meta[\"version\"]}')"
+# NOTE: NO spaCy model is downloaded at image build time. The
+# spaCy Python package itself is installed via requirements.txt;
+# the actual NER models (en_core_web_sm, xx_ent_wiki_sm, and the
+# 20 other per-language models) live on EFS at
+# /mnt/efs/models/spacy/ and are loaded by pii._load_spacy_model
+# with an LRU cache at runtime (DEC-063 pending). This is
+# intentional and NOT a missing step — see the header comment.
 
 # Pre-download sentence-transformers model at build time
 # Avoids 200MB download on first Lambda cold start

@@ -438,3 +438,248 @@ class TestInternationalPiiPatterns:
         entities = detect_pii(text, lang="ar")
         sig_ents = [e for e in entities if e["label"] == "SIGNATURE"]
         assert len(sig_ents) >= 1
+
+
+# =============================================================
+# _load_spacy_model — EFS loader + LRU cache + fallback chain
+# (DEC-063 pending). Tests monkeypatch spaCy load (EFS path is
+# not available locally).
+# =============================================================
+
+
+class TestLoadSpacyModelEfs:
+    """Unit tests for the per-language EFS loader + LRU cache."""
+
+    @pytest.fixture(autouse=True)
+    def _reset_cache(self):
+        """Clear the module-level LRU before and after each test."""
+        from contract_agent.data.pii import _reset_spacy_cache
+        _reset_spacy_cache()
+        yield
+        _reset_spacy_cache()
+
+    def _install_fake_spacy(self, monkeypatch, load_map):
+        """Install a fake spacy module whose `load(path)` consults
+        ``load_map`` (dict: basename of the path → loader callable
+        returning a sentinel or raising OSError).
+
+        The loader callable receives no args and returns a sentinel
+        (string) that stands in for the spacy.Language object.
+        """
+        import sys
+        import types
+
+        fake = types.ModuleType("spacy")
+        calls = {"load_count": 0, "names": []}
+
+        def _fake_load(path):
+            import os
+            name = os.path.basename(str(path))
+            calls["load_count"] += 1
+            calls["names"].append(name)
+            if name not in load_map:
+                raise OSError(f"[E050] Can't find model '{name}'")
+            result = load_map[name]
+            if isinstance(result, Exception):
+                raise result
+            if callable(result):
+                return result()
+            return result
+
+        fake.load = _fake_load
+        monkeypatch.setitem(sys.modules, "spacy", fake)
+        return calls
+
+    def test_primary_model_loads_for_english(self, monkeypatch):
+        """EN → en_core_web_sm is loaded from the EFS path."""
+        from contract_agent.data.pii import _load_spacy_model
+
+        calls = self._install_fake_spacy(monkeypatch, {
+            "en_core_web_sm": "EN_NLP_SENTINEL",
+        })
+        nlp = _load_spacy_model("en")
+        assert nlp == "EN_NLP_SENTINEL"
+        assert calls["names"] == ["en_core_web_sm"]
+
+    def test_chinese_uses_web_suffix_not_news(self, monkeypatch):
+        """ZH → zh_core_web_sm (web, NOT news — DEC-063 suffix map)."""
+        from contract_agent.data.pii import _load_spacy_model
+
+        calls = self._install_fake_spacy(monkeypatch, {
+            "zh_core_web_sm": "ZH_NLP",
+        })
+        nlp = _load_spacy_model("zh")
+        assert nlp == "ZH_NLP"
+        assert "zh_core_web_sm" in calls["names"]
+
+    def test_japanese_uses_news_suffix(self, monkeypatch):
+        """JA → ja_core_news_sm."""
+        from contract_agent.data.pii import _load_spacy_model
+
+        calls = self._install_fake_spacy(monkeypatch, {
+            "ja_core_news_sm": "JA_NLP",
+        })
+        nlp = _load_spacy_model("ja")
+        assert nlp == "JA_NLP"
+        assert "ja_core_news_sm" in calls["names"]
+
+    def test_fallback_to_xx_when_primary_missing(self, monkeypatch):
+        """French primary missing → fallback to xx_ent_wiki_sm."""
+        from contract_agent.data.pii import _load_spacy_model
+
+        calls = self._install_fake_spacy(monkeypatch, {
+            "xx_ent_wiki_sm": "XX_NLP",
+        })
+        nlp = _load_spacy_model("fr")
+        assert nlp == "XX_NLP"
+        # Primary was tried first, then xx_ent_wiki_sm.
+        assert calls["names"] == ["fr_core_news_sm", "xx_ent_wiki_sm"]
+
+    def test_bulgarian_goes_straight_to_xx(self, monkeypatch):
+        """BG has no primary model → direct fallback to xx_ent_wiki_sm."""
+        from contract_agent.data.pii import _load_spacy_model
+
+        calls = self._install_fake_spacy(monkeypatch, {
+            "xx_ent_wiki_sm": "XX_NLP",
+        })
+        nlp = _load_spacy_model("bg")
+        assert nlp == "XX_NLP"
+        # BG is not in _LANG_SUFFIX_MAP → primary lookup yields
+        # None → we skip the primary try entirely.
+        assert calls["names"] == ["xx_ent_wiki_sm"]
+
+    def test_unknown_language_falls_back_to_xx(self, monkeypatch):
+        """Unknown lang code (e.g. 'ar') → xx_ent_wiki_sm."""
+        from contract_agent.data.pii import _load_spacy_model
+
+        calls = self._install_fake_spacy(monkeypatch, {
+            "xx_ent_wiki_sm": "XX_NLP",
+        })
+        nlp = _load_spacy_model("ar")
+        assert nlp == "XX_NLP"
+        assert calls["names"] == ["xx_ent_wiki_sm"]
+
+    def test_both_missing_raises_pii_scrub_failed(self, monkeypatch):
+        """Primary AND fallback both missing → PiiScrubFailed (DEC-020)."""
+        from contract_agent.data.pii import _load_spacy_model, PiiScrubFailed
+
+        self._install_fake_spacy(monkeypatch, {})  # nothing loads
+        with pytest.raises(PiiScrubFailed) as exc_info:
+            _load_spacy_model("fr")
+        assert "fr" in str(exc_info.value)
+
+    def test_lru_cache_hit_avoids_second_load(self, monkeypatch):
+        """Second call for same lang hits cache — no new spacy.load."""
+        from contract_agent.data.pii import _load_spacy_model
+
+        calls = self._install_fake_spacy(monkeypatch, {
+            "en_core_web_sm": "EN_NLP",
+        })
+        _load_spacy_model("en")
+        _load_spacy_model("en")
+        _load_spacy_model("en")
+        assert calls["load_count"] == 1
+
+    def test_lru_eviction_at_capacity_plus_one(self, monkeypatch):
+        """Loading 6 distinct langs evicts the oldest from the LRU."""
+        from contract_agent.data.pii import (
+            _load_spacy_model,
+            _MODEL_CACHE,
+            _LRU_CAPACITY,
+        )
+
+        assert _LRU_CAPACITY == 5
+
+        load_map = {
+            "en_core_web_sm": "EN",
+            "fr_core_news_sm": "FR",
+            "es_core_news_sm": "ES",
+            "it_core_news_sm": "IT",
+            "pt_core_news_sm": "PT",
+            "de_core_news_sm": "DE",  # DE not in _LANG_SUFFIX_MAP;
+                                       # use a known one instead
+            "nl_core_news_sm": "NL",
+            "xx_ent_wiki_sm": "XX",
+        }
+        self._install_fake_spacy(monkeypatch, load_map)
+
+        for lang in ["en", "fr", "es", "it", "pt"]:
+            _load_spacy_model(lang)
+        # Cache now holds 5 entries
+        assert set(_MODEL_CACHE.keys()) == {"en", "fr", "es", "it", "pt"}
+
+        # 6th distinct language load — the oldest ("en") is evicted.
+        _load_spacy_model("nl")
+        assert "en" not in _MODEL_CACHE
+        assert "nl" in _MODEL_CACHE
+        assert len(_MODEL_CACHE) == 5
+
+    def test_lru_hit_refreshes_recency(self, monkeypatch):
+        """Hitting an entry moves it to MRU so it survives eviction."""
+        from contract_agent.data.pii import _load_spacy_model, _MODEL_CACHE
+
+        load_map = {
+            "en_core_web_sm": "EN",
+            "fr_core_news_sm": "FR",
+            "es_core_news_sm": "ES",
+            "it_core_news_sm": "IT",
+            "pt_core_news_sm": "PT",
+            "nl_core_news_sm": "NL",
+        }
+        self._install_fake_spacy(monkeypatch, load_map)
+
+        for lang in ["en", "fr", "es", "it", "pt"]:
+            _load_spacy_model(lang)
+        # Touch "en" to make it MRU
+        _load_spacy_model("en")
+        # Now load "nl" — the LRU should be "fr" (oldest untouched)
+        _load_spacy_model("nl")
+        assert "en" in _MODEL_CACHE  # survived because it was touched
+        assert "fr" not in _MODEL_CACHE  # evicted
+
+    def test_thread_safety_single_underlying_load(self, monkeypatch):
+        """Concurrent _load_spacy_model("en") calls produce a bounded
+        number of real spacy.load() invocations. The LRU's double-
+        checked re-entry means threads that race the miss all try
+        to load, but only the first-to-publish wins and the rest
+        observe the published entry on the fast path thereafter.
+
+        We assert the weaker (and true) property: every thread
+        returns the SAME sentinel object, and the cache ends with
+        exactly one entry."""
+        import threading
+        from contract_agent.data.pii import _load_spacy_model, _MODEL_CACHE
+
+        # Use a shared sentinel so every load returns the same object.
+        SENTINEL = object()
+        self._install_fake_spacy(monkeypatch, {
+            "en_core_web_sm": SENTINEL,
+        })
+
+        results = []
+        lock = threading.Lock()
+
+        def worker():
+            nlp = _load_spacy_model("en")
+            with lock:
+                results.append(nlp)
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert len(results) == 8
+        assert all(r is SENTINEL for r in results)
+        assert list(_MODEL_CACHE.keys()) == ["en"]
+
+    def test_get_model_graceful_on_pii_scrub_failed(self, monkeypatch):
+        """_get_model returns None (fail-open) when the EFS chain is
+        exhausted — so ingest._process_pii can continue with regex
+        only. External-search's _scrub_pii calls _load_spacy_model
+        directly to get the fail-closed raise."""
+        from contract_agent.data.pii import _get_model
+
+        self._install_fake_spacy(monkeypatch, {})
+        assert _get_model("fr") is None

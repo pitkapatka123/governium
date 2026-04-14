@@ -682,30 +682,16 @@ def _translate_query_to_en(query: str) -> str:
     return query
 
 
-def _extract_names_via_llm(text: str, lang: str) -> list:
-    """
-    Use Bedrock Sonnet to extract personal names from text in any
-    language or script.
+def _run_sonnet_name_extraction(text: str, lang: str) -> tuple[list, bool]:
+    """Inner helper: call Sonnet for personal-name extraction.
 
-    DEC-059 (expanded): originally BG-only, now language-agnostic.
-    Sonnet catches names that spaCy misses -- transliterated names,
-    unusual formats, and non-Latin scripts (Arabic, Chinese, etc.).
-
-    Bedrock already sees the raw query in the agent loop, so this call
-    exposes no new PII. The scrub prevents names from reaching EXTERNAL
-    providers (EUR-Lex, World Bank), not Bedrock itself.
-
-    Arguments:
-        text: the text to extract names from.
-        lang: language code (for logging only -- the prompt is
-            language-agnostic).
-
-    Returns entities in the same format as ``pii.detect_pii()``:
-    ``[{"text": "Иван Петров", "label": "PERSON", "start": 5, "end": 16}]``
-
-    On any failure, returns an empty list -- the regex patterns in
-    ``pii.detect_pii()`` still fire for phones/emails/UNIK as the
-    deterministic backstop.
+    Returns ``(entities, ok)`` where ``ok`` is True if the LLM call
+    completed without a low-level exception (regardless of whether
+    any names were found). On transport failure the result is
+    ``([], False)`` so the caller can distinguish "Sonnet said no
+    names" from "Sonnet crashed" — the BG dual-path merge uses
+    this distinction to decide whether to fail-closed when spaCy
+    also fails.
     """
     system = (
         "You extract personal names from the given text, which may be "
@@ -730,7 +716,7 @@ def _extract_names_via_llm(text: str, lang: str) -> list:
         )
     except Exception as e:
         logger.warning("LLM name extraction failed (lang=%s): %s", lang, e)
-        return []
+        return [], False
 
     # Parse the JSON array from the response
     import json as _json
@@ -741,7 +727,7 @@ def _extract_names_via_llm(text: str, lang: str) -> list:
             try:
                 names = _json.loads(raw)
                 if not isinstance(names, list):
-                    return []
+                    return [], True
                 # Convert name strings to entity dicts with positions
                 entities = []
                 for name in names:
@@ -761,14 +747,131 @@ def _extract_names_via_llm(text: str, lang: str) -> list:
                             "end": idx + len(name),
                         })
                         start = idx + len(name)
-                return entities
+                return entities, True
             except (_json.JSONDecodeError, TypeError):
                 logger.warning(
                     "LLM name extraction returned invalid JSON (lang=%s): %s",
                     lang, raw[:200],
                 )
-                return []
-    return []
+                # Malformed JSON is still a "successful" transport —
+                # the LLM was reachable, it just produced garbage.
+                # Distinct from a timeout / Bedrock outage.
+                return [], True
+    return [], True
+
+
+def _run_spacy_name_extraction(text: str, lang: str) -> tuple[list, bool]:
+    """Run spaCy NER via the EFS model loader. Returns (entities, ok).
+
+    ``ok`` is False ONLY when the EFS fallback chain is exhausted
+    (PiiScrubFailed) or spaCy itself is unavailable (ImportError).
+    A successful load that finds zero PERSON entities is ``([], True)``.
+    """
+    try:
+        nlp = pii_module._load_spacy_model(lang)
+    except pii_module.PiiScrubFailed as e:
+        logger.warning("spaCy NER fail-closed for lang=%s: %s", lang, e)
+        return [], False
+    except ImportError:
+        logger.warning("spaCy not installed; skipping dual-path for lang=%s", lang)
+        return [], False
+    except Exception as e:
+        logger.warning("spaCy NER unexpected error for lang=%s: %s", lang, e)
+        return [], False
+
+    try:
+        doc = nlp(text)
+    except Exception as e:
+        logger.warning("spaCy NER failed to process text for lang=%s: %s", lang, e)
+        return [], False
+
+    entities = []
+    for ent in doc.ents:
+        if ent.label_ in ("PERSON", "PER"):
+            entities.append({
+                "text": ent.text,
+                "label": "PERSON",
+                "start": ent.start_char,
+                "end": ent.end_char,
+            })
+    return entities, True
+
+
+def _extract_names_via_llm(text: str, lang: str) -> list:
+    """
+    Extract personal names from text in any language or script.
+
+    DEC-059 (expanded): originally BG-only, now language-agnostic
+    Sonnet. Catches names that spaCy misses — transliterated names,
+    unusual formats, and non-Latin scripts (Arabic, Chinese, etc.).
+
+    DEC-063 pending (Bulgarian dual-path): for ``lang == "bg"`` the
+    Sonnet call is the PRIMARY Cyrillic name detector AND a spaCy
+    xx_ent_wiki_sm pass runs in parallel as SECONDARY. Results are
+    merged with case-insensitive de-duplication. Error policy:
+
+        Sonnet ok + spaCy ok   → merged union
+        Sonnet ok + spaCy fail → Sonnet result stands alone
+        Sonnet fail + spaCy ok → spaCy result stands alone
+        Sonnet fail + spaCy fail → raise PiiScrubFailed
+
+    For non-BG languages the spaCy pass is NOT invoked here —
+    ``pii.detect_pii`` already runs spaCy through its standard
+    per-language path inside ``_scrub_pii``.
+
+    Bedrock already sees the raw query in the agent loop, so this
+    call exposes no new PII. The scrub prevents names from reaching
+    EXTERNAL providers (EUR-Lex, World Bank), not Bedrock itself.
+
+    Arguments:
+        text: the text to extract names from.
+        lang: language code.
+
+    Returns entities in the same format as ``pii.detect_pii()``:
+    ``[{"text": "Иван Петров", "label": "PERSON", "start": 5, "end": 16}]``
+
+    On any failure (non-BG path), returns an empty list — the regex
+    patterns in ``pii.detect_pii()`` still fire for phones/emails/UNIK
+    as the deterministic backstop.
+    """
+    sonnet_entities, sonnet_ok = _run_sonnet_name_extraction(text, lang)
+
+    if lang != "bg":
+        # Non-BG: Sonnet is the sole LLM-tier detector in this
+        # function. Regex + spaCy for the language (if any) run
+        # in pii.detect_pii.
+        return sonnet_entities
+
+    # BG dual-path — Sonnet is DEC-059 primary, spaCy is
+    # xx_ent_wiki_sm secondary (bg has no dedicated spaCy model).
+    spacy_entities, spacy_ok = _run_spacy_name_extraction(text, "bg")
+
+    if not sonnet_ok and not spacy_ok:
+        # Both detectors failed — fail-closed per DEC-020 /
+        # pre-v0.1 S04 so the external-search path aborts via
+        # the sentinel rather than leaking unscrubbed PII.
+        raise pii_module.PiiScrubFailed(
+            "BG dual-path PII scrub: Sonnet and spaCy both failed"
+        )
+
+    # Merge with case-insensitive de-dup by name text. Preserve
+    # ALL occurrences (start/end positions) because the caller's
+    # pseudonymize step walks entities end-to-start — duplicate
+    # ranges are already deduplicated downstream. What we dedupe
+    # here is the "same name string" across the two detectors so
+    # we don't spend two replacements on identical spans.
+    merged: list = []
+    seen_lower: set[str] = set()
+    for ent in (*sonnet_entities, *spacy_entities):
+        key = (ent["text"].casefold(), ent["start"], ent["end"])
+        # Use a compound key so two detectors finding the SAME
+        # text at the SAME position collapse, but the same name
+        # at two distinct positions survives.
+        if key in seen_lower:
+            continue
+        seen_lower.add(key)
+        merged.append(ent)
+    return merged
 
 
 def _scrub_pii(text: str, lang: str = "en") -> str:

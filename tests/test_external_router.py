@@ -962,6 +962,23 @@ class TestRouterTranslationPiiOrder:
       D-C1 posture, two-pass scrub is defense-in-depth).
     - Providers only see the EN text, never the raw BG."""
 
+    @pytest.fixture(autouse=True)
+    def _stub_sonnet_empty(self, monkeypatch):
+        """Stub llm_client.invoke to return an empty-names JSON array.
+
+        DEC-063 pending (BG dual-path): without this stub, the BG
+        path in _extract_names_via_llm would hit an unmocked Bedrock
+        client AND a missing EFS spaCy model — both legs failing
+        would raise PiiScrubFailed. Returning a successful empty
+        response keeps Sonnet's leg "ok" and lets spaCy's EFS
+        miss fail-open (Sonnet stands alone).
+        """
+        from contract_agent import llm_client
+        monkeypatch.setattr(
+            llm_client, "invoke",
+            lambda **kwargs: {"content": [{"type": "text", "text": "[]"}]},
+        )
+
     def test_en_query_skips_translation(
         self, monkeypatch, cache, budget,
     ):
@@ -1508,7 +1525,14 @@ class TestExtractNamesViaLlm:
             assert e["label"] == "PERSON"
 
     def test_bedrock_timeout_returns_empty_list(self, monkeypatch):
-        """On timeout, return [] so regex backstop still fires."""
+        """On timeout, return [] so regex backstop still fires.
+
+        Uses lang="en" — the BG dual-path raises PiiScrubFailed when
+        BOTH Sonnet AND spaCy fail (DEC-063 pending); the
+        "Sonnet-only" timeout-returns-empty semantic is preserved on
+        the non-BG path. BG-specific dual-path error behavior is
+        tested in TestBulgarianDualPath below.
+        """
         from contract_agent.data.external.router import (
             _extract_names_via_llm,
         )
@@ -1518,7 +1542,7 @@ class TestExtractNamesViaLlm:
             llm_client, "invoke",
             lambda **kwargs: (_ for _ in ()).throw(TimeoutError("timeout")),
         )
-        result = _extract_names_via_llm("Иван Петров работи в София", lang="bg")
+        result = _extract_names_via_llm("John Smith works in London", lang="en")
         assert result == []
 
     def test_malformed_json_returns_empty_list(self, monkeypatch):
@@ -1659,3 +1683,179 @@ class TestSonnetTimeoutValues:
         assert "Bulgarian" not in system
         assert "English" in system
         assert "legal-document search" in system
+
+
+# =============================================================
+# T11 — Bulgarian dual-path: Sonnet (primary) + spaCy xx (secondary)
+# DEC-063 pending.
+# =============================================================
+
+
+class TestBulgarianDualPath:
+    """_extract_names_via_llm must run BOTH Sonnet and spaCy for BG.
+
+    Policy:
+        Sonnet ok + spaCy ok   → merged union
+        Sonnet ok + spaCy fail → Sonnet result stands alone
+        Sonnet fail + spaCy ok → spaCy result stands alone
+        Sonnet fail + spaCy fail → raise PiiScrubFailed
+    """
+
+    def _stub_sonnet_success(self, monkeypatch, names):
+        """Patch llm_client.invoke to return a JSON array of names."""
+        from contract_agent import llm_client
+        import json as _json
+        monkeypatch.setattr(
+            llm_client, "invoke",
+            lambda **kwargs: {
+                "content": [{"type": "text", "text": _json.dumps(names)}]
+            },
+        )
+
+    def _stub_sonnet_failure(self, monkeypatch, exc=None):
+        """Patch llm_client.invoke to raise, simulating Bedrock outage."""
+        from contract_agent import llm_client
+        err = exc or TimeoutError("bedrock timeout")
+
+        def _raise(**kwargs):
+            raise err
+        monkeypatch.setattr(llm_client, "invoke", _raise)
+
+    def _stub_spacy_success(self, monkeypatch, person_texts):
+        """Patch pii._load_spacy_model to return a fake nlp that
+        finds PERSON entities matching the given texts in the input."""
+        from contract_agent.data import pii as pii_mod
+
+        class _FakeEnt:
+            def __init__(self, text, start, end):
+                self.text = text
+                self.label_ = "PERSON"
+                self.start_char = start
+                self.end_char = end
+
+        class _FakeDoc:
+            def __init__(self, text, names):
+                self.ents = []
+                for n in names:
+                    idx = text.find(n)
+                    if idx != -1:
+                        self.ents.append(_FakeEnt(n, idx, idx + len(n)))
+
+        class _FakeNlp:
+            def __init__(self, names):
+                self._names = names
+
+            def __call__(self, text):
+                return _FakeDoc(text, self._names)
+
+        monkeypatch.setattr(
+            pii_mod, "_load_spacy_model",
+            lambda lang="en": _FakeNlp(person_texts),
+        )
+
+    def _stub_spacy_failure(self, monkeypatch):
+        """Patch pii._load_spacy_model to raise PiiScrubFailed,
+        simulating EFS fallback chain exhaustion."""
+        from contract_agent.data import pii as pii_mod
+
+        def _raise(lang="en"):
+            raise pii_mod.PiiScrubFailed("EFS chain exhausted")
+        monkeypatch.setattr(pii_mod, "_load_spacy_model", _raise)
+
+    def test_both_succeed_results_merge(self, monkeypatch):
+        """Sonnet finds one name, spaCy finds another — union."""
+        from contract_agent.data.external.router import _extract_names_via_llm
+
+        text = "Иван Петров работи с Мария Георгиева в София"
+        self._stub_sonnet_success(monkeypatch, ["Иван Петров"])
+        self._stub_spacy_success(monkeypatch, ["Мария Георгиева"])
+
+        entities = _extract_names_via_llm(text, lang="bg")
+        names = {e["text"] for e in entities}
+        assert "Иван Петров" in names
+        assert "Мария Георгиева" in names
+
+    def test_both_succeed_duplicate_name_deduped(self, monkeypatch):
+        """When both detectors find the SAME name at the same span,
+        the merge keeps a single entity (case-insensitive equality)."""
+        from contract_agent.data.external.router import _extract_names_via_llm
+
+        text = "Иван Петров подписа договора"
+        self._stub_sonnet_success(monkeypatch, ["Иван Петров"])
+        self._stub_spacy_success(monkeypatch, ["иван петров"])  # lower-case
+
+        entities = _extract_names_via_llm(text, lang="bg")
+        # Two detections of the same span — dedup keeps one.
+        # (Both span (0,11) by the same casefold text.)
+        spans = [(e["start"], e["end"]) for e in entities]
+        assert spans.count((0, 11)) == 1
+
+    def test_sonnet_ok_spacy_fail_sonnet_stands_alone(self, monkeypatch):
+        """spaCy errors out → Sonnet result returned unchanged."""
+        from contract_agent.data.external.router import _extract_names_via_llm
+
+        text = "Иван Петров работи в София"
+        self._stub_sonnet_success(monkeypatch, ["Иван Петров"])
+        self._stub_spacy_failure(monkeypatch)
+
+        entities = _extract_names_via_llm(text, lang="bg")
+        names = {e["text"] for e in entities}
+        assert names == {"Иван Петров"}
+
+    def test_sonnet_fail_spacy_ok_spacy_stands_alone(self, monkeypatch):
+        """Sonnet errors out → spaCy result returned unchanged."""
+        from contract_agent.data.external.router import _extract_names_via_llm
+
+        text = "Иван Петров работи в София"
+        self._stub_sonnet_failure(monkeypatch)
+        self._stub_spacy_success(monkeypatch, ["Иван Петров"])
+
+        entities = _extract_names_via_llm(text, lang="bg")
+        names = {e["text"] for e in entities}
+        assert names == {"Иван Петров"}
+
+    def test_both_fail_raises_pii_scrub_failed(self, monkeypatch):
+        """Sonnet timeout + spaCy EFS chain exhausted → PiiScrubFailed."""
+        from contract_agent.data.external.router import _extract_names_via_llm
+        from contract_agent.data.pii import PiiScrubFailed
+
+        text = "Иван Петров работи в София"
+        self._stub_sonnet_failure(monkeypatch)
+        self._stub_spacy_failure(monkeypatch)
+
+        with pytest.raises(PiiScrubFailed):
+            _extract_names_via_llm(text, lang="bg")
+
+    def test_non_bg_language_does_not_invoke_spacy_dual_path(self, monkeypatch):
+        """For non-BG lang, _extract_names_via_llm must NOT call
+        _load_spacy_model (that's pii.detect_pii's responsibility).
+        This keeps non-BG cost unchanged vs. pre-Cycle-1 baseline."""
+        from contract_agent.data.external.router import _extract_names_via_llm
+        from contract_agent.data import pii as pii_mod
+
+        calls = {"count": 0}
+
+        def _count_call(lang="en"):
+            calls["count"] += 1
+            raise AssertionError("spaCy should not be loaded for non-BG")
+
+        monkeypatch.setattr(pii_mod, "_load_spacy_model", _count_call)
+        self._stub_sonnet_success(monkeypatch, ["John Smith"])
+
+        text = "John Smith works in London"
+        entities = _extract_names_via_llm(text, lang="en")
+        assert calls["count"] == 0
+        assert any(e["text"] == "John Smith" for e in entities)
+
+    def test_bg_both_fail_propagates_to_scrub_sentinel(self, monkeypatch):
+        """End-to-end: when BG dual-path raises PiiScrubFailed, the
+        outer _scrub_pii catches it and returns the sentinel. This
+        verifies the router's fail-closed boundary still closes on
+        the new exception type."""
+        from contract_agent.data.external import router as router_mod
+
+        self._stub_sonnet_failure(monkeypatch)
+        self._stub_spacy_failure(monkeypatch)
+
+        result = router_mod._scrub_pii("Иван Петров", lang="bg")
+        assert result == router_mod._PII_SCRUB_FAILED_SENTINEL
