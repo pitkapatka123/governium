@@ -26,6 +26,8 @@ import re
 import json
 import uuid
 import os
+import gc
+import time
 import logging
 import threading
 from collections import OrderedDict
@@ -189,8 +191,21 @@ def _load_from_efs(model_name: str):
     import glob
 
     flat_path = os.path.join(_EFS_MODEL_ROOT, model_name)
+    # Observability (Cycle 1 P2-a): measure the spacy.load() wall
+    # clock so operators can page on EFS-throughput regressions via a
+    # CloudWatch metric filter on the "spacy_model_load" event line.
+    # We log ONLY the model name, duration, and which layout variant
+    # served the load (flat vs nested glob fallback). No user text,
+    # no tenant id, no PII.
     try:
-        return spacy.load(flat_path)
+        t0 = time.monotonic()
+        result = spacy.load(flat_path)
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        logger.info(
+            "spacy_model_load model_name=%s duration_ms=%d path_variant=flat",
+            model_name, duration_ms,
+        )
+        return result
     except OSError as flat_err:
         # spaCy raises OSError with codes like "[E053] Could not read
         # meta.json". Glob one level deep for a versioned subdir that
@@ -209,7 +224,14 @@ def _load_from_efs(model_name: str):
             "using nested versioned subdir %s",
             model_name, type(flat_err).__name__, nested_dir,
         )
-        return spacy.load(nested_dir)
+        t0 = time.monotonic()
+        result = spacy.load(nested_dir)
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        logger.info(
+            "spacy_model_load model_name=%s duration_ms=%d path_variant=nested",
+            model_name, duration_ms,
+        )
+        return result
 
 
 def _load_spacy_model(lang: str = "en"):
@@ -304,9 +326,23 @@ def _load_spacy_model(lang: str = "en"):
         with _CACHE_LOCK:
             _MODEL_CACHE[cache_key] = loaded
             _MODEL_CACHE.move_to_end(cache_key)
+            evicted_any = False
             while len(_MODEL_CACHE) > _LRU_CAPACITY:
                 _MODEL_CACHE.popitem(last=False)
-            return loaded
+                evicted_any = True
+        # RSS-drift defense (Cycle 1 P1-b). spaCy ``Language`` objects
+        # hold C-extension buffers (thinc, Cython) that generational GC
+        # only reclaims on a minor-GC pass. Under sustained multilingual
+        # traffic the evicted Language would linger across several
+        # invocations, pushing resident set past the 5-model bound
+        # we rely on to size Lambda memory. An explicit ``gc.collect()``
+        # immediately after eviction forces reclamation and keeps the
+        # cache's steady-state RSS tight. No correctness impact — pure
+        # memory hygiene. Runs OUTSIDE the cache lock so hot-path
+        # readers don't block on full-GC pause.
+        if evicted_any:
+            gc.collect()
+        return loaded
 
 
 def _reset_spacy_cache() -> None:
@@ -327,10 +363,10 @@ def _reset_spacy_cache() -> None:
 # that `detect_pii` continues to run the regex backstop in
 # ingestion contexts where fail-open is policy.
 #
-# Legacy `_models` dict retained for backward-compatible test
-# monkeypatching — it is NOT the source of truth for caching;
-# _MODEL_CACHE is. Mutations here have no effect on the LRU.
-_models: dict = {}
+# (T04 cleanup: the previously-retained ``_models`` legacy dict was
+# removed. Grep confirmed zero production callers; the only import
+# was an unused one in ``tests/test_pii.py``. The live LRU is
+# ``_MODEL_CACHE`` above.)
 
 
 def _get_model(lang: str = "en"):

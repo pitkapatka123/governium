@@ -29,3 +29,33 @@ def _reset_store_singletons():
     from contract_agent.data.pii import _reset_pii_store_singleton as reset_pii
     reset_dynamo()
     reset_pii()
+
+
+@pytest.fixture(autouse=True)
+def _reset_spacy_cache_global():
+    """Clear the pii._MODEL_CACHE LRU and per-language loading locks
+    between EVERY test (Cycle 1 T08 — hoisted from a class-scoped
+    autouse inside TestLoadSpacyModelEfs).
+
+    Why module-level autouse rather than keeping it scoped:
+      - Other test classes (TestBulgarianDualPath, TestRouterTranslationPiiOrder)
+        patch pii._load_spacy_model directly with MagicMock-style
+        fakes. Today those tests don't touch the cache, but a future
+        refactor that removes the patch or calls the real loader
+        could pick up a stale Language object cached by an earlier
+        test and either crash (because spaCy is not installed in CI)
+        or silently succeed against the WRONG model.
+      - Cleanup is trivial: clearing an OrderedDict and a dict of
+        locks is O(k) for k ≤ 5. Negligible per-test overhead.
+      - Defensive: protects the LRU-semantics tests in
+        TestLoadSpacyModelEfs even if their class-level autouse is
+        ever accidentally removed or shadowed.
+
+    No clash with other autouses — this fixture only touches
+    pii._MODEL_CACHE and pii._LOADING_LOCKS, both of which are
+    independent of the DynamoStore / DynamoPiiStore state cleared
+    by _reset_store_singletons."""
+    from contract_agent.data.pii import _reset_spacy_cache
+    _reset_spacy_cache()
+    yield
+    _reset_spacy_cache()

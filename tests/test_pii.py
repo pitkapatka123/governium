@@ -31,7 +31,6 @@ from contract_agent.data.pii import (
     _UNIK_RE,
     _PHONE_RE,
     _EMAIL_RE,
-    _models,
 )
 
 
@@ -608,11 +607,50 @@ class TestLoadSpacyModelEfs:
         # Cache now holds 5 entries
         assert set(_MODEL_CACHE.keys()) == {"en", "fr", "es", "it", "pt"}
 
-        # 6th distinct language load — the oldest ("en") is evicted.
+        # 6th distinct language load — the oldest ("en") is evicted,
+        # and the remaining entries preserve FIFO insertion order with
+        # "nl" at the MRU tail. Asserting the full ordered key list
+        # (not just "en not in cache") catches regressions where
+        # eviction or recency-refresh logic silently diverges from
+        # OrderedDict semantics.
         _load_spacy_model("nl")
+        assert list(_MODEL_CACHE.keys()) == ["fr", "es", "it", "pt", "nl"]
         assert "en" not in _MODEL_CACHE
-        assert "nl" in _MODEL_CACHE
-        assert len(_MODEL_CACHE) == 5
+
+    def test_lru_eviction_respects_recency_refresh(self, monkeypatch):
+        """Cycle 1 T02 — LRU is access-order, not insert-order (FIFO).
+
+        Strengthens the recency-refresh contract: after filling the
+        cache with [en, fr, es, it, pt], TOUCH "en" (re-access) to
+        promote it to MRU. The 6th distinct load ("nl") must then
+        evict "fr" — the oldest by access order — NOT "en" (the
+        oldest by insert order). A FIFO-by-insertion implementation
+        would evict "en" and pass the simpler "plus-one" eviction
+        test; this one catches that regression."""
+        from contract_agent.data.pii import _load_spacy_model, _MODEL_CACHE
+
+        load_map = {
+            "en_core_web_sm": "EN",
+            "fr_core_news_sm": "FR",
+            "es_core_news_sm": "ES",
+            "it_core_news_sm": "IT",
+            "pt_core_news_sm": "PT",
+            "nl_core_news_sm": "NL",
+        }
+        self._install_fake_spacy(monkeypatch, load_map)
+
+        for lang in ["en", "fr", "es", "it", "pt"]:
+            _load_spacy_model(lang)
+        # Re-access "en" — must be a cache HIT that moves it to MRU.
+        _load_spacy_model("en")
+        # After the refresh, insert order was {fr, es, it, pt, en}
+        # with "fr" now the LRU (oldest by access).
+        _load_spacy_model("nl")
+        # Full ordering asserted: "fr" evicted, "en" survives, "nl"
+        # is the newest at the tail.
+        assert list(_MODEL_CACHE.keys()) == ["es", "it", "pt", "en", "nl"]
+        assert "fr" not in _MODEL_CACHE
+        assert "en" in _MODEL_CACHE
 
     def test_lru_hit_refreshes_recency(self, monkeypatch):
         """Hitting an entry moves it to MRU so it survives eviction."""
@@ -794,3 +832,119 @@ class TestLoadSpacyModelEfs:
         # No nested meta.json exists, so glob returns empty → re-raise.
         with pytest.raises(OSError):
             pii_mod._load_from_efs("en_core_web_sm")
+
+    def test_load_from_efs_flat_path_composition_is_under_efs_root(
+        self, tmp_path, monkeypatch
+    ):
+        """Cycle 1 T05 — _load_from_efs must compose the flat path as
+        ``<_EFS_MODEL_ROOT>/<model_name>``.
+
+        The earlier tests fake spacy.load via basename inspection,
+        which would tolerate an off-by-one in ``os.path.join`` (e.g.
+        concatenating without separator, or accidentally doubling
+        the root). Here we capture the FULL path string as passed
+        to ``spacy.load`` and assert it:
+          1. starts with the patched EFS root (no stray prefix), and
+          2. ends with the exact model name (no double-join, no
+             trailing separator drift).
+        """
+        import os
+        import sys
+        import types
+        from contract_agent.data import pii as pii_mod
+
+        # Point loader at a bespoke root so we can assert composition.
+        monkeypatch.setattr(pii_mod, "_EFS_MODEL_ROOT", str(tmp_path))
+
+        captured_paths: list = []
+        SENTINEL = object()
+
+        def _fake_load(path):
+            # Record path EXACTLY as received — no normalization.
+            captured_paths.append(str(path))
+            return SENTINEL
+
+        fake = types.ModuleType("spacy")
+        fake.load = _fake_load
+        monkeypatch.setitem(sys.modules, "spacy", fake)
+
+        result = pii_mod._load_from_efs("en_core_web_sm")
+        assert result is SENTINEL
+
+        # Full path composition assertion: <root>/en_core_web_sm.
+        assert len(captured_paths) == 1
+        composed = captured_paths[0]
+        expected = os.path.join(str(tmp_path), "en_core_web_sm")
+        assert composed == expected, (
+            f"Flat path composition drift: expected {expected!r}, "
+            f"got {composed!r}"
+        )
+        assert composed.startswith(str(tmp_path)), (
+            f"Composed path does not start with EFS root "
+            f"({str(tmp_path)!r}): {composed!r}"
+        )
+        assert composed.endswith("en_core_web_sm"), (
+            f"Composed path does not end with model name: "
+            f"{composed!r}"
+        )
+
+    def test_load_spacy_model_fr_fallback_path_composition(
+        self, tmp_path, monkeypatch
+    ):
+        """Cycle 1 T05 — fallback chain path composition for a
+        non-EN language.
+
+        When the FR primary ``fr_core_news_sm`` is missing on EFS
+        and the loader falls through to ``xx_ent_wiki_sm``, BOTH
+        spacy.load calls must compose their paths under the
+        same EFS root with the exact model-name suffix. An
+        off-by-one in the join would fail here; the earlier
+        basename-only fake would not catch it."""
+        import os
+        import sys
+        import types
+        from contract_agent.data import pii as pii_mod
+        from contract_agent.data.pii import _load_spacy_model
+
+        monkeypatch.setattr(pii_mod, "_EFS_MODEL_ROOT", str(tmp_path))
+
+        captured_paths: list = []
+        SENTINEL = object()
+
+        def _fake_load(path):
+            path_str = str(path)
+            captured_paths.append(path_str)
+            # Primary FR path fails; xx fallback succeeds.
+            if path_str.endswith("fr_core_news_sm"):
+                raise OSError("[E050] Can't find model 'fr_core_news_sm'")
+            return SENTINEL
+
+        fake = types.ModuleType("spacy")
+        fake.load = _fake_load
+        monkeypatch.setitem(sys.modules, "spacy", fake)
+
+        # No nested versioned subdirs exist — flat path is the only
+        # option and the primary will surface OSError to trigger the
+        # xx fallback in _load_spacy_model.
+        nlp = _load_spacy_model("fr")
+        assert nlp is SENTINEL
+
+        # Two spacy.load calls: FR primary (failed), then xx fallback.
+        assert len(captured_paths) == 2
+        fr_path, xx_path = captured_paths
+        expected_fr = os.path.join(str(tmp_path), "fr_core_news_sm")
+        expected_xx = os.path.join(str(tmp_path), "xx_ent_wiki_sm")
+        assert fr_path == expected_fr, (
+            f"FR primary path composition drift: {fr_path!r} != "
+            f"{expected_fr!r}"
+        )
+        assert xx_path == expected_xx, (
+            f"xx fallback path composition drift: {xx_path!r} != "
+            f"{expected_xx!r}"
+        )
+        # Belt-and-braces: both start with the root and end with
+        # their model suffix.
+        assert fr_path.startswith(str(tmp_path))
+        assert xx_path.startswith(str(tmp_path))
+        assert fr_path.endswith("fr_core_news_sm")
+        assert xx_path.endswith("xx_ent_wiki_sm")

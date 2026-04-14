@@ -14,12 +14,18 @@
 # via a chromadb-scoped access point).
 #
 # spaCy models live on EFS at /mnt/efs/models/spacy/{model_name}/
-# (DEC-063 pending). The image only ships the spaCy library; all
-# 22+1 per-language models and the xx_ent_wiki_sm multilingual
-# fallback are loaded at runtime via pii._load_spacy_model. This
-# keeps the image small (~15-20 MB smaller than the previous
-# en_core_web_sm bundle) and lets the model roster be updated
-# without rebuilding the container.
+# (DEC-063 pending). The image no longer bundles any spaCy language
+# models; all 22 per-language models plus the xx_ent_wiki_sm
+# multilingual fallback are loaded at runtime from EFS via
+# pii._load_spacy_model with an LRU cache.
+#
+# Cold-start impact: the dominant factor remains EFS mount
+# attachment (~200-500 ms one-time at container init), which was
+# already present for ChromaDB and is unchanged by Option X. The
+# image-footprint change from removing ~15-20 MB of language-model
+# data is negligible relative to the ~3.9 GB image total. The real
+# benefit of EFS-resident models is operational: the roster can be
+# updated without rebuilding the container.
 # ============================================================
 
 # Pinned to SHA256 manifest digest (DEC-040 hardened 2026-04-12).

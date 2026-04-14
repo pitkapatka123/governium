@@ -966,12 +966,36 @@ class TestRouterTranslationPiiOrder:
     def _stub_sonnet_empty(self, monkeypatch):
         """Stub llm_client.invoke to return an empty-names JSON array.
 
-        DEC-063 pending (BG dual-path): without this stub, the BG
-        path in _extract_names_via_llm would hit an unmocked Bedrock
-        client AND a missing EFS spaCy model — both legs failing
-        would raise PiiScrubFailed. Returning a successful empty
-        response keeps Sonnet's leg "ok" and lets spaCy's EFS
-        miss fail-open (Sonnet stands alone).
+        WHY this class-wide autouse stub exists (Cycle 1 T09 audit):
+          Every test in this class exercises ``search_external`` which
+          calls ``_scrub_pii`` → ``_extract_names_via_llm`` for both
+          the BG-side (pre-translation) and EN-side (post-translation)
+          scrubs. That path hits ``_run_sonnet_name_extraction`` which
+          calls ``llm_client.invoke``. In a test environment there is
+          NO real Bedrock client, so without this stub every test
+          in the class would either crash on AWS credential resolution
+          or silently return ``(entities=[], ok=False)``.
+
+          For the BG path the "Sonnet fail + spaCy fail" cell of the
+          error-policy table raises ``PiiScrubFailed`` (because EFS
+          has no spaCy model in the test env either), which would
+          cause the outer ``_scrub_pii`` to return the sentinel and
+          ``search_external`` to abort with ``status="pii_scrub_failed"``.
+          None of the tests in this class care about that sentinel —
+          they assert ordering (scrub before translate) and provider
+          inputs. So the stub returns a SUCCESSFUL empty-names response
+          to keep Sonnet's leg "ok", spaCy fails fail-open, and the
+          translation / provider-call paths we actually test run to
+          completion.
+
+          Each test that ALSO patches detect_pii or _translate_query_to_en
+          does so on top of this baseline — the stub does not hide any
+          assertion those tests depend on, it only neutralises the
+          unrelated Bedrock side effect.
+
+          If a future test in this class needs a non-empty Sonnet
+          response, override it per-test rather than removing this
+          autouse — removing it would break the other three.
         """
         from contract_agent import llm_client
         monkeypatch.setattr(
@@ -1789,6 +1813,102 @@ class TestBulgarianDualPath:
         # (Both span (0,11) by the same casefold text.)
         spans = [(e["start"], e["end"]) for e in entities]
         assert spans.count((0, 11)) == 1
+
+    def test_dedup_same_span_same_casing_collapses(self, monkeypatch):
+        """Cycle 1 T06 — identical span + identical casing across
+        Sonnet and spaCy merges to a single entity.
+
+        Guards against a regression where the merge key becomes
+        positional-only (or becomes solely name-based with the
+        position stripped) and lets two detectors silently
+        double-count the SAME span. Both detectors emit 'Петров'
+        at exactly (0, 6) with identical Cyrillic casing; result
+        count must be 1."""
+        from contract_agent.data.external.router import _extract_names_via_llm
+
+        # Text starts with bare "Петров" so the span is (0, 6).
+        text = "Петров подписа договора"
+        # Sonnet + spaCy both emit the same name at the same span
+        # with identical casing.
+        self._stub_sonnet_success(monkeypatch, ["Петров"])
+        self._stub_spacy_success(monkeypatch, ["Петров"])
+
+        entities = _extract_names_via_llm(text, lang="bg")
+        # The compound dedup key is (casefold(text), start, end) so
+        # two identical detections of (0,6,"Петров") must collapse
+        # into exactly ONE entry. If someone ever switches the key
+        # to something weaker (e.g. just text, or skips one of the
+        # detectors), this assertion surfaces the regression.
+        same_span_entries = [
+            e for e in entities
+            if e["start"] == 0 and e["end"] == 6 and e["text"] == "Петров"
+        ]
+        assert len(same_span_entries) == 1, (
+            f"Expected exactly 1 dedup-collapsed entity for the "
+            f"same-span same-casing case. Got: {entities}"
+        )
+
+    def test_dedup_different_span_survives(self, monkeypatch):
+        """Cycle 1 T06 — same name at DIFFERENT positions must
+        NOT be collapsed.
+
+        Guards against over-dedup where the merge key ignores
+        position (e.g. keys on text only). Sonnet and spaCy both
+        emit 'Петров' but at distinct spans — the two occurrences
+        must both survive because pseudonymize walks entities
+        end-to-start and needs BOTH spans to blot out both
+        occurrences."""
+        from contract_agent.data.external.router import _extract_names_via_llm
+
+        # "Петров" appears at (0,6) and again at (15,21).
+        text = "Петров срещна Петров днес"
+        # Verify the positions we rely on.
+        assert text.index("Петров") == 0
+        assert text.index("Петров", 6) == 14  # sanity-check the input
+
+        # Sonnet finds the first occurrence, spaCy finds the second.
+        self._stub_sonnet_success(monkeypatch, ["Петров"])
+        # _stub_spacy_success.find() returns the FIRST match. To cover
+        # the second occurrence we replace the spacy fixture inline
+        # with one whose entities explicitly span (14,20).
+        from contract_agent.data import pii as pii_mod
+
+        class _FakeEnt:
+            def __init__(self, text, start, end):
+                self.text = text
+                self.label_ = "PERSON"
+                self.start_char = start
+                self.end_char = end
+
+        class _FakeDoc:
+            def __init__(self):
+                # Second "Петров" occurrence at positions 14..20.
+                self.ents = [_FakeEnt("Петров", 14, 20)]
+
+        class _FakeNlp:
+            def __call__(self, t):
+                return _FakeDoc()
+
+        monkeypatch.setattr(
+            pii_mod, "_load_spacy_model",
+            lambda lang="en": _FakeNlp(),
+        )
+
+        entities = _extract_names_via_llm(text, lang="bg")
+        spans = sorted((e["start"], e["end"]) for e in entities)
+        # Both spans survive because dedup is keyed on
+        # (casefold(text), start, end) — same text, DIFFERENT spans
+        # is two distinct keys.
+        assert (0, 6) in spans, (
+            f"Sonnet's (0,6) occurrence was over-deduped away. "
+            f"Entities: {entities}"
+        )
+        assert (14, 20) in spans, (
+            f"spaCy's (14,20) occurrence was over-deduped away. "
+            f"Entities: {entities}"
+        )
+        # Exactly two survivors.
+        assert len([e for e in entities if e["text"] == "Петров"]) == 2
 
     def test_sonnet_ok_spacy_fail_sonnet_stands_alone(self, monkeypatch):
         """spaCy errors out → Sonnet result returned unchanged."""
