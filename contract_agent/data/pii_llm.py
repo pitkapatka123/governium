@@ -23,7 +23,9 @@ directly affects RBAC. This is the primary reason for using Opus.
 """
 
 import re
+import math
 import json
+import hashlib
 import logging
 from dataclasses import dataclass, field
 
@@ -66,23 +68,38 @@ _MAX_OUTPUT_TOKENS = 8192
 _INVOKE_TIMEOUT = 60.0
 
 # ============================================================
-# Opus input-size guard (Cycle 2)
+# Opus input-size guard (Cycle 2, F01 multilingual)
 # ============================================================
 # Anthropic's claude-opus-4-6 has a 200K input context window. A 200+
 # page document chunked at ~1000 chars per chunk would blow past this,
 # costing $0.975 + 60 seconds for a guaranteed failure that only
 # surfaces as a timeout error.
 #
-# Approach: estimate tokens via len(text) / 4 — the ratio that holds
-# for most English + Latin-script text. Ingestion input is either
-# natively English or was translated to English upstream, so the
-# English ratio is the right one. Sum over all chunks plus the system
-# prompt length.
+# F01 (Cycle 2 audit fix): token estimation is now LANGUAGE-AWARE.
+# The previous len(text) // 4 divisor holds for English + Latin-script
+# text but under-estimates dangerously for denser scripts:
+#   - CJK ideographs (Chinese, Japanese, Korean) carry ~0.7-1.5 tokens
+#     PER character — divisor 1.5 is the right ratio.
+#   - Cyrillic / Arabic have finer-grained BPE than Latin: divisor 2.
+#   - Unknown / mixed scripts: divisor 2 (conservative — better to
+#     over-estimate and split unnecessarily than silently exceed the
+#     context window and waste the Opus call).
+#
+# The previous docstring falsely claimed ingestion text is pre-translated
+# to English. It isn't — ingest.py never translates. DEC-063 requires
+# multilingual handling, so for a 100K-char CJK document the old estimator
+# reported 25K tokens while the true count is 150-200K, silently masking
+# context-window overflow for exactly the multilingual target. F01 fixes
+# the estimator and corrects the docstring.
+#
+# Sum over all chunks plus the system prompt length.
 #
 # _OPUS_INPUT_SOFT_CAP_TOKENS: above this, split the chunk list into
 # halves and recurse once. Each half is analyzed independently and
 # results are merged. 150K leaves ~50K headroom for the system prompt
-# plus the JSON completion.
+# plus the JSON completion. F01 does NOT change the cap — it changes
+# the estimator, so for non-EN docs the cap now triggers EARLIER
+# (correct behavior) without altering EN headroom assumptions.
 #
 # _OPUS_INPUT_HARD_CAP_TOKENS: refuse to call Opus above this even
 # after splitting. Defense against infinite recursion when a single
@@ -96,24 +113,135 @@ _OPUS_INPUT_SOFT_CAP_TOKENS = 150_000
 _OPUS_INPUT_HARD_CAP_TOKENS = 180_000
 _MAX_OPUS_SPLIT_DEPTH = 1
 
+# F01: per-language char/token divisors (load-bearing — a smaller
+# divisor means MORE tokens per char, triggering the cap EARLIER).
+#
+#   EN / Latin  -> 4     (one token per ~4 Latin characters — BPE baseline)
+#   CJK         -> 1.5   (ideographs are token-dense; ~1.5 chars per token)
+#   bg/ar/other -> 2     (Cyrillic/Arabic BPE is finer than Latin)
+#   unknown     -> 2     (CONSERVATIVE default — do NOT raise to 4 without a
+#                         DEC change; missing the cap on an untagged dense
+#                         script wastes $0.975 and a timeout)
+#
+# DEC-063 multilingual target requires these to be accurate. This table
+# is NOT a performance knob — it's a correctness guard against silent
+# context-window overflow.
+_DIVISOR_EN = 4.0
+_DIVISOR_CJK = 1.5
+_DIVISOR_OTHER = 2.0
+_DIVISOR_UNKNOWN = 2.0
+
+
+def _detect_script_for_estimation(text: str) -> str:
+    """Lightweight Unicode-range dominance check for token estimation.
+
+    Returns one of: "en", "cjk", "bg", "ar", "unknown".
+
+    This is an INLINE detector (not imported from pii.detect_language)
+    because pii.detect_language folds "unknown" into "en" — which would
+    let unknown scripts fall back to divisor 4 and silently exceed the
+    context window. For the estimator we need to distinguish "dominantly
+    Latin" from "no recognized script", so we add an explicit Latin check
+    and separate "unknown" bucket. The 30% density threshold matches
+    detect_language. Priority: CJK > Cyrillic > Arabic > Latin > unknown.
+
+    Covered ranges:
+      CJK ideographs  U+4E00..U+9FFF, U+3400..U+4DBF
+      Hiragana        U+3040..U+309F
+      Katakana        U+30A0..U+30FF
+      Hangul syllables U+AC00..U+D7AF
+      Cyrillic         U+0400..U+04FF
+      Arabic           U+0600..U+06FF, U+0750..U+077F, U+FB50..U+FDFF
+      Basic Latin      U+0020..U+007E (printable ASCII, excluding control)
+      Latin-1 Supp.    U+00A0..U+00FF (accented Latin)
+    """
+    if not text:
+        return "unknown"
+    non_ws = 0
+    cjk = 0
+    cyrillic = 0
+    arabic = 0
+    latin = 0
+    for c in text:
+        if c.isspace():
+            continue
+        non_ws += 1
+        cp = ord(c)
+        if (0x4E00 <= cp <= 0x9FFF
+                or 0x3400 <= cp <= 0x4DBF
+                or 0x3040 <= cp <= 0x309F  # Hiragana
+                or 0x30A0 <= cp <= 0x30FF  # Katakana
+                or 0xAC00 <= cp <= 0xD7AF  # Hangul
+                or 0xF900 <= cp <= 0xFAFF):
+            cjk += 1
+        elif 0x0400 <= cp <= 0x04FF:
+            cyrillic += 1
+        elif (0x0600 <= cp <= 0x06FF
+              or 0x0750 <= cp <= 0x077F
+              or 0xFB50 <= cp <= 0xFDFF):
+            arabic += 1
+        elif (0x0020 <= cp <= 0x007E
+              or 0x00A0 <= cp <= 0x00FF):
+            latin += 1
+    if non_ws == 0:
+        return "unknown"
+    threshold = 0.3
+    # Priority order: dense script wins (CJK triggers tightest estimator).
+    if cjk / non_ws > threshold:
+        return "cjk"
+    if cyrillic / non_ws > threshold:
+        return "bg"
+    if arabic / non_ws > threshold:
+        return "ar"
+    if latin / non_ws > threshold:
+        return "en"
+    return "unknown"
+
 
 def _estimate_tokens(text: str) -> int:
-    """Approximate token count via len(text) / 4.
+    """Estimate tokens via per-language char/token ratio.
 
-    This is the standard English + Latin-script ratio. Ingestion text
-    is either natively English or pre-translated to English, so the
-    English ratio applies. Empty strings return 0.
+    Divisors (F01 Cycle 2):
+        EN / Latin      -> 4     (BPE baseline)
+        CJK (zh/ja/ko)  -> 1.5   (ideographs are token-dense)
+        bg / ar / other -> 2     (Cyrillic/Arabic)
+        unknown         -> 2     (conservative default)
+
+    Under-estimates are DANGEROUS — they mask context-window overflow
+    so the Opus call proceeds, wastes $0.975, and fails at 60s timeout.
+    Over-estimates are CHEAP — they cause unnecessary chunk-list splits.
+    Therefore the unknown fallback is deliberately conservative (divisor
+    2). Do NOT optimize this back to 4 without a DEC change — missing
+    the cap on an untagged dense script is a correctness regression.
+
+    The previous implementation assumed Latin input. It didn't — nothing
+    in ingest.py translates upstream. DEC-063 multilingual documents
+    (CJK, Cyrillic, Arabic) were silently under-counted.
+
+    Uses math.ceil so a non-empty string always returns >= 1 token.
+    Empty strings return 0.
     """
     if not text:
         return 0
-    return len(text) // 4
+    script = _detect_script_for_estimation(text)
+    if script == "en":
+        divisor = _DIVISOR_EN
+    elif script == "cjk":
+        divisor = _DIVISOR_CJK
+    elif script in ("bg", "ar"):
+        divisor = _DIVISOR_OTHER
+    else:  # "unknown" — conservative fallback
+        divisor = _DIVISOR_UNKNOWN
+    return math.ceil(len(text) / divisor)
 
 
 def _estimate_chunks_tokens(chunks: list[dict]) -> int:
     """Sum token estimates across all chunks plus the system prompt.
 
-    Each chunk's ``text`` field is summed via _estimate_tokens; the
-    system prompt is fixed and counted once. Chunk boundary markers
+    Each chunk's ``text`` field is summed via _estimate_tokens (language
+    detected per-chunk — a document may mix languages across chunks,
+    so we do NOT cache detection across chunks). The system prompt is
+    fixed English text and counted once. Chunk boundary markers
     (``--- CHUNK N ---``, ``<document_content>``) add constant overhead
     per chunk — roughly 10 tokens per chunk for the marker lines.
     """
@@ -122,6 +250,20 @@ def _estimate_chunks_tokens(chunks: list[dict]) -> int:
         total += _estimate_tokens(chunk.get("text", ""))
         total += 10  # marker overhead per chunk
     return total
+
+
+def _hash_filename(filename: str) -> str:
+    """Derive a non-PII surrogate for filenames in log records (S02 cleanup).
+
+    Returns the first 16 hex chars of SHA-256(filename). This preserves
+    enough uniqueness for operators to correlate log events across a
+    single ingestion without leaking the name (which may contain PII
+    such as contract party names or project codes). Deterministic per
+    filename so the same document correlates across multiple log events.
+    """
+    if not filename:
+        return ""
+    return hashlib.sha256(filename.encode("utf-8")).hexdigest()[:16]
 
 _SYSTEM_PROMPT = """\
 You are a document intelligence system for a construction contract analysis platform.
@@ -440,7 +582,15 @@ def _analyze_with_guard(
             second_half, filename, tenant_id,
             depth=depth + 1, chunk_index_offset=chunk_index_offset + mid,
         )
-        return _merge_split_results(r1, r2)
+        return _merge_split_results(
+            r1, r2,
+            r1_chunk_count=len(first_half),
+            r2_chunk_count=len(second_half),
+            r1_offset=chunk_index_offset,
+            r2_offset=chunk_index_offset + mid,
+            filename=filename,
+            tenant_id=tenant_id,
+        )
 
     # Under the soft cap — normal single-call path.
     return _invoke_opus_once(
@@ -470,8 +620,14 @@ def _skip_opus_too_large(
     # Note: we name the field ``source_filename`` (not ``filename``)
     # because ``filename`` is a reserved LogRecord attribute (it holds
     # the Python source file the log originated from). Using it in
-    # extra= raises KeyError. ``source_filename`` is unambiguous and
-    # still machine-parseable by CloudWatch metric filters.
+    # extra= raises KeyError. ``source_filename_hash`` is unambiguous
+    # and still machine-parseable by CloudWatch metric filters.
+    #
+    # S02 (Cycle 2 audit cleanup): the raw filename can contain PII
+    # (contract party names, project codes, author initials). We emit
+    # only the first 16 hex chars of its SHA-256 so operators retain
+    # enough signal to correlate across events without exporting names
+    # to CloudWatch Logs.
     logger.warning(
         "DEC-060 Opus analysis skipped — chunk too large",
         extra={
@@ -481,7 +637,7 @@ def _skip_opus_too_large(
             "chunk_count": len(chunks),
             "depth": depth,
             "tenant_id": tenant_id,
-            "source_filename": filename,
+            "source_filename_hash": _hash_filename(filename),
         },
     )
     return DocumentAnalysisResult(
@@ -494,6 +650,13 @@ def _skip_opus_too_large(
 def _merge_split_results(
     r1: DocumentAnalysisResult,
     r2: DocumentAnalysisResult,
+    *,
+    r1_chunk_count: int = 0,
+    r2_chunk_count: int = 0,
+    r1_offset: int = 0,
+    r2_offset: int = 0,
+    filename: str = "",
+    tenant_id: str = "",
 ) -> DocumentAnalysisResult:
     """Merge two DocumentAnalysisResults from a split Opus analysis.
 
@@ -504,15 +667,39 @@ def _merge_split_results(
 
       - success: True if either half succeeded. A partial analysis is
         still useful — the caller merges what we got with regex PII.
-      - document_type: taken from r1 (first half is usually more
-        representative of the document's nature for construction
-        contracts). Could be improved by voting but not worth the
-        complexity given how rare split cases are.
-      - is_valid_document: True if either half is valid.
+        Graceful degradation is preserved. But when only one half
+        succeeded, we emit an ``opus_partial_coverage`` log event so
+        operators get a CloudWatch signal that some chunks were NOT
+        classified by Opus and will fall through to
+        ``SENSITIVITY_DEFAULT=INTERNAL`` via ``get_sensitivity_for_chunk``
+        (F03 Cycle 2 audit fix — previously silent).
+      - document_type: taken from r1 if r1 succeeded, else r2. Could
+        be improved by voting but not worth the complexity given how
+        rare split cases are.
+      - is_valid_document: True if either SUCCESSFUL half is valid.
+        A failed half's default is_valid_document=True MUST NOT bleed
+        through and mask a successful half's False (F02 Cycle 2 audit
+        fix — previously any failure falsely preserved validity).
       - validation_reasoning: concatenated with a separator.
       - error: concatenated if both failed; otherwise None.
+
+    The per-half keyword arguments (``r1_chunk_count``, ``r2_chunk_count``,
+    ``r1_offset``, ``r2_offset``, ``filename``, ``tenant_id``) are used
+    only for the opus_partial_coverage log event's uncovered-chunks
+    accounting. They are not part of the merge semantics. Defaults
+    preserve backward-compat for any existing caller that does not pass
+    them (the log event simply lacks uncovered-chunk details).
     """
     success = r1.success or r2.success
+
+    # F02: is_valid_document must only reflect SUCCESSFUL halves.
+    # A failed half's default True must NOT mask a successful half's False.
+    # Mirrors the document_type policy already used below.
+    is_valid_document = (
+        (r1.is_valid_document if r1.success else False)
+        or (r2.is_valid_document if r2.success else False)
+    )
+
     reasoning_parts = []
     if r1.validation_reasoning:
         reasoning_parts.append(r1.validation_reasoning)
@@ -525,6 +712,35 @@ def _merge_split_results(
         parts = [e for e in (r1.error, r2.error) if e]
         error = " | ".join(parts) if parts else "both halves failed"
 
+    # F03: structured observability for partial-coverage splits.
+    # When exactly one half succeeded, chunks in the failed half are NOT
+    # classified by Opus — they silently fall back to SENSITIVITY_DEFAULT
+    # (INTERNAL). Previously this was invisible; now we emit a structured
+    # log event with the uncovered chunk indices so operators can alarm
+    # on sustained partial-coverage rates per tenant.
+    if success and (not r1.success or not r2.success):
+        if not r1.success:
+            uncovered_indices = list(
+                range(r1_offset, r1_offset + r1_chunk_count)
+            )
+            reason = "opus_call_failed_on_first_half"
+        else:
+            uncovered_indices = list(
+                range(r2_offset, r2_offset + r2_chunk_count)
+            )
+            reason = "opus_call_failed_on_second_half"
+        logger.warning(
+            "DEC-060 Opus partial coverage — some chunks default to INTERNAL",
+            extra={
+                "event": "opus_partial_coverage",
+                "reason": reason,
+                "uncovered_chunk_count": len(uncovered_indices),
+                "uncovered_chunk_indices": uncovered_indices,
+                "tenant_id": tenant_id,
+                "source_filename_hash": _hash_filename(filename),
+            },
+        )
+
     return DocumentAnalysisResult(
         pii_entities=list(r1.pii_entities) + list(r2.pii_entities),
         sensitivity_per_chunk=(
@@ -532,7 +748,7 @@ def _merge_split_results(
             + list(r2.sensitivity_per_chunk)
         ),
         document_type=r1.document_type if r1.success else r2.document_type,
-        is_valid_document=r1.is_valid_document or r2.is_valid_document,
+        is_valid_document=is_valid_document,
         languages_detected=(
             list(r1.languages_detected) + list(r2.languages_detected)
         ),

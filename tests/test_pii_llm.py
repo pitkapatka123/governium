@@ -139,18 +139,35 @@ class TestHappyPath:
 
 
 class TestOpusTimeout:
-    """Verify graceful degradation when Opus times out."""
+    """Verify graceful degradation when Opus times out.
+
+    T02 (Cycle 2 audit fix): Bedrock raises
+    ``botocore.exceptions.ReadTimeoutError`` on wire timeouts, not the
+    Python builtin ``TimeoutError``. Use the real exception class so
+    a future refactor narrowing the blanket except clause still passes
+    this boundary test.
+    """
 
     @patch("contract_agent.data.pii_llm.llm_client")
     def test_timeout_returns_failed_result(self, mock_llm):
-        """TimeoutError produces success=False with safe defaults."""
-        mock_llm.resolve_main_model.return_value = "eu.anthropic.claude-opus-4-6-v1"
-        mock_llm.invoke.side_effect = TimeoutError("Bedrock timed out after 60s")
+        """ReadTimeoutError produces success=False with safe defaults."""
+        from botocore.exceptions import ReadTimeoutError
+
+        mock_llm.resolve_main_model.return_value = (
+            "eu.anthropic.claude-opus-4-6-v1"
+        )
+        mock_llm.invoke.side_effect = ReadTimeoutError(
+            endpoint_url=(
+                "https://bedrock-runtime.eu-central-1.amazonaws.com"
+            ),
+        )
 
         result = analyze_document_with_opus(_sample_chunks(3), "big.pdf", "t1")
 
         assert result.success is False
-        assert "timed out" in result.error.lower()
+        # "Read timeout" is the rendered message — match on the
+        # lowercase token so any future rendering tweak still passes.
+        assert "timeout" in (result.error or "").lower()
         assert result.pii_entities == []
         assert result.sensitivity_per_chunk == []
         assert result.document_type == "other"
@@ -1232,15 +1249,133 @@ class TestOpusInputSizeGuard:
     def test_estimate_tokens_edge_cases(self):
         """Token estimator handles empty string, whitespace, and
         unicode-heavy text. Contract: the guard cannot divide-by-zero
-        on edge cases."""
+        on edge cases.
+
+        F01 (Cycle 2 multilingual audit fix): the estimator is now
+        LANGUAGE-AWARE (EN=4, CJK=1.5, bg/ar=2, unknown=2) and uses
+        math.ceil so any non-empty text returns >= 1. These assertions
+        intentionally bake in the approximation: over-estimates are
+        cheap (extra splits) while under-estimates silently blow the
+        context window. The unknown fallback is CONSERVATIVE on purpose.
+        """
         from contract_agent.data.pii_llm import _estimate_tokens
 
         assert _estimate_tokens("") == 0
-        assert _estimate_tokens("    ") == 1  # 4 chars / 4 = 1
-        assert _estimate_tokens("hello") == 1  # 5 chars / 4 = 1
-        # Unicode chars count as 1 each for len(); estimator does not
-        # care about script.
-        assert _estimate_tokens("абвгде") == 1  # 6 chars / 4 = 1
+        # Whitespace-only: no script detected, unknown bucket (divisor 2).
+        # math.ceil(4 / 2) = 2. Previously this round-trip was 1 with
+        # the Latin-assuming divisor 4.
+        assert _estimate_tokens("    ") == 2
+        # "hello" is Latin-dominant -> "en" -> divisor 4 -> ceil(5/4)=2
+        # (math.ceil replaces floor division so a non-empty string is
+        # never 0 tokens — a small but load-bearing change so empty and
+        # non-empty texts are never conflated).
+        assert _estimate_tokens("hello") == 2
+        # "абвгде" is Cyrillic-dominant -> "bg" -> divisor 2 -> ceil(6/2)=3
+        assert _estimate_tokens("абвгде") == 3
+
+    def test_estimate_tokens_english_keeps_divisor_4(self):
+        """F01 backward-compat: Latin/English text still uses divisor 4.
+
+        40K chars of EN should estimate ~10K tokens (not the 20K a
+        conservative unknown fallback would yield). This preserves the
+        cap-trigger behavior for the dominant EN ingestion case.
+        """
+        from contract_agent.data.pii_llm import _estimate_tokens
+
+        # 40_000 chars of straight EN contract text (Latin-dominant).
+        en_text = "a" * 40_000
+        estimated = _estimate_tokens(en_text)
+        # EN divisor 4 => math.ceil(40000 / 4) = 10_000 tokens.
+        # This is the pre-F01 behaviour preserved for the dominant
+        # EN ingestion case.
+        assert estimated == 10_000
+
+    def test_estimate_tokens_cjk_uses_smaller_divisor(self):
+        """F01 P0: CJK script uses divisor 1.5 — token-dense ideographs.
+
+        100K chars of ZH must estimate >=50K tokens (divisor 1.5 yields
+        ~67K) — NOT 25K as the old Latin-assuming estimator would return.
+        The previous estimator silently masked context-window overflow
+        for this exact DEC-063 multilingual target.
+        """
+        from contract_agent.data.pii_llm import _estimate_tokens
+
+        # U+4E2D is 中 ("middle"), a very common CJK ideograph.
+        cjk_text = "\u4e2d" * 100_000
+        estimated = _estimate_tokens(cjk_text)
+        # math.ceil(100000 / 1.5) = 66_667
+        assert estimated >= 50_000
+        assert estimated <= 70_000
+
+    def test_estimate_tokens_japanese_hiragana_uses_cjk_divisor(self):
+        """F01 P0: Hiragana counts as CJK (divisor 1.5).
+
+        Japanese mixes Hiragana/Katakana/Kanji. Any dominant Japanese
+        script must hit the CJK bucket; otherwise we under-estimate
+        and silently exceed the context window.
+        """
+        from contract_agent.data.pii_llm import _estimate_tokens
+
+        # U+3042 is あ (Hiragana 'a')
+        ja_text = "\u3042" * 60_000
+        estimated = _estimate_tokens(ja_text)
+        # math.ceil(60000 / 1.5) = 40_000
+        assert estimated >= 35_000
+        assert estimated <= 45_000
+
+    def test_estimate_tokens_korean_hangul_uses_cjk_divisor(self):
+        """F01 P0: Hangul (Korean) counts as CJK (divisor 1.5)."""
+        from contract_agent.data.pii_llm import _estimate_tokens
+
+        # U+AC00 is 가 (Hangul syllable 'ga')
+        ko_text = "\uac00" * 60_000
+        estimated = _estimate_tokens(ko_text)
+        assert estimated >= 35_000
+        assert estimated <= 45_000
+
+    def test_estimate_tokens_cyrillic_uses_divisor_2(self):
+        """F01 P0: Cyrillic script uses divisor 2 (finer BPE than Latin).
+
+        50K chars of BG must estimate >=25K tokens — NOT the 12.5K
+        a Latin-assuming divisor-4 estimator would give.
+        """
+        from contract_agent.data.pii_llm import _estimate_tokens
+
+        # U+0431 is б
+        bg_text = "\u0431" * 50_000
+        estimated = _estimate_tokens(bg_text)
+        # math.ceil(50000 / 2) = 25_000
+        assert estimated >= 25_000
+        assert estimated <= 26_000
+
+    def test_estimate_tokens_arabic_uses_divisor_2(self):
+        """F01 P0: Arabic script uses divisor 2."""
+        from contract_agent.data.pii_llm import _estimate_tokens
+
+        # U+0627 is ا
+        ar_text = "\u0627" * 50_000
+        estimated = _estimate_tokens(ar_text)
+        assert estimated >= 25_000
+        assert estimated <= 26_000
+
+    def test_estimate_tokens_unknown_script_defaults_to_2(self):
+        """F01 P0: unknown scripts use the CONSERVATIVE divisor 2.
+
+        DEC-note: do NOT optimize this back to 4. Missing the cap on
+        an untagged dense script wastes $0.975 and a 60s timeout per
+        document. Better to split unnecessarily than silently exceed
+        the context window.
+        """
+        from contract_agent.data.pii_llm import _estimate_tokens
+
+        # U+10A0 is a Georgian letter (not in any range our detector
+        # recognizes at >30% density). Pure-Georgian text exercises the
+        # unknown-script fallback.
+        unknown_text = "\u10a0" * 40_000
+        estimated = _estimate_tokens(unknown_text)
+        # Conservative divisor 2 -> ceil(40000/2) = 20000
+        assert estimated >= 20_000
+        assert estimated <= 21_000
 
     def test_chunk_index_offset_after_split(self, monkeypatch):
         """When Opus is called on the second half of a split, its
@@ -1326,3 +1461,592 @@ class TestOpusInputSizeGuard:
         # Merged result succeeds because at least one half did
         assert result.success is True
         assert len(result.sensitivity_per_chunk) == 1
+
+
+# =============================================================
+# Cycle 2 audit-fix additions (F02/F03/T01/T02/T03/T04/T05/S02)
+# =============================================================
+
+
+class TestMergeInvalidHalfDoesNotMaskValidHalf:
+    """F02 (Cycle 2 audit fix): a failed half's default
+    ``is_valid_document=True`` must NOT mask a successful half's
+    ``False``. Previously the merge used a naive ``or`` across both
+    halves, so a failure silently preserved validity."""
+
+    def test_failed_half_with_default_true_cannot_override_succeeded_false(
+        self,
+    ):
+        """r1=failure (default True), r2=success with False -> merged False."""
+        from contract_agent.data.pii_llm import (
+            _merge_split_results,
+            DocumentAnalysisResult,
+        )
+
+        r1 = DocumentAnalysisResult(success=False, error="boom")
+        # Default is_valid_document=True on failure — it must be ignored
+        assert r1.is_valid_document is True
+        r2 = DocumentAnalysisResult(
+            success=True,
+            is_valid_document=False,
+            validation_reasoning="menu",
+        )
+        merged = _merge_split_results(r1, r2)
+        # Only r2 (the success) counts; its False is load-bearing.
+        assert merged.is_valid_document is False
+        # Merge still succeeds (graceful degradation preserved).
+        assert merged.success is True
+
+    def test_both_halves_failed_gives_false(self):
+        """r1=failure, r2=failure -> merged is_valid_document False.
+
+        With both halves failed, neither contributed a valid-doc signal,
+        so the merged is_valid_document is False (no positive evidence).
+        """
+        from contract_agent.data.pii_llm import (
+            _merge_split_results,
+            DocumentAnalysisResult,
+        )
+
+        r1 = DocumentAnalysisResult(success=False, error="a")
+        r2 = DocumentAnalysisResult(success=False, error="b")
+        merged = _merge_split_results(r1, r2)
+        assert merged.is_valid_document is False
+        assert merged.success is False
+
+    def test_successful_true_is_load_bearing(self):
+        """r1=success with True, r2=failure -> merged True.
+
+        A successful half's True must still flow through when its peer
+        failed. This is the common partial-split case.
+        """
+        from contract_agent.data.pii_llm import (
+            _merge_split_results,
+            DocumentAnalysisResult,
+        )
+
+        r1 = DocumentAnalysisResult(
+            success=True,
+            is_valid_document=True,
+            validation_reasoning="real contract",
+        )
+        r2 = DocumentAnalysisResult(success=False, error="timeout")
+        merged = _merge_split_results(r1, r2)
+        assert merged.is_valid_document is True
+        assert merged.success is True
+
+
+class TestOpusPartialCoverageLogging:
+    """F03 (Cycle 2 audit fix): when exactly one split-half fails, the
+    chunks in that half silently fall back to SENSITIVITY_DEFAULT=
+    INTERNAL via ``get_sensitivity_for_chunk``. Previously this was
+    INVISIBLE — the merged result reported ``success=True`` and no log
+    fired. Now a structured ``opus_partial_coverage`` event identifies
+    the uncovered chunk indices for CloudWatch alarms. Graceful
+    degradation (success=True) is preserved."""
+
+    def test_second_half_failure_logs_partial_coverage(
+        self, monkeypatch, caplog,
+    ):
+        """r1 success (chunks 0-7), r2 failure (chunks 8-15) fires
+        opus_partial_coverage with uncovered_chunk_indices=[8..15] and
+        reason=opus_call_failed_on_second_half."""
+        from contract_agent.data import pii_llm
+
+        big_text = "x" * 40_000
+        chunks = [{"text": big_text, "pages": [i]} for i in range(16)]
+
+        call_num = [0]
+
+        def fake_invoke(**kwargs):
+            call_num[0] += 1
+            if call_num[0] == 1:
+                return _mock_invoke_response({
+                    "pii_entities": [],
+                    "sensitivity_per_chunk": [
+                        {"chunk_index": 0, "level": "PUBLIC", "reasoning": "x"},
+                    ],
+                    "document_type": "construction_contract",
+                    "is_valid_document": True,
+                    "languages_detected": [],
+                    "validation_reasoning": "first",
+                })
+            raise RuntimeError("second-half failed")
+
+        monkeypatch.setattr(pii_llm.llm_client, "invoke", fake_invoke)
+
+        import logging
+        caplog.set_level(logging.WARNING)
+        result = analyze_document_with_opus(chunks, "half.pdf", "tenant-z")
+
+        # Graceful degradation: merged success stays True
+        assert result.success is True
+        # Partial-coverage event fired with the expected reason
+        matching = [
+            r for r in caplog.records
+            if getattr(r, "event", "") == "opus_partial_coverage"
+        ]
+        assert len(matching) == 1
+        rec = matching[0]
+        assert getattr(rec, "reason", None) == "opus_call_failed_on_second_half"
+        # The uncovered chunks are 8..15 (second half of 16 at mid=8)
+        expected_uncovered = [8, 9, 10, 11, 12, 13, 14, 15]
+        assert list(getattr(rec, "uncovered_chunk_indices")) == expected_uncovered
+        assert getattr(rec, "uncovered_chunk_count") == 8
+        # Filename leaves only a hash (S02)
+        assert not hasattr(rec, "source_filename")  # raw name must NOT be logged
+        assert getattr(rec, "source_filename_hash")  # hash must be present
+
+    def test_first_half_failure_logs_partial_coverage(
+        self, monkeypatch, caplog,
+    ):
+        """r1 failure (chunks 0-7), r2 success (chunks 8-15) fires
+        opus_partial_coverage with uncovered_chunk_indices=[0..7]."""
+        from contract_agent.data import pii_llm
+
+        big_text = "x" * 40_000
+        chunks = [{"text": big_text, "pages": [i]} for i in range(16)]
+
+        call_num = [0]
+
+        def fake_invoke(**kwargs):
+            call_num[0] += 1
+            if call_num[0] == 1:
+                raise RuntimeError("first-half failed")
+            return _mock_invoke_response({
+                "pii_entities": [],
+                "sensitivity_per_chunk": [
+                    {"chunk_index": 0, "level": "PUBLIC", "reasoning": "x"},
+                ],
+                "document_type": "construction_contract",
+                "is_valid_document": True,
+                "languages_detected": [],
+                "validation_reasoning": "second",
+            })
+
+        monkeypatch.setattr(pii_llm.llm_client, "invoke", fake_invoke)
+
+        import logging
+        caplog.set_level(logging.WARNING)
+        result = analyze_document_with_opus(chunks, "half2.pdf", "tenant-q")
+
+        assert result.success is True
+        matching = [
+            r for r in caplog.records
+            if getattr(r, "event", "") == "opus_partial_coverage"
+        ]
+        assert len(matching) == 1
+        rec = matching[0]
+        assert getattr(rec, "reason", None) == "opus_call_failed_on_first_half"
+        expected_uncovered = [0, 1, 2, 3, 4, 5, 6, 7]
+        assert list(getattr(rec, "uncovered_chunk_indices")) == expected_uncovered
+
+    def test_uncovered_chunks_still_indexed_with_default_sensitivity(
+        self, monkeypatch,
+    ):
+        """Graceful degradation contract: uncovered chunks still get
+        indexed — they just fall back to SENSITIVITY_DEFAULT=INTERNAL
+        when looked up via get_sensitivity_for_chunk.
+
+        This is the core F03 invariant: partial coverage is observability,
+        not a hard failure. Chunks don't disappear — they just carry a
+        safe default."""
+        from contract_agent.data import pii_llm
+
+        big_text = "x" * 40_000
+        chunks = [{"text": big_text, "pages": [i]} for i in range(16)]
+
+        call_num = [0]
+
+        def fake_invoke(**kwargs):
+            call_num[0] += 1
+            if call_num[0] == 1:
+                return _mock_invoke_response({
+                    "pii_entities": [],
+                    "sensitivity_per_chunk": [
+                        {"chunk_index": 0, "level": "PUBLIC", "reasoning": "x"},
+                    ],
+                    "document_type": "construction_contract",
+                    "is_valid_document": True,
+                    "languages_detected": [],
+                    "validation_reasoning": "first",
+                })
+            raise RuntimeError("second-half failed")
+
+        monkeypatch.setattr(pii_llm.llm_client, "invoke", fake_invoke)
+
+        result = analyze_document_with_opus(chunks, "partial.pdf", "tenant-q")
+
+        # First-half classifications are present
+        assert any(
+            s["chunk_index"] == 0 and s["level"] == "PUBLIC"
+            for s in result.sensitivity_per_chunk
+        )
+        # Uncovered chunks (8..15) fall back to INTERNAL via the getter
+        for ci in range(8, 16):
+            assert (
+                get_sensitivity_for_chunk(result, ci) == SENSITIVITY_DEFAULT
+            )
+
+
+class TestOpusSkipReasonField:
+    """T01 (Cycle 2 audit fix): each skip test must assert the exact
+    ``reason`` field on the structured opus_ingestion_skipped event so
+    operators and downstream metric filters can distinguish
+    hard_cap_exceeded from cannot_split_further."""
+
+    def test_hard_cap_exceeded_emits_hard_cap_reason(
+        self, monkeypatch, caplog,
+    ):
+        """Token estimate > _OPUS_INPUT_HARD_CAP_TOKENS => reason=
+        hard_cap_exceeded."""
+        from contract_agent.data import pii_llm
+
+        huge_text = "x" * 40_000
+        chunks = [{"text": huge_text, "pages": [i]} for i in range(100)]
+
+        monkeypatch.setattr(
+            pii_llm.llm_client, "invoke",
+            lambda **kw: (_ for _ in ()).throw(
+                AssertionError("invoke must not be called")
+            ),
+        )
+
+        import logging
+        caplog.set_level(logging.WARNING)
+        analyze_document_with_opus(chunks, "huge.pdf", "tenant-a")
+
+        skipped = [
+            r for r in caplog.records
+            if getattr(r, "event", "") == "opus_ingestion_skipped"
+        ]
+        assert len(skipped) == 1
+        assert getattr(skipped[0], "reason", None) == "hard_cap_exceeded"
+
+    def test_cannot_split_further_emits_cannot_split_reason(
+        self, monkeypatch, caplog,
+    ):
+        """Single chunk above soft cap but below hard cap (or already
+        at max recursion depth) => reason=cannot_split_further."""
+        from contract_agent.data import pii_llm
+
+        # One chunk of ~170K tokens — above soft (150K), below hard
+        # (180K). len(chunks) < 2 so the guard cannot split and emits
+        # cannot_split_further.
+        # 170K tokens * 4 chars/token (EN) = 680K chars
+        chunks = [{"text": "y" * 680_000, "pages": [1]}]
+
+        monkeypatch.setattr(
+            pii_llm.llm_client, "invoke",
+            lambda **kw: (_ for _ in ()).throw(
+                AssertionError("invoke must not be called")
+            ),
+        )
+
+        import logging
+        caplog.set_level(logging.WARNING)
+        analyze_document_with_opus(chunks, "single-oversize.pdf", "tenant-a")
+
+        skipped = [
+            r for r in caplog.records
+            if getattr(r, "event", "") == "opus_ingestion_skipped"
+        ]
+        assert len(skipped) == 1
+        assert getattr(skipped[0], "reason", None) == "cannot_split_further"
+
+
+class TestOpusBedrockReadTimeoutErrorHandling:
+    """T02 (Cycle 2 audit fix): Bedrock raises
+    ``botocore.exceptions.ReadTimeoutError`` on wire timeouts, not the
+    Python builtin ``TimeoutError``. Previously these tests passed only
+    because the blanket ``except Exception`` masked the wrong class —
+    T02 makes the boundary test use the real Bedrock exception class
+    so we catch future refactors that narrow the except clause."""
+
+    @patch("contract_agent.data.pii_llm.llm_client")
+    def test_bedrock_read_timeout_returns_failed_result(self, mock_llm):
+        """A ReadTimeoutError propagating out of llm_client.invoke is
+        caught by _invoke_opus_once's blanket except; success=False
+        with a safe default result is returned."""
+        from botocore.exceptions import ReadTimeoutError
+
+        mock_llm.resolve_main_model.return_value = (
+            "eu.anthropic.claude-opus-4-6-v1"
+        )
+        mock_llm.invoke.side_effect = ReadTimeoutError(
+            endpoint_url="https://bedrock-runtime.eu-central-1.amazonaws.com",
+        )
+
+        result = analyze_document_with_opus(_sample_chunks(3), "big.pdf", "t1")
+
+        assert result.success is False
+        # "Read timeout" is the text of ReadTimeoutError.fmt; the
+        # assertion is lowercase to survive any future rendering tweak.
+        assert "timeout" in (result.error or "").lower()
+        assert result.pii_entities == []
+        assert result.sensitivity_per_chunk == []
+        assert result.document_type == "other"
+        # Fail-open: the document is still considered valid.
+        assert result.is_valid_document is True
+
+
+class TestOpusDepth2RecursionSkips:
+    """T03 (Cycle 2 audit cleanup): if a chunk list after ONE halving
+    still exceeds the soft cap, we are at depth=1 (>= _MAX_OPUS_SPLIT_
+    DEPTH=1) and must skip with cannot_split_further rather than
+    recurse infinitely. Verifies the recursion bound."""
+
+    def test_depth_limit_hit_emits_cannot_split_reason(
+        self, monkeypatch, caplog,
+    ):
+        """Craft chunks such that after halving, one half still contains
+        a single oversized chunk that cannot be split further. That
+        recursion level hits depth=1 and len(chunks)<2, emitting a
+        cannot_split_further skip with depth>=1.
+
+        Outer call: [huge(~155K tok), tiny(~1K tok)]
+          - total ~156K tokens: above soft 150K, below hard 180K -> split
+        Inner call A (first half): [huge]
+          - len<2, depth=1 >= MAX_DEPTH(1), above soft -> cannot_split_further
+        Inner call B (second half): [tiny]
+          - under soft cap -> proceeds with a normal invoke
+        """
+        from contract_agent.data import pii_llm
+
+        chunks = [
+            {"text": "x" * 620_000, "pages": [0]},  # ~155K tokens EN
+            {"text": "t" * 4_000, "pages": [1]},    # ~1K tokens EN
+        ]
+
+        call_count = [0]
+
+        def fake_invoke(**kwargs):
+            # Second half (tiny) invokes once; the first (huge) is skipped
+            call_count[0] += 1
+            return _mock_invoke_response(_valid_opus_response_json(1))
+
+        monkeypatch.setattr(pii_llm.llm_client, "invoke", fake_invoke)
+
+        import logging
+        caplog.set_level(logging.WARNING)
+        result = analyze_document_with_opus(chunks, "depth.pdf", "tenant-a")
+
+        # The tiny half invoked; the huge half skipped
+        assert call_count[0] == 1
+        skipped = [
+            r for r in caplog.records
+            if getattr(r, "event", "") == "opus_ingestion_skipped"
+        ]
+        assert len(skipped) >= 1
+        # cannot_split_further with depth>=1 is the recursion-limit signature
+        assert any(
+            getattr(r, "reason", None) == "cannot_split_further"
+            and getattr(r, "depth", -1) >= 1
+            for r in skipped
+        )
+        # Partial coverage: one half succeeded => graceful degradation
+        assert result.success is True
+        # opus_partial_coverage fires because the huge half's skip
+        # propagates as success=False inside _analyze_with_guard's return
+        partial = [
+            r for r in caplog.records
+            if getattr(r, "event", "") == "opus_partial_coverage"
+        ]
+        assert len(partial) == 1
+
+
+class TestBedrockNoTimeoutPassExplicitNone:
+    """T04 (Cycle 2 audit cleanup): explicitly pass timeout=None rather
+    than omit the kwarg, so the contract ("no timeout argument given"
+    vs "timeout explicitly None") stays self-documenting."""
+
+    def _fake_streaming_body_local(self, payload):
+        """Minimal fake Bedrock streaming body (local copy to avoid
+        binding on test_llm_client helpers)."""
+        import io, json as _json
+
+        class _Body(io.BytesIO):
+            pass
+
+        return _Body(_json.dumps(payload).encode("utf-8"))
+
+    def test_timeout_none_uses_legacy_shared_client(self, monkeypatch):
+        """invoke(..., timeout=None) must NOT touch the per-timeout
+        cache. Uses config.get_bedrock_client() for backward compat."""
+        from contract_agent import config, llm_client
+
+        monkeypatch.setattr(config, "LLM_PROVIDER", "bedrock")
+        # Reset per-timeout cache
+        monkeypatch.setattr(
+            llm_client, "_BEDROCK_TIMEOUT_CLIENTS", {}, raising=True
+        )
+
+        fake_client = MagicMock()
+        payload = {
+            "id": "msg", "type": "message", "role": "assistant",
+            "model": "eu.anthropic.claude-opus-4-6-v1",
+            "content": [{"type": "text", "text": '{"ok": true}'}],
+            "stop_reason": "end_turn", "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+        fake_client.invoke_model.return_value = {
+            "body": self._fake_streaming_body_local(payload),
+        }
+        monkeypatch.setattr(
+            config, "get_bedrock_client", lambda: fake_client
+        )
+
+        llm_client.invoke(
+            model="eu.anthropic.claude-opus-4-6-v1",
+            system="sys",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=100,
+            timeout=None,  # explicit
+        )
+
+        fake_client.invoke_model.assert_called_once()
+        assert llm_client._BEDROCK_TIMEOUT_CLIENTS == {}
+
+
+class TestOpusInputBoundaryConditions:
+    """T05 (Cycle 2 audit cleanup): boundary tests exercise the edge of
+    each cap using the F01 language-aware estimator.
+
+    For pure EN text, char count for N tokens is ceil(N * 4)."""
+
+    def test_exactly_at_soft_cap_does_not_trigger_split(
+        self, monkeypatch,
+    ):
+        """N tokens == soft cap => single call, no split."""
+        from contract_agent.data import pii_llm
+
+        # System prompt adds some tokens; subtract a safety margin so
+        # our crafted chunks stay at or just below the soft cap.
+        sys_tokens = pii_llm._estimate_tokens(pii_llm._SYSTEM_PROMPT)
+        # One chunk of (soft_cap - sys_tokens - 20) tokens of EN.
+        payload_tokens = pii_llm._OPUS_INPUT_SOFT_CAP_TOKENS - sys_tokens - 20
+        char_count = payload_tokens * 4  # EN divisor
+        chunks = [{"text": "a" * char_count, "pages": [1]}]
+
+        call_count = [0]
+
+        def fake_invoke(**kwargs):
+            call_count[0] += 1
+            return _mock_invoke_response(_valid_opus_response_json(1))
+
+        monkeypatch.setattr(pii_llm.llm_client, "invoke", fake_invoke)
+
+        analyze_document_with_opus(chunks, "boundary.pdf", "tenant-a")
+        # Under the soft cap -> exactly one invoke
+        assert call_count[0] == 1
+
+    def test_just_above_soft_cap_triggers_split(self, monkeypatch):
+        """Soft cap + delta => split into halves.
+
+        We need total EN tokens > 150_000 but <= 180_000. At EN divisor
+        4, that means ~600_000 to 720_000 total chars. Use 4 chunks of
+        ~170K chars each = 680K chars => ~170K tokens (above soft,
+        below hard).
+        """
+        from contract_agent.data import pii_llm
+
+        chunks = [{"text": "a" * 170_000, "pages": [i]} for i in range(4)]
+
+        call_count = [0]
+
+        def fake_invoke(**kwargs):
+            call_count[0] += 1
+            return _mock_invoke_response({
+                "pii_entities": [],
+                "sensitivity_per_chunk": [],
+                "document_type": "other",
+                "is_valid_document": True,
+                "languages_detected": [],
+                "validation_reasoning": "ok",
+            })
+
+        monkeypatch.setattr(pii_llm.llm_client, "invoke", fake_invoke)
+
+        analyze_document_with_opus(chunks, "over-soft.pdf", "tenant-a")
+        # Split path hit -> 2 invokes
+        assert call_count[0] == 2
+
+    def test_just_above_hard_cap_triggers_skip(self, monkeypatch, caplog):
+        """Hard cap + delta => skip with hard_cap_exceeded reason."""
+        from contract_agent.data import pii_llm
+
+        # 4 chunks totalling well above 180K tokens to trip the hard cap
+        # in a single shot (>1M tokens total).
+        huge_text = "x" * 1_000_000  # ~250K tokens each EN
+        chunks = [{"text": huge_text, "pages": [i]} for i in range(4)]
+
+        monkeypatch.setattr(
+            pii_llm.llm_client, "invoke",
+            lambda **kw: (_ for _ in ()).throw(
+                AssertionError("invoke must not be called")
+            ),
+        )
+
+        import logging
+        caplog.set_level(logging.WARNING)
+        analyze_document_with_opus(chunks, "over-hard.pdf", "tenant-a")
+
+        skipped = [
+            r for r in caplog.records
+            if getattr(r, "event", "") == "opus_ingestion_skipped"
+        ]
+        assert len(skipped) >= 1
+        assert any(
+            getattr(r, "reason", None) == "hard_cap_exceeded" for r in skipped
+        )
+
+
+class TestSkipLogFilenameIsHashed:
+    """S02 (Cycle 2 audit cleanup): filenames can contain PII (contract
+    party names, project codes, author initials). The skip log event
+    must carry only the first-16-hex of SHA-256(filename), not the raw
+    name. Deterministic per-name for operator correlation."""
+
+    def test_raw_filename_not_in_log_record(self, monkeypatch, caplog):
+        """The raw source filename MUST NOT appear on the log record."""
+        from contract_agent.data import pii_llm
+
+        huge_text = "x" * 40_000
+        chunks = [{"text": huge_text, "pages": [i]} for i in range(100)]
+        monkeypatch.setattr(
+            pii_llm.llm_client, "invoke",
+            lambda **kw: (_ for _ in ()).throw(
+                AssertionError("invoke must not be called")
+            ),
+        )
+
+        import logging
+        caplog.set_level(logging.WARNING)
+        sensitive_name = "Acme_Corp_CEO_John_Doe_Contract_2026.pdf"
+        analyze_document_with_opus(chunks, sensitive_name, "tenant-a")
+
+        skipped = [
+            r for r in caplog.records
+            if getattr(r, "event", "") == "opus_ingestion_skipped"
+        ]
+        assert len(skipped) == 1
+        rec = skipped[0]
+        # The deprecated source_filename field must NOT be present
+        assert not hasattr(rec, "source_filename")
+        # The hash field IS present and is a hex string (no raw name chars)
+        h = getattr(rec, "source_filename_hash", None)
+        assert h is not None
+        assert all(c in "0123456789abcdef" for c in h)
+        assert len(h) == 16
+        # Hash is deterministic
+        import hashlib
+        expected = hashlib.sha256(
+            sensitive_name.encode("utf-8")
+        ).hexdigest()[:16]
+        assert h == expected
+
+    def test_hash_function_empty_filename_returns_empty(self):
+        """Defensive: empty filename should hash to empty, not crash."""
+        from contract_agent.data.pii_llm import _hash_filename
+
+        assert _hash_filename("") == ""
