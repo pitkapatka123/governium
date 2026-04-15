@@ -74,6 +74,31 @@ workflow's Terraform applies it as `-var="image_digest=sha256:..."`.
 The `:sha-<commit>` tag is still there for human readability in the
 ECR console, but the contract between release and infra is the digest.
 
+### I07 — `dev-latest` is forbidden
+
+**Rule:** no workflow, script, or operator command in this repo pushes
+a `dev-latest` (or `*-latest`) tag to ECR. Every push is tagged
+`sha-<full-commit>` and, optionally, `branch-<safe-branch>`. ECR
+`image_tag_mutability = "IMMUTABLE"` means a second push to an
+existing tag fails hard, so `dev-latest` would break the second
+deploy. The unique-per-push tag + digest-capture pattern avoids that
+class of failure entirely without weakening IMMUTABLE.
+
+**For Cycle 3 (feature branch deploy):** since `release.yml` only
+triggers `push:` on `main`, deploys from `feature/*` must use
+`workflow_dispatch` (see "How to trigger a release" below). The
+manual-dispatch path runs the same `build-backend-image` job and
+captures the same digest — no parallel tagging scheme exists.
+
+**Local developer builds (WSL / workstation):** the only sanctioned
+local path is `infrastructure/governium-infra/environments/dev/intermission.sh`,
+which already tags `sha-<git-HEAD>` + `bootstrap`. **If you are
+running a one-off `docker build && docker push` manually, tag it
+`sha-$(git rev-parse HEAD)` — never `dev-latest`, `latest`, or
+`bootstrap` on a second run.** After push, capture the digest via
+`aws ecr describe-images` and feed it to Terraform as
+`image_digest=sha256:...`, not as a tag.
+
 ---
 
 ## AWS authentication — no long-lived secrets
@@ -237,6 +262,10 @@ for new releases, verify the SHA, and update all references in `pr.yml` and `rel
   by DIGEST. If a Terraform variable is named `image_tag`, rename it.
 - Do NOT change ECR `image_tag_mutability` to `MUTABLE`. The rollback
   workflow depends on IMMUTABLE.
+- Do NOT push `dev-latest`, `latest`, or any other mutable-looking
+  tag to ECR (see "I07 — `dev-latest` is forbidden" above). ECR is
+  IMMUTABLE, so a second push under such a tag fails. Every push
+  must be `sha-<commit>` (and optionally `branch-<safe>`).
 - Do NOT add `-auto-approve` anywhere without the `confirm=APPLY`
   input AND the GitHub environment gate both being in place.
 - Do NOT skip pre-commit hooks with `--no-verify` on commits destined
