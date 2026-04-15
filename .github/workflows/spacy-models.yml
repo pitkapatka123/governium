@@ -18,8 +18,10 @@
 #   VPC entirely:
 #     1. GitHub Actions (runs on github-hosted runners,
 #        outside any VPC) downloads the 23 model wheels,
-#        verifies them, tars them, and uploads to a private
-#        S3 bucket via OIDC-assumed role.
+#        verifies them against the DEC-063 sha256 wheel-hash
+#        manifest (the PRIMARY tamper defense), tars them,
+#        and uploads to a private S3 bucket via OIDC-assumed
+#        role.
 #     2. A Fargate task (infra-engineer) in a private subnet
 #        reads `latest.tar.gz` from S3 via the S3 Gateway
 #        VPC endpoint and extracts into EFS at
@@ -27,6 +29,28 @@
 #   End state: zero public internet egress from the VPC at
 #   runtime; all supply-chain verification happens in CI
 #   where hashes and SHA-pinned actions apply.
+#
+# DEC-063 wheel-hash tamper defense (CRITICAL):
+#   The sha256 manifest at
+#     infrastructure/governium-infra/modules/spacy_uploader/
+#       scripts/spacy_models.sha256
+#   is checked out from the infra repo via sparse checkout
+#   and verified with `sha256sum --check --strict --status`
+#   BEFORE any `pip install` touches the wheels. This is the
+#   GHA-time trust boundary where pypi/github → our-infra
+#   handover happens — in the S3-mediated design the check
+#   MUST run here (Fargate only extracts a pre-verified
+#   tarball; it no longer touches upstream wheel URLs).
+#
+#   Hard-fail on mismatch (no "warn and continue"). `pip
+#   install --no-index --no-deps --find-links ${WHEEL_DIR}`
+#   pins install to the verified directory only; no surprise
+#   transitive downloads.
+#
+#   The model list is driven BY THE MANIFEST itself — no
+#   duplicated hardcoded model list in this workflow. Bumping
+#   the manifest in the infra repo is the single source of
+#   truth.
 #
 # Authoritative model list source:
 #   infrastructure/governium-infra/modules/spacy_uploader/
@@ -238,94 +262,129 @@ jobs:
           python -m pip install --upgrade "pip==25.2"
           python -m pip install "spacy==${{ inputs.spacy_version }}"
 
-      - name: Write model list
+      # Cross-repo sparse checkout of the DEC-063 sha256 wheel-hash
+      # manifest. Only the one file we need is materialized on the
+      # runner; no infra source code is pulled.
+      #
+      # Auth path (chosen): default GITHUB_TOKEN. Both repos
+      # (pitkapatka123/governium-claude-lab and
+      # pitkapatka123/governium-infra) live under the same owner,
+      # and GITHUB_TOKEN issued to this workflow can read the other
+      # repo provided either (a) the infra repo is public or (b) its
+      # Actions → General → "Access" setting permits this app repo.
+      # If checkout fails with 404/403 at runtime, the fallback is
+      # the fine-grained PAT already staged in the
+      # `github/governium/deploy` Secrets Manager secret
+      # (`INFRA_REPO_PAT`, contents:read on governium-infra) — swap
+      # `token:` to reference that env var after loading via
+      # aws-actions/aws-secretsmanager-get-secrets.
+      # See README addendum "Cross-repo manifest auth" for the
+      # decision record.
+      - name: Checkout infra manifest (DEC-063 sha256 source of truth)
+        if: steps.precheck.outputs.skipped != 'true'
+        uses: actions/checkout@v6
+        with:
+          repository: pitkapatka123/governium-infra
+          ref: dev
+          sparse-checkout: |
+            modules/spacy_uploader/scripts/spacy_models.sha256
+          sparse-checkout-cone-mode: false
+          path: infra-manifest
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download wheels + verify sha256 (DEC-063 PRIMARY tamper defense)
         if: steps.precheck.outputs.skipped != 'true'
         id: models
         run: |
           set -euo pipefail
-          # Authoritative 23-model list — MUST match
-          # infrastructure/governium-infra/modules/spacy_uploader/
-          #   main.tf::SPACY_MODELS
-          # and the -version pins in
-          # infrastructure/governium-infra/modules/spacy_uploader/
-          #   scripts/spacy_models.sha256.
-          # Format here is the bare spaCy model name (without
-          # version suffix) — `python -m spacy download` pulls the
-          # version compatible with the installed spaCy.
-          cat > /tmp/spacy_models.txt <<'EOF'
-          en_core_web_sm
-          fr_core_news_sm
-          es_core_news_sm
-          it_core_news_sm
-          pt_core_news_sm
-          nl_core_news_sm
-          el_core_news_sm
-          pl_core_news_sm
-          ro_core_news_sm
-          da_core_news_sm
-          sv_core_news_sm
-          fi_core_news_sm
-          lt_core_news_sm
-          nb_core_news_sm
-          hr_core_news_sm
-          sl_core_news_sm
-          uk_core_news_sm
-          ru_core_news_sm
-          zh_core_web_sm
-          ja_core_news_sm
-          ko_core_news_sm
-          xx_ent_wiki_sm
-          EOF
-          COUNT="$(wc -l < /tmp/spacy_models.txt)"
-          echo "model_count=${COUNT}" >> "$GITHUB_OUTPUT"
-          echo "Model list (${COUNT} entries):"
-          cat /tmp/spacy_models.txt
+          WHEEL_DIR="/tmp/spacy-wheels"
+          mkdir -p "${WHEEL_DIR}"
 
-      - name: Download + verify spaCy models
+          # DEC-063: sha256 wheel-hash manifest is the PRIMARY tamper
+          # defense. Checked via `sha256sum --check --strict --status`
+          # BEFORE `pip install`. Hard-fail on any mismatch — no
+          # "warn and continue" mode.
+          MANIFEST="${GITHUB_WORKSPACE}/infra-manifest/modules/spacy_uploader/scripts/spacy_models.sha256"
+          if [ ! -f "${MANIFEST}" ]; then
+            echo "::error::DEC-063 sha256 manifest not found at ${MANIFEST}"
+            exit 1
+          fi
+
+          # Parse manifest rows: `<sha256>  <wheel-filename>`. Skip
+          # blanks + comments. Each wheel is fetched from the
+          # GitHub Releases URL derived from the filename.
+          MODEL_COUNT=0
+          while IFS= read -r LINE; do
+            case "${LINE}" in ""|\#*) continue ;; esac
+            SHA=$(echo "${LINE}" | awk '{print $1}')
+            WHL=$(echo "${LINE}" | awk '{print $2}')
+            # NAME_VER is WHL without the -py3-none-any.whl suffix
+            # (e.g. en_core_web_sm-3.7.1).
+            NAME_VER="${WHL%-py3-none-any.whl}"
+            URL="https://github.com/explosion/spacy-models/releases/download/${NAME_VER}/${WHL}"
+            echo "=== downloading ${WHL} ==="
+            curl -fsSL -o "${WHEEL_DIR}/${WHL}" "${URL}"
+            MODEL_COUNT=$((MODEL_COUNT + 1))
+          done < "${MANIFEST}"
+
+          # Verify ALL wheels against the manifest in one shot.
+          # --strict --status → exit non-zero on any mismatch,
+          # suppress per-file OK output (we emit our own summary).
+          echo "=== verifying wheel sha256 against DEC-063 manifest ==="
+          ( cd "${WHEEL_DIR}" && sha256sum --check --strict --status "${MANIFEST}" )
+          echo "=== all ${MODEL_COUNT} wheels verified ==="
+
+          echo "model_count=${MODEL_COUNT}" >> "$GITHUB_OUTPUT"
+
+      - name: Install wheels + stage model dirs for tarball
         if: steps.precheck.outputs.skipped != 'true'
         run: |
           set -euo pipefail
+          WHEEL_DIR="/tmp/spacy-wheels"
           OUT_DIR="/tmp/spacy-models-out"
           mkdir -p "${OUT_DIR}"
 
-          # python -m spacy download installs the model as a pip
-          # package into site-packages. After download, each model
-          # exposes a `<name>` package directory with a meta.json.
-          # We copy that package directory into ${OUT_DIR}/<name>/
-          # so the tarball structure matches the Fargate extractor's
-          # expectation: /mnt/efs/models/spacy/<name>/<meta.json + assets>
-          while IFS= read -r MODEL; do
-            [ -z "${MODEL}" ] && continue
-            echo "=== downloading ${MODEL} ==="
-            python -m spacy download "${MODEL}" --quiet
+          # pip install ONLY the verified wheels:
+          #   --no-index + --find-links  pin pip to the trusted dir
+          #   --no-deps                  avoid pulling unverified transitives
+          # spaCy itself was installed in the pinned step above, so
+          # the model packages (which require spacy>=3.7.0,<3.8.0)
+          # import cleanly even with --no-deps.
+          pip install --no-index --no-deps --find-links "${WHEEL_DIR}" "${WHEEL_DIR}"/*.whl
 
-            # Locate the installed package. spaCy models install as a
-            # pip package named exactly <model>. `python -c 'import
-            # <model>; print(<model>.__path__[0])'` returns the
-            # directory that contains meta.json.
-            SRC_DIR="$(
-              python -c "import ${MODEL}; print(${MODEL}.__path__[0])"
-            )"
+          # Each installed wheel exposes a <model> package directory
+          # with meta.json + model assets. Copy its contents into
+          # ${OUT_DIR}/<model>/ so the tarball structure matches the
+          # Fargate extractor's expectation:
+          # /mnt/efs/models/spacy/<model>/<meta.json + assets>
+          for WHL in "${WHEEL_DIR}"/*.whl; do
+            WHL_NAME=$(basename "${WHL}")
+            NAME_VER="${WHL_NAME%-py3-none-any.whl}"
+            # MODEL is NAME_VER with the trailing -<version> stripped
+            # (e.g. en_core_web_sm-3.7.1 → en_core_web_sm).
+            MODEL="${NAME_VER%-*}"
+            SRC_DIR="$(python -c "import ${MODEL}; print(${MODEL}.__path__[0])")"
             if [ ! -f "${SRC_DIR}/meta.json" ]; then
-              echo "::error::${MODEL} downloaded but meta.json missing at ${SRC_DIR}"
+              echo "::error::${MODEL} missing meta.json at ${SRC_DIR}"
               exit 1
             fi
-
             DEST="${OUT_DIR}/${MODEL}"
             mkdir -p "${DEST}"
-            # Copy contents of the model package, preserving
-            # symlinks + mtimes (spaCy model files are binary).
+            # cp -a preserves symlinks + mtimes (model files are binary).
             cp -a "${SRC_DIR}/." "${DEST}/"
-
-            # Sanity re-verify on destination.
             if [ ! -f "${DEST}/meta.json" ]; then
               echo "::error::${MODEL} copy failed — meta.json not at ${DEST}"
               exit 1
             fi
-            echo "verified ${MODEL}: $(du -sh "${DEST}" | cut -f1)"
-          done < /tmp/spacy_models.txt
+            echo "staged ${MODEL}: $(du -sh "${DEST}" | cut -f1)"
+          done
 
-          echo "=== downloaded model summary ==="
+          # Delete verified wheels from runner — only the extracted
+          # model dirs go into the tarball (DEC-063 design: no .whl
+          # files leave GHA).
+          rm -rf "${WHEEL_DIR}"
+
+          echo "=== staged model summary ==="
           du -sh "${OUT_DIR}"/*
           echo "total: $(du -sh "${OUT_DIR}" | cut -f1)"
 

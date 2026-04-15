@@ -230,10 +230,12 @@ gh workflow run release.yml \
 
 ## spaCy models publish — `spacy-models.yml`
 
-Separate workflow. Downloads the 22 language models + `xx_ent_wiki_sm`
-fallback (23 wheels total; list authoritative in
-`infrastructure/governium-infra/modules/spacy_uploader/main.tf::SPACY_MODELS`)
-on a github-hosted runner, tars them, and uploads to S3.
+Separate workflow. Downloads the 22 language model wheels +
+`xx_ent_wiki_sm` fallback (23 wheels total; list authoritative in
+`infrastructure/governium-infra/modules/spacy_uploader/scripts/spacy_models.sha256`
+— the sha256 manifest IS the model list), verifies each wheel against
+the DEC-063 sha256 manifest, installs them, tars the extracted model
+dirs, and uploads to S3.
 
 **Why out-of-VPC:** DEC-063 puts spaCy models on EFS (decoupled from the
 Docker image). The prior design had a VPC-bound Fargate task download
@@ -245,7 +247,7 @@ the VPC egress story clean.
 **Trigger:** `workflow_dispatch` only (a commented-out `push` trigger
 for future `requirements-spacy.txt` is scaffolded but disabled).
 Inputs: `environment` (dev/staging/prod), `spacy_version` (default
-`3.7.5`), `force_rebuild` (default false).
+`3.7.1`, must match the manifest), `force_rebuild` (default false).
 
 **Outputs:** two S3 objects per run:
 - `s3://governium-<env>-spacy-models-<account>/versions/sha-<commit>.tar.gz` (immutable per-commit)
@@ -258,10 +260,70 @@ Inputs: `environment` (dev/staging/prod), `spacy_version` (default
 only refreshes `latest.tar.gz` — no re-download, no re-upload of the
 versioned object.
 
+### DEC-063 wheel-hash tamper defense — verified at GHA time
+
+The sha256 wheel-hash manifest at
+`infrastructure/governium-infra/modules/spacy_uploader/scripts/spacy_models.sha256`
+is the **PRIMARY tamper defense** for the spaCy supply chain (DEC-063).
+In the S3-mediated topology the check MUST run in this GitHub Actions
+workflow — it is the trust boundary where `pypi/github → our-infra`
+handover happens. Fargate only extracts the pre-verified tarball; it
+no longer touches upstream wheel URLs.
+
+Flow:
+1. **Cross-repo sparse checkout** of the manifest from
+   `pitkapatka123/governium-infra` (see auth decision record below).
+   Only the one file is pulled; no infra source code lands on the runner.
+2. **`curl` each wheel** from `github.com/explosion/spacy-models/releases`
+   into `/tmp/spacy-wheels/`. Filenames are derived from the manifest
+   itself — the manifest IS the model list, no duplicated hardcoded
+   list in the workflow.
+3. **`sha256sum --check --strict --status`** verifies ALL wheels against
+   the manifest in one shot. Exit non-zero on any mismatch (hard-fail;
+   no "warn and continue" mode).
+4. **`pip install --no-index --no-deps --find-links /tmp/spacy-wheels`** —
+   pins pip to the verified directory, blocks surprise transitive
+   downloads. spaCy itself was installed pinned in the previous step,
+   so `--no-deps` is safe for the model packages.
+5. For each installed model, `cp -a $(python -c "import <model>; print(<model>.__path__[0])") /tmp/spacy-models-out/<model>/`.
+6. `rm -rf /tmp/spacy-wheels` — only the extracted model dirs ship in
+   the tarball; `.whl` files never leave the runner.
+
+Fargate's role is now strictly **extraction of a pre-verified tarball**:
+it `tar -xzf latest.tar.gz -C /mnt/efs/models/spacy`, no hashing, no
+re-downloading. The DEC-063 manifest check has moved fully to GHA where
+hashes and SHA-pinned actions apply.
+
+### Cross-repo manifest auth
+
+The manifest lives in `pitkapatka123/governium-infra`. This workflow
+runs under `pitkapatka123/governium-claude-lab`. Both repos share the
+same owner, so **the default `GITHUB_TOKEN`** issued to this workflow
+is the first-choice auth path. It works provided either (a) the infra
+repo is public, or (b) the infra repo has its Actions → General →
+"Access" setting configured to allow this app repo to check it out.
+
+**Fallback path if `GITHUB_TOKEN` fails at runtime** (403/404 on
+checkout): the fine-grained PAT `INFRA_REPO_PAT` already exists in the
+`github/governium/deploy` AWS Secrets Manager secret (scoped
+`contents: read` on governium-infra, used by `release.yml` for
+`repository_dispatch`). Load it via
+`aws-actions/aws-secretsmanager-get-secrets@v2` before the checkout
+step and rewire `token:` to reference
+`$GITHUB_GOVERNIUM_DEPLOY_INFRA_REPO_PAT`.
+
+OIDC-auth'd secret manifest fetch (option 3) was considered and
+rejected for this workflow — the manifest is not a secret (only its
+trust provenance matters) and OIDC→SecretsManager→manifest-string
+would add a redundant hop when the GitHub-native cross-repo checkout
+already provides the audit trail we need.
+
 **Plugs into Fargate uploader** (infra repo, `modules/spacy_uploader/`):
 the task reads `latest.tar.gz` over the S3 Gateway VPC endpoint and
 extracts into EFS at `/mnt/efs/models/spacy/<name>/`, matching
-`contract_agent/data/pii.py::_EFS_MODEL_ROOT`.
+`contract_agent/data/pii.py::_EFS_MODEL_ROOT`. Wheel hash verification
+has moved upstream to GHA (see above) — Fargate no longer runs
+`sha256sum --check` itself.
 
 ---
 
