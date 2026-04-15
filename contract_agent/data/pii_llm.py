@@ -30,6 +30,7 @@ import logging
 from dataclasses import dataclass, field
 
 from .. import llm_client
+from ..logging_utils import hash_filename
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +146,17 @@ def _detect_script_for_estimation(text: str) -> str:
     and separate "unknown" bucket. The 30% density threshold matches
     detect_language. Priority: CJK > Cyrillic > Arabic > Latin > unknown.
 
+    Priority order is INTENTIONALLY reversed from pii.detect_language
+    (which prioritises Cyrillic > Arabic > CJK > Latin). The estimator
+    prefers the DENSEST script (CJK) so a mixed-script document triggers
+    the tightest divisor (1.5) and the Opus input-size guard fires early
+    — erring on the conservative side (more chunk-list splits is cheap;
+    context-window overflow wastes $0.975 + 60s). pii.detect_language
+    prioritises Cyrillic because its callers route to spaCy models where
+    BG/RU have more legal-NER use cases than zh/ja in the current tenant
+    base; wrong priority there routes to the wrong NER pipeline, not a
+    context overflow. Two callers, two different trade-offs.
+
     Covered ranges:
       CJK ideographs  U+4E00..U+9FFF, U+3400..U+4DBF
       Hiragana        U+3040..U+309F
@@ -253,17 +265,15 @@ def _estimate_chunks_tokens(chunks: list[dict]) -> int:
 
 
 def _hash_filename(filename: str) -> str:
-    """Derive a non-PII surrogate for filenames in log records (S02 cleanup).
+    """Backward-compatible alias for ``logging_utils.hash_filename``.
 
-    Returns the first 16 hex chars of SHA-256(filename). This preserves
-    enough uniqueness for operators to correlate log events across a
-    single ingestion without leaking the name (which may contain PII
-    such as contract party names or project codes). Deterministic per
-    filename so the same document correlates across multiple log events.
+    Preserved under the legacy name (S02 cleanup) so existing call sites
+    in this module continue to work. New call sites OUTSIDE ``pii_llm``
+    should import ``hash_filename`` from ``contract_agent.logging_utils``
+    directly — the shared helper centralises the PII-safe filename hash
+    surrogate format across the package (Cycle 2 Stage 3 Sec M01).
     """
-    if not filename:
-        return ""
-    return hashlib.sha256(filename.encode("utf-8")).hexdigest()[:16]
+    return hash_filename(filename)
 
 _SYSTEM_PROMPT = """\
 You are a document intelligence system for a construction contract analysis platform.
@@ -570,9 +580,9 @@ def _analyze_with_guard(
         first_half = chunks[:mid]
         second_half = chunks[mid:]
         logger.info(
-            "DEC-060 Opus input-size guard: splitting tenant=%s file=%s "
+            "DEC-060 Opus input-size guard: splitting tenant=%s file_hash=%s "
             "token_estimate=%d chunks=%d depth=%d",
-            tenant_id, filename, estimated_tokens, len(chunks), depth,
+            tenant_id, hash_filename(filename), estimated_tokens, len(chunks), depth,
         )
         r1 = _analyze_with_guard(
             first_half, filename, tenant_id,
@@ -833,9 +843,9 @@ def _invoke_opus_once(
                 )
 
         logger.info(
-            "DEC-060 Opus analysis complete for tenant=%s file=%s: "
+            "DEC-060 Opus analysis complete for tenant=%s file_hash=%s: "
             "doc_type=%s, valid=%s, pii_count=%d, chunks_analyzed=%d",
-            tenant_id, filename, result.document_type,
+            tenant_id, hash_filename(filename), result.document_type,
             result.is_valid_document, len(result.pii_entities),
             len(chunks),
         )
@@ -843,8 +853,8 @@ def _invoke_opus_once(
 
     except json.JSONDecodeError as e:
         logger.warning(
-            "DEC-060 Opus returned malformed JSON for tenant=%s file=%s: %s",
-            tenant_id, filename, e,
+            "DEC-060 Opus returned malformed JSON for tenant=%s file_hash=%s: %s",
+            tenant_id, hash_filename(filename), e,
         )
         return DocumentAnalysisResult(
             success=False,
@@ -852,8 +862,8 @@ def _invoke_opus_once(
         )
     except Exception as e:
         logger.warning(
-            "DEC-060 Opus call failed for tenant=%s file=%s: %s",
-            tenant_id, filename, e,
+            "DEC-060 Opus call failed for tenant=%s file_hash=%s: %s",
+            tenant_id, hash_filename(filename), e,
         )
         return DocumentAnalysisResult(
             success=False,

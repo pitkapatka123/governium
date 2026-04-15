@@ -33,6 +33,8 @@ import threading
 from collections import OrderedDict
 from datetime import datetime, timezone
 
+from ..logging_utils import hash_filename
+
 logger = logging.getLogger(__name__)
 
 
@@ -691,7 +693,10 @@ class DynamoPiiStore:
                 return []
             return json.loads(item.get("mappings", "[]"))
         except Exception as e:
-            logger.warning("Failed to load PII mappings for %s: %s", source_file, e)
+            logger.warning(
+                "Failed to load PII mappings for file_hash=%s: %s",
+                hash_filename(source_file), e,
+            )
             return []
 
     def get_subject_ids(self, source_file, tenant_id=""):
@@ -751,7 +756,10 @@ class DynamoPiiStore:
             )
             return "Attributes" in response
         except Exception as e:
-            logger.warning("Failed to delete PII mappings for %s: %s", source_file, e)
+            logger.warning(
+                "Failed to delete PII mappings for file_hash=%s: %s",
+                hash_filename(source_file), e,
+            )
             return False
 
 

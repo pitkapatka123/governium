@@ -1377,6 +1377,78 @@ class TestOpusInputSizeGuard:
         assert estimated >= 20_000
         assert estimated <= 21_000
 
+    def test_estimate_tokens_31pct_cjk_wins_priority(self):
+        """TQ M04: at 31% CJK density the priority ordering (CJK > Cyrillic
+        > Arabic > Latin) selects ``cjk`` and applies divisor 1.5. This
+        seals the > threshold boundary — a mutation lowering the threshold
+        or flipping priority order to Cyrillic-first would pick Cyrillic
+        (divisor 2) instead and silently under-split dense documents.
+        """
+        from contract_agent.data.pii_llm import (
+            _detect_script_for_estimation,
+            _estimate_tokens,
+        )
+
+        # 310 CJK + 290 Cyrillic + 400 ASCII = 1000 non-whitespace chars
+        text = (
+            "\u4E00" * 310  # CJK ideograph "one" x 310 (31%)
+            + "\u0410" * 290  # Cyrillic A x 290 (29%)
+            + "a" * 400       # ASCII lowercase a x 400 (40%)
+        )
+        assert _detect_script_for_estimation(text) == "cjk"
+        # CJK divisor is 1.5 -> ceil(1000 / 1.5) = 667
+        estimated = _estimate_tokens(text)
+        assert estimated == 667
+
+    def test_estimate_tokens_29pct_cjk_falls_to_lower_priority(self):
+        """TQ M04: at 29% CJK density (BELOW the 30% threshold) the CJK
+        branch must NOT fire. The next-priority script above threshold
+        wins. Here Cyrillic at 31% wins and divisor 2 applies — the
+        estimator errs conservative relative to Latin (divisor 4) but
+        not as tight as CJK (divisor 1.5).
+        """
+        from contract_agent.data.pii_llm import (
+            _detect_script_for_estimation,
+            _estimate_tokens,
+        )
+
+        # 290 CJK (29%) + 310 Cyrillic (31%) + 400 ASCII (40%) = 1000
+        text = (
+            "\u4E00" * 290  # CJK below threshold
+            + "\u0410" * 310  # Cyrillic above threshold
+            + "a" * 400       # Latin above threshold but lower priority
+        )
+        assert _detect_script_for_estimation(text) == "bg"
+        # Cyrillic divisor is 2 -> ceil(1000 / 2) = 500
+        estimated = _estimate_tokens(text)
+        assert estimated == 500
+
+    def test_estimate_tokens_all_below_30pct_falls_to_unknown(self):
+        """TQ M04: when NO script passes the 30% threshold the detector
+        returns ``unknown`` and the CONSERVATIVE divisor 2 applies. This
+        protects a genuinely mixed-script document (e.g., a quadrilingual
+        tender) from dropping to divisor 4 and silently exceeding the
+        context window. A mutation lowering the threshold to 20% would
+        pick one of the scripts below 30% and regress this safeguard.
+        """
+        from contract_agent.data.pii_llm import (
+            _detect_script_for_estimation,
+            _estimate_tokens,
+        )
+
+        # 4 scripts at exactly 25% each, none passes the 30% threshold.
+        # 250 CJK + 250 Cyrillic + 250 Arabic + 250 ASCII = 1000 chars
+        text = (
+            "\u4E00" * 250  # CJK
+            + "\u0410" * 250  # Cyrillic
+            + "\u0627" * 250  # Arabic
+            + "a" * 250       # ASCII Latin
+        )
+        assert _detect_script_for_estimation(text) == "unknown"
+        # Unknown divisor is the conservative 2 -> ceil(1000 / 2) = 500
+        estimated = _estimate_tokens(text)
+        assert estimated == 500
+
     def test_chunk_index_offset_after_split(self, monkeypatch):
         """When Opus is called on the second half of a split, its
         returned chunk_index values (0, 1, ...) must be shifted back to
@@ -1535,6 +1607,66 @@ class TestMergeInvalidHalfDoesNotMaskValidHalf:
         assert merged.is_valid_document is True
         assert merged.success is True
 
+    def test_both_halves_successful_conflicting_validity_true_wins(self):
+        """r1=success/True, r2=success/False -> merged True.
+
+        Cycle 2 Stage 3 TQ M01: seals the OR-gate semantic for the
+        fourth quadrant of the (success x validity) matrix that the
+        first three tests do not reach. When BOTH halves succeed but
+        disagree on validity, any successfully-analyzed half reporting
+        True MUST make the merged result True (at least one trustworthy
+        signal of validity is enough to ingest).
+        """
+        from contract_agent.data.pii_llm import (
+            _merge_split_results,
+            DocumentAnalysisResult,
+        )
+
+        r1 = DocumentAnalysisResult(
+            success=True,
+            is_valid_document=True,
+            validation_reasoning="looks like a contract",
+        )
+        r2 = DocumentAnalysisResult(
+            success=True,
+            is_valid_document=False,
+            validation_reasoning="looks like a menu",
+        )
+        merged = _merge_split_results(r1, r2)
+        # At least one successful half reported True -> merged True
+        assert merged.is_valid_document is True
+        assert merged.success is True
+
+    def test_both_halves_successful_conflicting_validity_order_independent(
+        self,
+    ):
+        """Same as above with halves swapped. The OR-gate must be
+        order-independent; flipping the argument order cannot flip
+        the outcome. TQ M01 completes the mutation-resistance matrix.
+        """
+        from contract_agent.data.pii_llm import (
+            _merge_split_results,
+            DocumentAnalysisResult,
+        )
+
+        r1 = DocumentAnalysisResult(
+            success=True,
+            is_valid_document=False,
+            validation_reasoning="looks like a menu",
+        )
+        r2 = DocumentAnalysisResult(
+            success=True,
+            is_valid_document=True,
+            validation_reasoning="looks like a contract",
+        )
+        merged_forward = _merge_split_results(r1, r2)
+        merged_reverse = _merge_split_results(r2, r1)
+        # Both orderings must agree (True beats False)
+        assert merged_forward.is_valid_document is True
+        assert merged_reverse.is_valid_document is True
+        assert merged_forward.success is True
+        assert merged_reverse.success is True
+
 
 class TestOpusPartialCoverageLogging:
     """F03 (Cycle 2 audit fix): when exactly one split-half fails, the
@@ -1687,6 +1819,82 @@ class TestOpusPartialCoverageLogging:
             assert (
                 get_sensitivity_for_chunk(result, ci) == SENSITIVITY_DEFAULT
             )
+
+    def test_both_halves_success_emits_no_partial_coverage_event(
+        self, monkeypatch, caplog,
+    ):
+        """TQ M02 negative path: when BOTH halves succeed the merge is
+        full-coverage and ``opus_partial_coverage`` MUST NOT fire. The
+        event exists to alarm operators on silent fallback-to-INTERNAL
+        chunks; firing when no chunks fell back would be noise.
+        """
+        from contract_agent.data import pii_llm
+
+        big_text = "x" * 40_000
+        chunks = [{"text": big_text, "pages": [i]} for i in range(16)]
+
+        call_num = [0]
+
+        def fake_invoke(**kwargs):
+            call_num[0] += 1
+            return _mock_invoke_response({
+                "pii_entities": [],
+                "sensitivity_per_chunk": [
+                    {"chunk_index": 0, "level": "PUBLIC", "reasoning": "x"},
+                ],
+                "document_type": "construction_contract",
+                "is_valid_document": True,
+                "languages_detected": [],
+                "validation_reasoning": f"half-{call_num[0]}",
+            })
+
+        monkeypatch.setattr(pii_llm.llm_client, "invoke", fake_invoke)
+
+        import logging
+        caplog.set_level(logging.WARNING)
+        result = analyze_document_with_opus(chunks, "both_ok.pdf", "tenant-x")
+
+        assert result.success is True
+        # Critical invariant: no partial-coverage event when both halves
+        # succeeded. Anything else is a noise regression.
+        partial = [
+            r for r in caplog.records
+            if getattr(r, "event", "") == "opus_partial_coverage"
+        ]
+        assert partial == []
+
+    def test_both_halves_failure_emits_no_partial_coverage_event(
+        self, monkeypatch, caplog,
+    ):
+        """TQ M02 negative path: when BOTH halves fail, ``success`` is
+        False overall and the partial-coverage condition
+        ``success AND (not r1.success or not r2.success)`` evaluates to
+        False. The event MUST NOT fire — a full failure is a different
+        operator signal (the call already emits its own warning log).
+        """
+        from contract_agent.data import pii_llm
+
+        big_text = "x" * 40_000
+        chunks = [{"text": big_text, "pages": [i]} for i in range(16)]
+
+        def fake_invoke(**kwargs):
+            raise RuntimeError("both halves blown up")
+
+        monkeypatch.setattr(pii_llm.llm_client, "invoke", fake_invoke)
+
+        import logging
+        caplog.set_level(logging.WARNING)
+        result = analyze_document_with_opus(chunks, "both_fail.pdf", "tenant-y")
+
+        # Both halves failed -> merged result is not successful
+        assert result.success is False
+        # Critical invariant: no partial-coverage event when nothing was
+        # partially covered; the full-failure signal is elsewhere.
+        partial = [
+            r for r in caplog.records
+            if getattr(r, "event", "") == "opus_partial_coverage"
+        ]
+        assert partial == []
 
 
 class TestOpusSkipReasonField:

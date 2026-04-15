@@ -29,6 +29,7 @@ from contract_agent.state.local_store import LocalStore
 from contract_agent.state.dynamo_store import get_dynamo_store
 from contract_agent.compliance import decorate_output, build_audit_record, _hmac_content
 from contract_agent.prompts.system_prompt import PROMPT_VERSION
+from contract_agent.logging_utils import hash_filename
 
 logger = logging.getLogger(__name__)
 
@@ -425,7 +426,10 @@ def _erasure_delete_s3_objects(tenant_id, files_affected):
             )
             s3_deleted += 1
         except Exception as e:
-            logger.warning("S3 delete failed for %s/%s: %s", tenant_id, source_file, e)
+            logger.warning(
+                "S3 delete failed for tenant=%s file_hash=%s: %s",
+                tenant_id, hash_filename(source_file), e,
+            )
             errors.append(f"S3 delete {source_file}: {e}")
     return s3_deleted, errors
 

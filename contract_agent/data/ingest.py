@@ -33,6 +33,7 @@ import hashlib
 import logging
 from pathlib import Path
 from . import get_embedding_function
+from ..logging_utils import hash_filename
 
 logger = logging.getLogger(__name__)
 
@@ -785,9 +786,11 @@ def _check_design_consent(ingestion_meta, consent_checker, filename):
         return None
     if consent_checker(design_part):
         return None
-    logger.warning("DESIGN consent missing for specialty '%s', file '%s'. "
-                   "Document stays in S3 but will NOT be chunked/embedded.",
-                   design_part, filename)
+    logger.warning(
+        "DESIGN consent missing for specialty '%s', file_hash=%s. "
+        "Document stays in S3 but will NOT be chunked/embedded.",
+        design_part, hash_filename(filename),
+    )
     return {
         "file": filename,
         "status": "rejected_no_consent",
@@ -850,9 +853,9 @@ def _run_opus_analysis(chunks, filename, tenant_id):
         return analyze_document_with_opus(chunks, filename, tenant_id or "")
     except Exception as e:
         logger.warning(
-            "DEC-060 Opus analysis import/call failed for %s: %s. "
+            "DEC-060 Opus analysis import/call failed for file_hash=%s: %s. "
             "Falling back to regex-only PII detection.",
-            filename, e,
+            hash_filename(filename), e,
         )
         from .pii_llm import DocumentAnalysisResult
         return DocumentAnalysisResult(success=False, error=str(e))
@@ -897,7 +900,10 @@ def _process_pii(chunks, filename, pii_store, dry_run, opus_result=None):
         # ACCEPTED RISK: fail-open for ingestion infra. If PII detection
         # fails, chunks are stored with original text. Instrument CloudWatch
         # alarm on this log pattern for operational alerting.
-        logger.warning("PII detection failed for %s: %s. Proceeding without pseudonymization.", filename, e)
+        logger.warning(
+            "PII detection failed for file_hash=%s: %s. Proceeding without pseudonymization.",
+            hash_filename(filename), e,
+        )
         for chunk in chunks:
             chunk["data_subject_ids"] = []
 
@@ -905,7 +911,10 @@ def _process_pii(chunks, filename, pii_store, dry_run, opus_result=None):
         try:
             pii_store.save_mappings(filename, pii_mappings_all)
         except Exception as e:
-            logger.warning("Failed to save PII mappings for %s: %s", filename, e)
+            logger.warning(
+                "Failed to save PII mappings for file_hash=%s: %s",
+                hash_filename(filename), e,
+            )
 
     return len(pii_mappings_all)
 
@@ -941,7 +950,7 @@ def ingest_file(filepath: str, vector_store_path: str = None,
     if skip:
         return skip
 
-    logger.info("Processing: %s", filename)
+    logger.info("Processing: file_hash=%s", hash_filename(filename))
 
     consent_reject = _check_design_consent(ingestion_meta, consent_checker, filename)
     if consent_reject:
@@ -976,9 +985,9 @@ def ingest_file(filepath: str, vector_store_path: str = None,
 
     if not opus_result.is_valid_document:
         logger.warning(
-            "DEC-060: Document flagged as invalid for tenant=%s file=%s: %s. "
+            "DEC-060: Document flagged as invalid for tenant=%s file_hash=%s: %s. "
             "Proceeding with ingestion (admin uploaded intentionally).",
-            tenant_id, filename, opus_result.validation_reasoning,
+            tenant_id, hash_filename(filename), opus_result.validation_reasoning,
         )
 
     # Step 4: PII detection + pseudonymization (regex + Opus merge)
