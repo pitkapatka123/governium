@@ -68,10 +68,10 @@ on:
           - staging
           - prod
       spacy_version:
-        description: "spaCy version to install (must match requirements.txt minor)"
+        description: "spaCy version to install. Must match the sha256 manifest at infrastructure/governium-infra/modules/spacy_uploader/scripts/spacy_models.sha256 (DEC-063 wheel-hash tamper defense). Bump this + the manifest together."
         required: true
         type: string
-        default: "3.7.5"
+        default: "3.7.1"
       force_rebuild:
         description: "Re-download + re-upload even if sha-<commit>.tar.gz already exists in S3"
         required: false
