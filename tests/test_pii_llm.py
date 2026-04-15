@@ -1616,6 +1616,16 @@ class TestMergeInvalidHalfDoesNotMaskValidHalf:
         disagree on validity, any successfully-analyzed half reporting
         True MUST make the merged result True (at least one trustworthy
         signal of validity is enough to ingest).
+
+        NOTE: This test SEALS the OR-truth-table semantic for the
+        success/success quadrant. It does NOT exercise the F02 mutation
+        (revert to naive ``r1.is_valid_document or r2.is_valid_document``)
+        because when both halves succeed, the success-guard is a no-op
+        and both expressions yield the same result. The actual F02
+        mutation guard is
+        test_invalid_first_half_reports_failure_does_not_mask_valid_second_half
+        (Stage 2) -- that test must be preserved to defend against the
+        regression.
         """
         from contract_agent.data.pii_llm import (
             _merge_split_results,
@@ -1827,6 +1837,16 @@ class TestOpusPartialCoverageLogging:
         full-coverage and ``opus_partial_coverage`` MUST NOT fire. The
         event exists to alarm operators on silent fallback-to-INTERNAL
         chunks; firing when no chunks fell back would be noise.
+
+        NOTE: This test documents the "no partial coverage fires on
+        full success" contract. It does NOT exercise the F03 mutation
+        (drop ``success AND`` guard in trigger condition) because the
+        (False OR False) expression equals False either way. The actual
+        F03 mutation guard is
+        test_both_halves_failure_emits_no_partial_coverage_event --
+        that one asserts the event does NOT fire when both halves fail,
+        which differentiates ``success AND (True OR True) = False`` from
+        the mutated ``True OR True = True``.
         """
         from contract_agent.data import pii_llm
 

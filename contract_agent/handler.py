@@ -609,7 +609,7 @@ def ingestion_handler(event, context):
         validation = validate_upload(tmp_path)
         if not validation.valid:
             logger.warning("Upload rejected for tenant %s: %s (%s)",
-                           tenant_id, filename, validation.reason)
+                           tenant_id, hash_filename(filename), validation.reason)
             return {
                 "statusCode": 400,
                 "body": json.dumps({"error": validation.reason, "file": filename},
@@ -619,7 +619,7 @@ def ingestion_handler(event, context):
         scan = scan_for_malware(tmp_path)
         if not scan.clean:
             logger.error("MALWARE DETECTED for tenant %s file %s: %s",
-                         tenant_id, filename, scan.threat)
+                         tenant_id, hash_filename(filename), scan.threat)
             return {
                 "statusCode": 400,
                 "body": json.dumps({"error": "File rejected by security scan", "file": filename},
@@ -673,14 +673,14 @@ def ingestion_handler(event, context):
         )
 
         logger.info("Ingestion complete for tenant %s file %s: %s",
-                     tenant_id, filename, result.get("status"))
+                     tenant_id, hash_filename(filename), result.get("status"))
 
         return {"statusCode": 200, "body": json.dumps(result, ensure_ascii=False)}
 
     except Exception as e:
         # H-05: log full details server-side, return generic error to client
         logger.error("Ingestion failed for tenant %s key %s: %s",
-                     tenant_id, object_key, e, exc_info=True)
+                     tenant_id, hash_filename(object_key), e, exc_info=True)
         return {
             "statusCode": 500,
             "body": json.dumps({"error": "Ingestion failed"}, ensure_ascii=False),
