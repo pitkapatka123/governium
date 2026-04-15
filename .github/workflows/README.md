@@ -228,6 +228,43 @@ gh workflow run release.yml \
 
 ---
 
+## spaCy models publish — `spacy-models.yml`
+
+Separate workflow. Downloads the 22 language models + `xx_ent_wiki_sm`
+fallback (23 wheels total; list authoritative in
+`infrastructure/governium-infra/modules/spacy_uploader/main.tf::SPACY_MODELS`)
+on a github-hosted runner, tars them, and uploads to S3.
+
+**Why out-of-VPC:** DEC-063 puts spaCy models on EFS (decoupled from the
+Docker image). The prior design had a VPC-bound Fargate task download
+from `objects.githubusercontent.com` at runtime; DEC-044's Route53 DNS
+Firewall (VPC-wide) blocks that egress and the allowlist intentionally
+does not cover pypi/github. Moving the download to GitHub Actions keeps
+the VPC egress story clean.
+
+**Trigger:** `workflow_dispatch` only (a commented-out `push` trigger
+for future `requirements-spacy.txt` is scaffolded but disabled).
+Inputs: `environment` (dev/staging/prod), `spacy_version` (default
+`3.7.5`), `force_rebuild` (default false).
+
+**Outputs:** two S3 objects per run:
+- `s3://governium-<env>-spacy-models-<account>/versions/sha-<commit>.tar.gz` (immutable per-commit)
+- `s3://governium-<env>-spacy-models-<account>/latest.tar.gz` (mutable pointer; Fargate reads this)
+
+**Auth:** OIDC assume
+`arn:aws:iam::<account>:role/governium-<env>-spacy-models-ci`.
+
+**Idempotency:** re-running for the same commit with `force_rebuild=false`
+only refreshes `latest.tar.gz` — no re-download, no re-upload of the
+versioned object.
+
+**Plugs into Fargate uploader** (infra repo, `modules/spacy_uploader/`):
+the task reads `latest.tar.gz` over the S3 Gateway VPC endpoint and
+extracts into EFS at `/mnt/efs/models/spacy/<name>/`, matching
+`contract_agent/data/pii.py::_EFS_MODEL_ROOT`.
+
+---
+
 ## Action pinning (and the `@master` hardening TODO)
 
 Current action refs in this workflow family:
