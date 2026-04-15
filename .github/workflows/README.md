@@ -92,10 +92,11 @@ captures the same digest — no parallel tagging scheme exists.
 
 **Local developer builds (WSL / workstation):** the only sanctioned
 local path is `infrastructure/governium-infra/environments/dev/intermission.sh`,
-which already tags `sha-<git-HEAD>` + `bootstrap`. **If you are
-running a one-off `docker build && docker push` manually, tag it
-`sha-$(git rev-parse HEAD)` — never `dev-latest`, `latest`, or
-`bootstrap` on a second run.** After push, capture the digest via
+which tags `sha-<full-commit>` (single push, ECR IMMUTABLE-safe). **If
+you are running a one-off `docker build && docker push` manually, tag
+it `sha-$(git rev-parse HEAD)` — never `dev-latest`, `latest`,
+`bootstrap`, or any other mutable-looking tag (ECR rejects a second
+push under the same tag).** After push, capture the digest via
 `aws ecr describe-images` and feed it to Terraform as
 `image_digest=sha256:...`, not as a tag.
 
