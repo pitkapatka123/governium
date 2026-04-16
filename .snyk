@@ -17,7 +17,7 @@ ignore:
           (paraphrase-multilingual-MiniLM-L12-v2). Supply-chain risk
           (compromised Hub) mitigated by pinning model hash in production
           model loading (Backend workstream). Not a CI/CD concern.
-        expires: 2026-10-02T00:00:00.000Z
+        expires: 2026-05-13T00:00:00.000Z
   SNYK-PYTHON-TRANSFORMERS-14563374:
     - '*':
         reason: >-
@@ -27,7 +27,7 @@ ignore:
           (paraphrase-multilingual-MiniLM-L12-v2). Supply-chain risk
           (compromised Hub) mitigated by pinning model hash in production
           model loading (Backend workstream). Not a CI/CD concern.
-        expires: 2026-10-02T00:00:00.000Z
+        expires: 2026-05-13T00:00:00.000Z
   SNYK-PYTHON-TRANSFORMERS-14564275:
     - '*':
         reason: >-
@@ -37,7 +37,7 @@ ignore:
           (paraphrase-multilingual-MiniLM-L12-v2). Supply-chain risk
           (compromised Hub) mitigated by pinning model hash in production
           model loading (Backend workstream). Not a CI/CD concern.
-        expires: 2026-10-02T00:00:00.000Z
+        expires: 2026-05-13T00:00:00.000Z
   SNYK-PYTHON-TRANSFORMERS-14564363:
     - '*':
         reason: >-
@@ -47,7 +47,7 @@ ignore:
           (paraphrase-multilingual-MiniLM-L12-v2). Supply-chain risk
           (compromised Hub) mitigated by pinning model hash in production
           model loading (Backend workstream). Not a CI/CD concern.
-        expires: 2026-10-02T00:00:00.000Z
+        expires: 2026-05-13T00:00:00.000Z
   SNYK-PYTHON-TRANSFORMERS-14564364:
     - '*':
         reason: >-
@@ -57,7 +57,7 @@ ignore:
           (paraphrase-multilingual-MiniLM-L12-v2). Supply-chain risk
           (compromised Hub) mitigated by pinning model hash in production
           model loading (Backend workstream). Not a CI/CD concern.
-        expires: 2026-10-02T00:00:00.000Z
+        expires: 2026-05-13T00:00:00.000Z
   SNYK-PYTHON-TRANSFORMERS-14564365:
     - '*':
         reason: >-
@@ -67,7 +67,7 @@ ignore:
           (paraphrase-multilingual-MiniLM-L12-v2). Supply-chain risk
           (compromised Hub) mitigated by pinning model hash in production
           model loading (Backend workstream). Not a CI/CD concern.
-        expires: 2026-10-02T00:00:00.000Z
+        expires: 2026-05-13T00:00:00.000Z
   SNYK-PYTHON-TRANSFORMERS-14564366:
     - '*':
         reason: >-
@@ -77,7 +77,7 @@ ignore:
           (paraphrase-multilingual-MiniLM-L12-v2). Supply-chain risk
           (compromised Hub) mitigated by pinning model hash in production
           model loading (Backend workstream). Not a CI/CD concern.
-        expires: 2026-10-02T00:00:00.000Z
+        expires: 2026-05-13T00:00:00.000Z
   SNYK-PYTHON-PYMUPDF-15923526:
     - '*':
         reason: >-
@@ -91,4 +91,4 @@ ignore:
           Lambda runs in isolated VPC with no outbound except allowed
           hosts, (c) reserved_concurrency=1 limits blast radius.
           Re-review when pymupdf 1.27.3+ or patch is released.
-        expires: 2026-10-12T00:00:00.000Z
+        expires: 2026-05-13T00:00:00.000Z

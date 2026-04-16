@@ -160,8 +160,9 @@ jobs:
           echo "SNYK_TOKEN=$GITHUB_GOVERNIUM_SCANNERS_SNYK_GHA_TOKEN" >> $GITHUB_ENV
 
       # --- Snyk SCA: Python dependencies ---
+      # snyk/actions v1.0.0
       - name: Snyk SCA — Python (fail on High)
-        uses: snyk/actions/python-3.12@master
+        uses: snyk/actions/python-3.12@9adf32b1121593767fc3c057af55b55db032dc04
         env:
           SNYK_TOKEN: ${{ env.SNYK_TOKEN }}
         with:
@@ -179,8 +180,9 @@ jobs:
         working-directory: frontend
         run: npm ci
 
+      # snyk/actions v1.0.0
       - name: Snyk SCA — Node.js (fail on High)
-        uses: snyk/actions/node@master
+        uses: snyk/actions/node@9adf32b1121593767fc3c057af55b55db032dc04
         env:
           SNYK_TOKEN: ${{ env.SNYK_TOKEN }}
         with:

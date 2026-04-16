@@ -9,7 +9,7 @@ import boto3
 
 from contract_agent.config import (
     RUNTIME, DYNAMODB_TABLE, S3_BUCKET, S3_BUCKET_OWNER, PII_TABLE,
-    EFS_MOUNT_PATH, AWS_REGION, S3_CLIENT_CONFIG, today_iso,
+    CHROMADB_PATH, AWS_REGION, S3_CLIENT_CONFIG, today_iso,
     AUDIT_HMAC_KEY_VERSION,
 )
 # NOTE: This import creates a dependency chain: handler → upload_validator → ingest.
@@ -23,12 +23,13 @@ from contract_agent.data.upload_validator import (
 from contract_agent.agent import handle_message
 from contract_agent.data.contract import ContractSource
 from contract_agent.data.ingest import ingest_file
-from contract_agent.data.pii import DynamoPiiStore
+from contract_agent.data.pii import get_pii_store
 from contract_agent.state import get_store
 from contract_agent.state.local_store import LocalStore
-from contract_agent.state.dynamo_store import DynamoStore
+from contract_agent.state.dynamo_store import get_dynamo_store
 from contract_agent.compliance import decorate_output, build_audit_record, _hmac_content
 from contract_agent.prompts.system_prompt import PROMPT_VERSION
+from contract_agent.logging_utils import hash_filename
 
 logger = logging.getLogger(__name__)
 
@@ -381,7 +382,7 @@ def _erasure_delete_chromadb_chunks(tenant_id, subject_id):
     chunks_deleted = 0
     errors = []
     try:
-        chroma_client = _get_chromadb_client(EFS_MOUNT_PATH)
+        chroma_client = _get_chromadb_client(CHROMADB_PATH)
         for level in range(MAX_SENSITIVITY_LEVEL):
             collection_name = f"tenant_{tenant_id}_level_{level}"
             try:
@@ -425,7 +426,10 @@ def _erasure_delete_s3_objects(tenant_id, files_affected):
             )
             s3_deleted += 1
         except Exception as e:
-            logger.warning("S3 delete failed for %s/%s: %s", tenant_id, source_file, e)
+            logger.warning(
+                "S3 delete failed for tenant=%s file_hash=%s: %s",
+                tenant_id, hash_filename(source_file), e,
+            )
             errors.append(f"S3 delete {source_file}: {e}")
     return s3_deleted, errors
 
@@ -605,7 +609,7 @@ def ingestion_handler(event, context):
         validation = validate_upload(tmp_path)
         if not validation.valid:
             logger.warning("Upload rejected for tenant %s: %s (%s)",
-                           tenant_id, filename, validation.reason)
+                           tenant_id, hash_filename(filename), validation.reason)
             return {
                 "statusCode": 400,
                 "body": json.dumps({"error": validation.reason, "file": filename},
@@ -615,7 +619,7 @@ def ingestion_handler(event, context):
         scan = scan_for_malware(tmp_path)
         if not scan.clean:
             logger.error("MALWARE DETECTED for tenant %s file %s: %s",
-                         tenant_id, filename, scan.threat)
+                         tenant_id, hash_filename(filename), scan.threat)
             return {
                 "statusCode": 400,
                 "body": json.dumps({"error": "File rejected by security scan", "file": filename},
@@ -651,16 +655,16 @@ def ingestion_handler(event, context):
         }
 
         # ---- Build consent checker (ЗАПСП Чл.18, Whitepaper Section 20) ----
-        dynamo_store = DynamoStore(DYNAMODB_TABLE)
+        dynamo_store = get_dynamo_store(DYNAMODB_TABLE)
         consent_checker = lambda specialty: _check_design_consent(dynamo_store, tenant_id, specialty)
 
         # ---- Build tenant-scoped PII store ----
-        pii_store = TenantScopedPiiStore(DynamoPiiStore(PII_TABLE), tenant_id)
+        pii_store = TenantScopedPiiStore(get_pii_store(PII_TABLE), tenant_id)
 
         # ---- Run ingestion pipeline ----
         result = ingest_file(
             filepath=tmp_path,
-            vector_store_path=EFS_MOUNT_PATH,
+            vector_store_path=CHROMADB_PATH,
             tenant_id=tenant_id,
             sensitivity_level=sensitivity_level,
             ingestion_meta=ingestion_meta,
@@ -669,14 +673,14 @@ def ingestion_handler(event, context):
         )
 
         logger.info("Ingestion complete for tenant %s file %s: %s",
-                     tenant_id, filename, result.get("status"))
+                     tenant_id, hash_filename(filename), result.get("status"))
 
         return {"statusCode": 200, "body": json.dumps(result, ensure_ascii=False)}
 
     except Exception as e:
         # H-05: log full details server-side, return generic error to client
         logger.error("Ingestion failed for tenant %s key %s: %s",
-                     tenant_id, object_key, e, exc_info=True)
+                     tenant_id, hash_filename(object_key), e, exc_info=True)
         return {
             "statusCode": 500,
             "body": json.dumps({"error": "Ingestion failed"}, ensure_ascii=False),
@@ -755,8 +759,8 @@ def erasure_handler(event, context):
     # H-04: Delete data FIRST (ChromaDB, S3), then mappings LAST.
     # If data deletion fails, PII mappings still exist and erasure can be retried.
     errors = []
-    dynamo_store = DynamoStore(DYNAMODB_TABLE)
-    pii_store = DynamoPiiStore(PII_TABLE)
+    dynamo_store = get_dynamo_store(DYNAMODB_TABLE)
+    pii_store = get_pii_store(PII_TABLE)
 
     # Step A: Find affected source files from PII mappings
     files_affected, step_a_errors = _erasure_find_affected_files(pii_store, tenant_id, subject_id)

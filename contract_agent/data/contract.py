@@ -43,8 +43,8 @@ class ContractSource(DataSource):
             allowed_levels = [0]
 
         if vector_store_path is None:
-            from ..config import EFS_MOUNT_PATH
-            vector_store_path = EFS_MOUNT_PATH
+            from ..config import CHROMADB_PATH
+            vector_store_path = CHROMADB_PATH
 
         if not os.path.exists(vector_store_path):
             logger.info("No vector store directory at %s — ContractSource will return empty results", vector_store_path)

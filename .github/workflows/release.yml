@@ -219,12 +219,10 @@ jobs:
 
       # --- Snyk container scan BEFORE push per §5.4 #73 ---
       #
-      # Matches the pr.yml toolchain: snyk/actions/* @master,
+      # snyk/actions v1.0.0 — pinned to SHA for supply-chain safety
       # --severity-threshold=high. Gate blocks HIGH/CRITICAL.
-      # FUTURE HARDENING: pin @master to a SHA once upstream
-      # cuts tagged releases; tracked in .github/workflows/README.md.
       - name: Snyk container scan (fail on High)
-        uses: snyk/actions/docker@master
+        uses: snyk/actions/docker@9adf32b1121593767fc3c057af55b55db032dc04
         env:
           SNYK_TOKEN: ${{ env.SNYK_TOKEN }}
         with:
@@ -322,8 +320,9 @@ jobs:
         working-directory: frontend
         run: npm ci
 
+      # snyk/actions v1.0.0
       - name: Snyk SCA — Node.js (fail on High)
-        uses: snyk/actions/node@master
+        uses: snyk/actions/node@9adf32b1121593767fc3c057af55b55db032dc04
         env:
           SNYK_TOKEN: ${{ env.SNYK_TOKEN }}
         with:

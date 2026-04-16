@@ -74,6 +74,32 @@ workflow's Terraform applies it as `-var="image_digest=sha256:..."`.
 The `:sha-<commit>` tag is still there for human readability in the
 ECR console, but the contract between release and infra is the digest.
 
+### I07 — `dev-latest` is forbidden
+
+**Rule:** no workflow, script, or operator command in this repo pushes
+a `dev-latest` (or `*-latest`) tag to ECR. Every push is tagged
+`sha-<full-commit>` and, optionally, `branch-<safe-branch>`. ECR
+`image_tag_mutability = "IMMUTABLE"` means a second push to an
+existing tag fails hard, so `dev-latest` would break the second
+deploy. The unique-per-push tag + digest-capture pattern avoids that
+class of failure entirely without weakening IMMUTABLE.
+
+**For Cycle 3 (feature branch deploy):** since `release.yml` only
+triggers `push:` on `main`, deploys from `feature/*` must use
+`workflow_dispatch` (see "How to trigger a release" below). The
+manual-dispatch path runs the same `build-backend-image` job and
+captures the same digest — no parallel tagging scheme exists.
+
+**Local developer builds (WSL / workstation):** the only sanctioned
+local path is `infrastructure/governium-infra/environments/dev/intermission.sh`,
+which tags `sha-<full-commit>` (single push, ECR IMMUTABLE-safe). **If
+you are running a one-off `docker build && docker push` manually, tag
+it `sha-$(git rev-parse HEAD)` — never `dev-latest`, `latest`,
+`bootstrap`, or any other mutable-looking tag (ECR rejects a second
+push under the same tag).** After push, capture the digest via
+`aws ecr describe-images` and feed it to Terraform as
+`image_digest=sha256:...`, not as a tag.
+
 ---
 
 ## AWS authentication — no long-lived secrets
@@ -202,6 +228,105 @@ gh workflow run release.yml \
 
 ---
 
+## spaCy models publish — `spacy-models.yml`
+
+Separate workflow. Downloads the 22 language model wheels +
+`xx_ent_wiki_sm` fallback (23 wheels total; list authoritative in
+`infrastructure/governium-infra/modules/spacy_uploader/scripts/spacy_models.sha256`
+— the sha256 manifest IS the model list), verifies each wheel against
+the DEC-063 sha256 manifest, installs them, tars the extracted model
+dirs, and uploads to S3.
+
+**Why out-of-VPC:** DEC-063 puts spaCy models on EFS (decoupled from the
+Docker image). The prior design had a VPC-bound Fargate task download
+from `objects.githubusercontent.com` at runtime; DEC-044's Route53 DNS
+Firewall (VPC-wide) blocks that egress and the allowlist intentionally
+does not cover pypi/github. Moving the download to GitHub Actions keeps
+the VPC egress story clean.
+
+**Trigger:** `workflow_dispatch` only (a commented-out `push` trigger
+for future `requirements-spacy.txt` is scaffolded but disabled).
+Inputs: `environment` (dev/staging/prod), `spacy_version` (default
+`3.7.1`, must match the manifest), `force_rebuild` (default false).
+
+**Outputs:** two S3 objects per run:
+- `s3://governium-<env>-spacy-models-<account>/versions/sha-<commit>.tar.gz` (immutable per-commit)
+- `s3://governium-<env>-spacy-models-<account>/latest.tar.gz` (mutable pointer; Fargate reads this)
+
+**Auth:** OIDC assume
+`arn:aws:iam::<account>:role/governium-<env>-spacy-models-ci`.
+
+**Idempotency:** re-running for the same commit with `force_rebuild=false`
+only refreshes `latest.tar.gz` — no re-download, no re-upload of the
+versioned object.
+
+### DEC-063 wheel-hash tamper defense — verified at GHA time
+
+The sha256 wheel-hash manifest at
+`infrastructure/governium-infra/modules/spacy_uploader/scripts/spacy_models.sha256`
+is the **PRIMARY tamper defense** for the spaCy supply chain (DEC-063).
+In the S3-mediated topology the check MUST run in this GitHub Actions
+workflow — it is the trust boundary where `pypi/github → our-infra`
+handover happens. Fargate only extracts the pre-verified tarball; it
+no longer touches upstream wheel URLs.
+
+Flow:
+1. **Cross-repo sparse checkout** of the manifest from
+   `pitkapatka123/governium-infra` (see auth decision record below).
+   Only the one file is pulled; no infra source code lands on the runner.
+2. **`curl` each wheel** from `github.com/explosion/spacy-models/releases`
+   into `/tmp/spacy-wheels/`. Filenames are derived from the manifest
+   itself — the manifest IS the model list, no duplicated hardcoded
+   list in the workflow.
+3. **`sha256sum --check --strict --status`** verifies ALL wheels against
+   the manifest in one shot. Exit non-zero on any mismatch (hard-fail;
+   no "warn and continue" mode).
+4. **`pip install --no-index --no-deps --find-links /tmp/spacy-wheels`** —
+   pins pip to the verified directory, blocks surprise transitive
+   downloads. spaCy itself was installed pinned in the previous step,
+   so `--no-deps` is safe for the model packages.
+5. For each installed model, `cp -a $(python -c "import <model>; print(<model>.__path__[0])") /tmp/spacy-models-out/<model>/`.
+6. `rm -rf /tmp/spacy-wheels` — only the extracted model dirs ship in
+   the tarball; `.whl` files never leave the runner.
+
+Fargate's role is now strictly **extraction of a pre-verified tarball**:
+it `tar -xzf latest.tar.gz -C /mnt/efs/models/spacy`, no hashing, no
+re-downloading. The DEC-063 manifest check has moved fully to GHA where
+hashes and SHA-pinned actions apply.
+
+### Cross-repo manifest auth
+
+The manifest lives in `pitkapatka123/governium-infra`. This workflow
+runs under `pitkapatka123/governium-claude-lab`. Both repos share the
+same owner, so **the default `GITHUB_TOKEN`** issued to this workflow
+is the first-choice auth path. It works provided either (a) the infra
+repo is public, or (b) the infra repo has its Actions → General →
+"Access" setting configured to allow this app repo to check it out.
+
+**Fallback path if `GITHUB_TOKEN` fails at runtime** (403/404 on
+checkout): the fine-grained PAT `INFRA_REPO_PAT` already exists in the
+`github/governium/deploy` AWS Secrets Manager secret (scoped
+`contents: read` on governium-infra, used by `release.yml` for
+`repository_dispatch`). Load it via
+`aws-actions/aws-secretsmanager-get-secrets@v2` before the checkout
+step and rewire `token:` to reference
+`$GITHUB_GOVERNIUM_DEPLOY_INFRA_REPO_PAT`.
+
+OIDC-auth'd secret manifest fetch (option 3) was considered and
+rejected for this workflow — the manifest is not a secret (only its
+trust provenance matters) and OIDC→SecretsManager→manifest-string
+would add a redundant hop when the GitHub-native cross-repo checkout
+already provides the audit trail we need.
+
+**Plugs into Fargate uploader** (infra repo, `modules/spacy_uploader/`):
+the task reads `latest.tar.gz` over the S3 Gateway VPC endpoint and
+extracts into EFS at `/mnt/efs/models/spacy/<name>/`, matching
+`contract_agent/data/pii.py::_EFS_MODEL_ROOT`. Wheel hash verification
+has moved upstream to GHA (see above) — Fargate no longer runs
+`sha256sum --check` itself.
+
+---
+
 ## Action pinning (and the `@master` hardening TODO)
 
 Current action refs in this workflow family:
@@ -215,16 +340,13 @@ Current action refs in this workflow family:
 - `gitleaks/gitleaks-action@v2`
 - `SonarSource/sonarqube-scan-action@v7`
 - `SonarSource/sonarqube-quality-gate-action@v1.2.0`
-- `snyk/actions/python-3.12@master`
-- `snyk/actions/node@master`
-- `snyk/actions/docker@master`
+- `snyk/actions/python-3.12@9adf32b...` (v1.0.0, SHA-pinned)
+- `snyk/actions/node@9adf32b...` (v1.0.0, SHA-pinned)
+- `snyk/actions/docker@9adf32b...` (v1.0.0, SHA-pinned)
 
-**`@master` on Snyk is a known weakness.** Snyk does not cut versioned
-releases of its action repo. The mitigation is to (a) keep the Snyk
-token scope-limited in the org org-level Snyk config, and (b) audit the
-Snyk action repo's commit history periodically. Hardening path: fork
-the action into `pitkapatka123/snyk-actions-pinned` and ref by SHA.
-Tracked as a follow-up in this file; owner `cicd-engineer`.
+Snyk actions are pinned to SHA digest `9adf32b1121593767fc3c057af55b55db032dc04`
+(tag `v1.0.0`). To update: check `git ls-remote --tags https://github.com/snyk/actions.git`
+for new releases, verify the SHA, and update all references in `pr.yml` and `release.yml`.
 
 ---
 
@@ -240,6 +362,10 @@ Tracked as a follow-up in this file; owner `cicd-engineer`.
   by DIGEST. If a Terraform variable is named `image_tag`, rename it.
 - Do NOT change ECR `image_tag_mutability` to `MUTABLE`. The rollback
   workflow depends on IMMUTABLE.
+- Do NOT push `dev-latest`, `latest`, or any other mutable-looking
+  tag to ECR (see "I07 — `dev-latest` is forbidden" above). ECR is
+  IMMUTABLE, so a second push under such a tag fails. Every push
+  must be `sha-<commit>` (and optionally `branch-<safe>`).
 - Do NOT add `-auto-approve` anywhere without the `confirm=APPLY`
   input AND the GitHub environment gate both being in place.
 - Do NOT skip pre-commit hooks with `--no-verify` on commits destined

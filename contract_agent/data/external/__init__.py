@@ -23,7 +23,7 @@
 #   - DEC-046 GDPR Art.17 erasure covers EXTCACHE# / EXTBUDGET#
 #   - DEC-047 Dynamic TOOL_DEFINITIONS escalation gate
 #   - DEC-048 Confidence-driven escalation reads existing field
-#   - DEC-049 Bilingual keyword-based case-law detection
+#   - DEC-049 Bilingual keyword-based case-law detection (superseded by DEC-062)
 #   - DEC-050 Fail-open infra / fail-closed content
 #   - DEC-051 MAX_EXTERNAL_SEARCHES=3 separate from MAX_SEARCHES=4
 #   - DEC-052 ThreadPoolExecutor, sync ABC

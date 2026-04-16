@@ -962,6 +962,47 @@ class TestRouterTranslationPiiOrder:
       D-C1 posture, two-pass scrub is defense-in-depth).
     - Providers only see the EN text, never the raw BG."""
 
+    @pytest.fixture(autouse=True)
+    def _stub_sonnet_empty(self, monkeypatch):
+        """Stub llm_client.invoke to return an empty-names JSON array.
+
+        WHY this class-wide autouse stub exists (Cycle 1 T09 audit):
+          Every test in this class exercises ``search_external`` which
+          calls ``_scrub_pii`` → ``_extract_names_via_llm`` for both
+          the BG-side (pre-translation) and EN-side (post-translation)
+          scrubs. That path hits ``_run_sonnet_name_extraction`` which
+          calls ``llm_client.invoke``. In a test environment there is
+          NO real Bedrock client, so without this stub every test
+          in the class would either crash on AWS credential resolution
+          or silently return ``(entities=[], ok=False)``.
+
+          For the BG path the "Sonnet fail + spaCy fail" cell of the
+          error-policy table raises ``PiiScrubFailed`` (because EFS
+          has no spaCy model in the test env either), which would
+          cause the outer ``_scrub_pii`` to return the sentinel and
+          ``search_external`` to abort with ``status="pii_scrub_failed"``.
+          None of the tests in this class care about that sentinel —
+          they assert ordering (scrub before translate) and provider
+          inputs. So the stub returns a SUCCESSFUL empty-names response
+          to keep Sonnet's leg "ok", spaCy fails fail-open, and the
+          translation / provider-call paths we actually test run to
+          completion.
+
+          Each test that ALSO patches detect_pii or _translate_query_to_en
+          does so on top of this baseline — the stub does not hide any
+          assertion those tests depend on, it only neutralises the
+          unrelated Bedrock side effect.
+
+          If a future test in this class needs a non-empty Sonnet
+          response, override it per-test rather than removing this
+          autouse — removing it would break the other three.
+        """
+        from contract_agent import llm_client
+        monkeypatch.setattr(
+            llm_client, "invoke",
+            lambda **kwargs: {"content": [{"type": "text", "text": "[]"}]},
+        )
+
     def test_en_query_skips_translation(
         self, monkeypatch, cache, budget,
     ):
@@ -1286,3 +1327,908 @@ class TestMonthlyBudgetRouter:
         assert result["results"] == []
         warning = result.get("warning", "").lower()
         assert "monthly" in warning or "administrator" in warning
+
+
+# =============================================================
+# T01 — _scrub_pii fail-closed + search_external abort on failure
+# =============================================================
+
+
+class TestScrubPiiFailClosed:
+    """T01 audit fix: _scrub_pii must return the sentinel on ANY internal
+    failure, NEVER the original unscrubbed text. search_external must
+    abort when the sentinel is detected."""
+
+    def test_scrub_pii_returns_sentinel_on_exception(self, monkeypatch):
+        """When PII detection internals raise, _scrub_pii must return
+        '[PII_SCRUB_FAILED]', not the original text."""
+        from contract_agent.data.external.router import _scrub_pii
+        from contract_agent.data import pii as pii_module
+
+        monkeypatch.setattr(
+            pii_module, "detect_pii",
+            lambda text, lang="en": (_ for _ in ()).throw(RuntimeError("boom")),
+        )
+        result = _scrub_pii("John Doe works at 123 Main Street")
+        assert result == "[PII_SCRUB_FAILED]"
+
+    def test_scrub_pii_does_not_return_original_text_on_failure(self, monkeypatch):
+        """Defensive check: the original text must NEVER leak through."""
+        from contract_agent.data.external.router import _scrub_pii
+        from contract_agent.data import pii as pii_module
+
+        original = "Sensitive PII content: Ivan Petrov +359888123456"
+        monkeypatch.setattr(
+            pii_module, "detect_pii",
+            lambda text, lang="en": (_ for _ in ()).throw(ValueError("bad")),
+        )
+        result = _scrub_pii(original)
+        assert result != original
+        assert result == "[PII_SCRUB_FAILED]"
+
+    def test_scrub_pii_never_returns_raw_text_under_mid_scrub_exceptions(
+        self, monkeypatch,
+    ):
+        """Cycle 1 Stage 3 M08 — the ``_scrub_pii`` fail-closed boundary
+        must hold for exceptions raised ANYWHERE inside the function
+        body, not just at ``detect_pii``.
+
+        Why this test exists: the existing ``test_scrub_pii_returns_sentinel_on_exception``
+        only covers a crash at the very first call (``detect_pii``).
+        A mutation like ``except Exception: return text`` inserted
+        INSIDE the function body (e.g. by a careless "fix" to bubble
+        up more context) would pass that test because detect_pii is
+        the only mocked crash point and the test asserts the sentinel
+        is returned — which a raw-text return would fail, BUT the
+        subtler regression is the converse: a mutation that catches
+        a DIFFERENT internal crash (e.g. in pseudonymize or inside
+        _load_spacy_model) and returns text would slip through.
+
+        This test pins the invariant: under THREE distinct internal
+        crash points, the sentinel must come back and the raw text
+        canary must NEVER appear in the return value. The canary
+        string is unique enough ("SECRET_CANARY_STRING_12345") that
+        any substring match on the output is a genuine leak signal,
+        not a coincidence.
+
+        Three crash-point variants:
+          (a) ``pii_module.detect_pii`` raises  → catches a crash in
+              the regex/spaCy entity-detection pipeline.
+          (b) ``pii_module.pseudonymize`` raises → catches a crash in
+              the UUID-substitution step that runs AFTER entities are
+              collected.
+          (c) ``pii_module._load_spacy_model`` raises PiiScrubFailed
+              via the LLM name-extraction spaCy sub-call path. This
+              catches a crash on the fail-closed EFS-chain-exhausted
+              boundary.
+
+        Catches mutations like: ``except: return text``,
+        ``except: return original``, ``except: return raw_text``,
+        or any surrounding handler that lets the input text through
+        on ANY exception along the scrub chain.
+        """
+        from contract_agent.data.external.router import (
+            _scrub_pii,
+            _PII_SCRUB_FAILED_SENTINEL,
+        )
+        from contract_agent.data.external import router as router_mod
+        from contract_agent.data import pii as pii_module
+
+        # The canary is embedded verbatim in the input. If ANY
+        # mutation lets raw text through on any exception path,
+        # a substring search on the return value will find it.
+        CANARY = "SECRET_CANARY_STRING_12345"
+        raw_text = (
+            f"Please review case file {CANARY} for tomorrow's hearing."
+        )
+
+        # --- Variant (a): detect_pii raises mid-scrub ---
+        def _raise_in_detect(text, lang="en"):
+            raise RuntimeError("simulated mid-NER crash in detect_pii")
+
+        monkeypatch.setattr(pii_module, "detect_pii", _raise_in_detect)
+        # Bypass the LLM name-extraction so the crash path is
+        # deterministic (no Bedrock call in tests).
+        monkeypatch.setattr(
+            router_mod, "_extract_names_via_llm",
+            lambda text, lang: [],
+        )
+
+        result_a = _scrub_pii(raw_text, lang="en")
+        assert result_a == _PII_SCRUB_FAILED_SENTINEL, (
+            f"Variant (a) detect_pii crash: expected sentinel, got "
+            f"{result_a!r}. A mutation like ``except: return text`` "
+            f"would fail this check."
+        )
+        assert CANARY not in result_a, (
+            f"Variant (a) detect_pii crash: raw-text canary "
+            f"{CANARY!r} leaked into return value {result_a!r}. "
+            f"This is a DEC-020 fail-closed violation — the raw "
+            f"input must NEVER survive a scrub exception."
+        )
+
+        # --- Variant (b): pseudonymize raises mid-scrub ---
+        # Reset detect_pii to succeed with an empty entity list
+        # so the flow reaches pseudonymize before crashing.
+        monkeypatch.setattr(
+            pii_module, "detect_pii", lambda text, lang="en": [],
+        )
+
+        def _raise_in_pseudonymize(text, entities):
+            raise RuntimeError(
+                "simulated mid-scrub crash in pseudonymize"
+            )
+
+        monkeypatch.setattr(
+            pii_module, "pseudonymize", _raise_in_pseudonymize,
+        )
+
+        result_b = _scrub_pii(raw_text, lang="en")
+        assert result_b == _PII_SCRUB_FAILED_SENTINEL, (
+            f"Variant (b) pseudonymize crash: expected sentinel, "
+            f"got {result_b!r}. A mutation like ``except: return "
+            f"scrubbed_or_text`` would fail this check."
+        )
+        assert CANARY not in result_b, (
+            f"Variant (b) pseudonymize crash: raw-text canary "
+            f"{CANARY!r} leaked into return value {result_b!r}. "
+            f"The pseudonymize step failing must NOT cause raw "
+            f"input to survive."
+        )
+
+        # --- Variant (c): _load_spacy_model raises PiiScrubFailed ---
+        # This exercises the fail-closed branch distinct from the
+        # generic Exception branch. The BG path uses the dual-path
+        # detector which explicitly raises PiiScrubFailed when both
+        # Sonnet and spaCy fail. For the single-detector path (EN),
+        # spacy.load raises PiiScrubFailed via the EFS chain. Force
+        # detect_pii to raise PiiScrubFailed directly to exercise
+        # the dedicated except branch.
+        def _raise_pii_scrub_failed(text, lang="en"):
+            raise pii_module.PiiScrubFailed(
+                "simulated EFS chain exhausted"
+            )
+
+        monkeypatch.setattr(
+            pii_module, "detect_pii", _raise_pii_scrub_failed,
+        )
+        # Restore pseudonymize — the crash is before it.
+        monkeypatch.setattr(
+            pii_module, "pseudonymize",
+            lambda text, entities: (text, []),
+        )
+
+        result_c = _scrub_pii(raw_text, lang="en")
+        assert result_c == _PII_SCRUB_FAILED_SENTINEL, (
+            f"Variant (c) PiiScrubFailed: expected sentinel, got "
+            f"{result_c!r}. The dedicated PiiScrubFailed except "
+            f"branch must NOT return raw text."
+        )
+        assert CANARY not in result_c, (
+            f"Variant (c) PiiScrubFailed: raw-text canary "
+            f"{CANARY!r} leaked into return value {result_c!r}. "
+            f"The fail-closed boundary is broken."
+        )
+
+    def test_search_external_aborts_on_en_scrub_failure(
+        self, monkeypatch, cache, budget,
+    ):
+        """F03 fix: when EN-side PII scrub fails, search_external must
+        abort with status=pii_scrub_failed, never send the sentinel
+        to providers."""
+        from contract_agent.data.external import router as router_mod
+        from contract_agent.data.external.router import search_external
+
+        _install_registry(monkeypatch, {
+            "uk_caselaw": _FakeProvider(
+                name="uk_caselaw", results=[_result()],
+            ),
+        })
+        _patch_killswitch_env(monkeypatch, {
+            "EXTERNAL_SEARCH_ENABLED": "true",
+            "EXTERNAL_PROVIDER_UK_CASELAW_ENABLED": "true",
+        })
+
+        # Force _scrub_pii to return the sentinel.
+        monkeypatch.setattr(
+            router_mod, "_scrub_pii",
+            lambda text, lang="en": "[PII_SCRUB_FAILED]",
+        )
+
+        result = search_external(
+            tenant_id="t1", query="case law",
+            session_id="s1",
+            cache_store=cache, budget_store=budget,
+            tenant_opt_in_checker=lambda _: True,
+        )
+        assert result["status"] == "pii_scrub_failed"
+        assert result["results"] == []
+        assert "pii" in result.get("warning", "").lower()
+
+    def test_search_external_aborts_on_bg_scrub_failure(
+        self, monkeypatch, cache, budget,
+    ):
+        """F03 fix: when BG-side PII scrub fails, search_external must
+        abort before calling the translator."""
+        from contract_agent.data.external import router as router_mod
+        from contract_agent.data.external.router import search_external
+
+        _install_registry(monkeypatch, {
+            "uk_caselaw": _FakeProvider(
+                name="uk_caselaw", results=[_result()],
+            ),
+        })
+        _patch_killswitch_env(monkeypatch, {
+            "EXTERNAL_SEARCH_ENABLED": "true",
+            "EXTERNAL_PROVIDER_UK_CASELAW_ENABLED": "true",
+        })
+
+        translation_calls = []
+
+        def _spy_translate(q):
+            translation_calls.append(q)
+            return q
+
+        monkeypatch.setattr(
+            router_mod, "_translate_query_to_en", _spy_translate,
+        )
+
+        # Force _scrub_pii to return the sentinel for BG text.
+        def _failing_scrub(text, lang="en"):
+            if lang == "bg":
+                return "[PII_SCRUB_FAILED]"
+            return text
+
+        monkeypatch.setattr(router_mod, "_scrub_pii", _failing_scrub)
+
+        # Pure Bulgarian query.
+        bg_query = "Иван Петров работи в София за договор 20.1"
+        result = search_external(
+            tenant_id="t1", query=bg_query,
+            session_id="s1",
+            cache_store=cache, budget_store=budget,
+            tenant_opt_in_checker=lambda _: True,
+        )
+        assert result["status"] == "pii_scrub_failed"
+        assert result["results"] == []
+        # Translator must NOT have been called.
+        assert translation_calls == [], (
+            f"Translator was called despite PII scrub failure: "
+            f"{translation_calls}"
+        )
+
+
+# =============================================================
+# T02 — DEC-043 tenant opt-in `enabled` field test
+# =============================================================
+
+
+class TestTenantOptInFieldName:
+    """T02 audit fix: _default_tenant_opt_in_checker must read the
+    'enabled' field (not 'opt_in' or any other legacy name)."""
+
+    def _mock_store(self, monkeypatch, config_return):
+        """Create a mock DynamoStore with the right table name so the
+        F07 singleton assertion passes, then patch it in."""
+        from contract_agent.state import dynamo_store as ds_mod
+        import contract_agent.config as cfg
+
+        mock_store = MagicMock()
+        mock_store.get_tenant_config.return_value = config_return
+        # Set table.name to match DYNAMODB_TABLE so the F07
+        # assertion in get_dynamo_store() does not fire.
+        mock_store.table.name = cfg.DYNAMODB_TABLE
+        monkeypatch.setattr(ds_mod, "_dynamo_store_singleton", mock_store)
+        return mock_store
+
+    def test_enabled_true_returns_true(self, monkeypatch):
+        from contract_agent.data.external.router import (
+            _default_tenant_opt_in_checker,
+        )
+        self._mock_store(monkeypatch, {"enabled": True})
+        assert _default_tenant_opt_in_checker("tenant-1") is True
+
+    def test_enabled_false_returns_false(self, monkeypatch):
+        from contract_agent.data.external.router import (
+            _default_tenant_opt_in_checker,
+        )
+        self._mock_store(monkeypatch, {"enabled": False})
+        assert _default_tenant_opt_in_checker("tenant-1") is False
+
+    def test_old_opt_in_field_does_not_work(self, monkeypatch):
+        """The old field name 'opt_in' must NOT grant access.
+        Proves the rename is correct."""
+        from contract_agent.data.external.router import (
+            _default_tenant_opt_in_checker,
+        )
+        self._mock_store(monkeypatch, {"opt_in": True})
+        assert _default_tenant_opt_in_checker("tenant-1") is False
+
+    def test_missing_config_returns_false(self, monkeypatch):
+        """No CONFIG#external_search item means not opted in."""
+        from contract_agent.data.external.router import (
+            _default_tenant_opt_in_checker,
+        )
+        self._mock_store(monkeypatch, None)
+        assert _default_tenant_opt_in_checker("tenant-1") is False
+
+
+# =============================================================
+# T04 — _extract_names_via_llm tests (renamed from _extract_bg_names_via_llm)
+# =============================================================
+
+
+class TestExtractNamesViaLlm:
+    """T04 audit fix: _extract_names_via_llm must handle success,
+    timeout, and malformed JSON gracefully. DEC-059 expanded from
+    BG-only to language-agnostic."""
+
+    def test_happy_path_extracts_bg_names(self, monkeypatch):
+        """Patch llm_client.invoke to return a mock Bedrock response
+        with JSON containing Bulgarian names."""
+        from contract_agent.data.external.router import (
+            _extract_names_via_llm,
+        )
+        from contract_agent import llm_client
+
+        mock_response = {
+            "content": [{
+                "type": "text",
+                "text": '["Иван Петров", "Мария Георгиева"]',
+            }],
+        }
+        monkeypatch.setattr(
+            llm_client, "invoke", lambda **kwargs: mock_response,
+        )
+
+        text = "Иван Петров работи в София с Мария Георгиева"
+        entities = _extract_names_via_llm(text, lang="bg")
+        names = [e["text"] for e in entities]
+        assert "Иван Петров" in names
+        assert "Мария Георгиева" in names
+        # Verify entity format
+        for e in entities:
+            assert "start" in e
+            assert "end" in e
+            assert e["label"] == "PERSON"
+
+    def test_bedrock_timeout_returns_empty_list(self, monkeypatch):
+        """On timeout, return [] so regex backstop still fires.
+
+        Uses lang="en" — the BG dual-path raises PiiScrubFailed when
+        BOTH Sonnet AND spaCy fail (DEC-063 pending); the
+        "Sonnet-only" timeout-returns-empty semantic is preserved on
+        the non-BG path. BG-specific dual-path error behavior is
+        tested in TestBulgarianDualPath below.
+        """
+        from contract_agent.data.external.router import (
+            _extract_names_via_llm,
+        )
+        from contract_agent import llm_client
+
+        monkeypatch.setattr(
+            llm_client, "invoke",
+            lambda **kwargs: (_ for _ in ()).throw(TimeoutError("timeout")),
+        )
+        result = _extract_names_via_llm("John Smith works in London", lang="en")
+        assert result == []
+
+    def test_malformed_json_returns_empty_list(self, monkeypatch):
+        """On malformed JSON response, return []."""
+        from contract_agent.data.external.router import (
+            _extract_names_via_llm,
+        )
+        from contract_agent import llm_client
+
+        mock_response = {
+            "content": [{
+                "type": "text",
+                "text": "not valid json [broken",
+            }],
+        }
+        monkeypatch.setattr(
+            llm_client, "invoke", lambda **kwargs: mock_response,
+        )
+        result = _extract_names_via_llm("Иван Петров работи в София", lang="bg")
+        assert result == []
+
+    # T10: test_timeout_kwarg_is_5 removed from TestExtractNamesViaLlm.
+    # The canonical timeout test is TestSonnetTimeoutValues.test_extract_names_timeout_is_5.
+
+    def test_arabic_text_uses_language_agnostic_prompt(self, monkeypatch):
+        """Verify the prompt is language-agnostic for Arabic text."""
+        from contract_agent.data.external.router import (
+            _extract_names_via_llm,
+        )
+        from contract_agent import llm_client
+
+        captured_kwargs = {}
+
+        def _capture(**kwargs):
+            captured_kwargs.update(kwargs)
+            return {
+                "content": [{
+                    "type": "text",
+                    "text": '["أحمد الرشيدي"]',
+                }],
+            }
+
+        monkeypatch.setattr(llm_client, "invoke", _capture)
+        text = "أحمد الرشيدي يعمل في المشروع"
+        entities = _extract_names_via_llm(text, lang="ar")
+        # Verify language-agnostic prompt (not BG-specific)
+        assert "any language or script" in captured_kwargs["system"]
+        assert "Bulgarian" not in captured_kwargs["system"]
+        names = [e["text"] for e in entities]
+        assert "أحمد الرشيدي" in names
+
+    def test_chinese_text_extraction(self, monkeypatch):
+        """Verify name extraction for Chinese text."""
+        from contract_agent.data.external.router import (
+            _extract_names_via_llm,
+        )
+        from contract_agent import llm_client
+
+        mock_response = {
+            "content": [{
+                "type": "text",
+                "text": '["张伟"]',
+            }],
+        }
+        monkeypatch.setattr(
+            llm_client, "invoke", lambda **kwargs: mock_response,
+        )
+
+        text = "张伟审查了合同文件"
+        entities = _extract_names_via_llm(text, lang="zh")
+        names = [e["text"] for e in entities]
+        assert "张伟" in names
+
+
+# =============================================================
+# T05 — Sonnet timeout values test
+# =============================================================
+
+
+class TestSonnetTimeoutValues:
+    """T05 audit fix: verify exact timeout values passed to
+    llm_client.invoke by _extract_names_via_llm (5s) and
+    _translate_query_to_en (8s)."""
+
+    def test_extract_names_timeout_is_5(self, monkeypatch):
+        from contract_agent.data.external.router import (
+            _extract_names_via_llm,
+        )
+        from contract_agent import llm_client
+
+        captured = {}
+
+        def _capture(**kwargs):
+            captured.update(kwargs)
+            return {"content": [{"type": "text", "text": "[]"}]}
+
+        monkeypatch.setattr(llm_client, "invoke", _capture)
+        _extract_names_via_llm("test text", lang="en")
+        assert captured["timeout"] == 5.0, (
+            f"Expected timeout=5.0, got {captured.get('timeout')}"
+        )
+
+    def test_translate_query_timeout_is_8(self, monkeypatch):
+        from contract_agent.data.external.router import (
+            _translate_query_to_en,
+        )
+        from contract_agent import llm_client
+
+        captured = {}
+
+        def _capture(**kwargs):
+            captured.update(kwargs)
+            return {"content": [{"type": "text", "text": "translated"}]}
+
+        monkeypatch.setattr(llm_client, "invoke", _capture)
+        _translate_query_to_en("Българска заявка")
+        assert captured["timeout"] == 8.0, (
+            f"Expected timeout=8.0, got {captured.get('timeout')}"
+        )
+
+    def test_translate_prompt_is_language_agnostic(self, monkeypatch):
+        """Verify the translation prompt does not mention a specific
+        source language -- it is language-agnostic."""
+        from contract_agent.data.external.router import (
+            _translate_query_to_en,
+        )
+        from contract_agent import llm_client
+
+        captured = {}
+
+        def _capture(**kwargs):
+            captured.update(kwargs)
+            return {"content": [{"type": "text", "text": "translated"}]}
+
+        monkeypatch.setattr(llm_client, "invoke", _capture)
+        _translate_query_to_en("Arabic test query")
+        system = captured["system"]
+        assert "Bulgarian" not in system
+        assert "English" in system
+        assert "legal-document search" in system
+
+
+# =============================================================
+# T11 — Bulgarian dual-path: Sonnet (primary) + spaCy xx (secondary)
+# DEC-063 pending.
+# =============================================================
+
+
+class TestBulgarianDualPath:
+    """_extract_names_via_llm must run BOTH Sonnet and spaCy for BG.
+
+    Policy:
+        Sonnet ok + spaCy ok   → merged union
+        Sonnet ok + spaCy fail → Sonnet result stands alone
+        Sonnet fail + spaCy ok → spaCy result stands alone
+        Sonnet fail + spaCy fail → raise PiiScrubFailed
+    """
+
+    def _stub_sonnet_success(self, monkeypatch, names):
+        """Patch llm_client.invoke to return a JSON array of names."""
+        from contract_agent import llm_client
+        import json as _json
+        monkeypatch.setattr(
+            llm_client, "invoke",
+            lambda **kwargs: {
+                "content": [{"type": "text", "text": _json.dumps(names)}]
+            },
+        )
+
+    def _stub_sonnet_failure(self, monkeypatch, exc=None):
+        """Patch llm_client.invoke to raise, simulating Bedrock outage."""
+        from contract_agent import llm_client
+        err = exc or TimeoutError("bedrock timeout")
+
+        def _raise(**kwargs):
+            raise err
+        monkeypatch.setattr(llm_client, "invoke", _raise)
+
+    def _stub_spacy_success(self, monkeypatch, person_texts):
+        """Patch pii._load_spacy_model to return a fake nlp that
+        finds PERSON entities matching the given texts in the input."""
+        from contract_agent.data import pii as pii_mod
+
+        class _FakeEnt:
+            def __init__(self, text, start, end):
+                self.text = text
+                self.label_ = "PERSON"
+                self.start_char = start
+                self.end_char = end
+
+        class _FakeDoc:
+            def __init__(self, text, names):
+                self.ents = []
+                for n in names:
+                    idx = text.find(n)
+                    if idx != -1:
+                        self.ents.append(_FakeEnt(n, idx, idx + len(n)))
+
+        class _FakeNlp:
+            def __init__(self, names):
+                self._names = names
+
+            def __call__(self, text):
+                return _FakeDoc(text, self._names)
+
+        monkeypatch.setattr(
+            pii_mod, "_load_spacy_model",
+            lambda lang="en": _FakeNlp(person_texts),
+        )
+
+    def _stub_spacy_failure(self, monkeypatch):
+        """Patch pii._load_spacy_model to raise PiiScrubFailed,
+        simulating EFS fallback chain exhaustion."""
+        from contract_agent.data import pii as pii_mod
+
+        def _raise(lang="en"):
+            raise pii_mod.PiiScrubFailed("EFS chain exhausted")
+        monkeypatch.setattr(pii_mod, "_load_spacy_model", _raise)
+
+    def test_both_succeed_results_merge(self, monkeypatch):
+        """Sonnet finds one name, spaCy finds another — union."""
+        from contract_agent.data.external.router import _extract_names_via_llm
+
+        text = "Иван Петров работи с Мария Георгиева в София"
+        self._stub_sonnet_success(monkeypatch, ["Иван Петров"])
+        self._stub_spacy_success(monkeypatch, ["Мария Георгиева"])
+
+        entities = _extract_names_via_llm(text, lang="bg")
+        names = {e["text"] for e in entities}
+        assert "Иван Петров" in names
+        assert "Мария Георгиева" in names
+
+    def test_both_succeed_duplicate_name_deduped(self, monkeypatch):
+        """When both detectors find the SAME name at the same span,
+        the merge keeps a single entity (case-insensitive equality)."""
+        from contract_agent.data.external.router import _extract_names_via_llm
+
+        text = "Иван Петров подписа договора"
+        self._stub_sonnet_success(monkeypatch, ["Иван Петров"])
+        self._stub_spacy_success(monkeypatch, ["иван петров"])  # lower-case
+
+        entities = _extract_names_via_llm(text, lang="bg")
+        # Two detections of the same span — dedup keeps one.
+        # (Both span (0,11) by the same casefold text.)
+        spans = [(e["start"], e["end"]) for e in entities]
+        assert spans.count((0, 11)) == 1
+
+    def test_dedup_same_span_same_casing_collapses(self, monkeypatch):
+        """Cycle 1 T06 — identical span + identical casing across
+        Sonnet and spaCy merges to a single entity.
+
+        Guards against a regression where the merge key becomes
+        positional-only (or becomes solely name-based with the
+        position stripped) and lets two detectors silently
+        double-count the SAME span. Both detectors emit 'Петров'
+        at exactly (0, 6) with identical Cyrillic casing; result
+        count must be 1."""
+        from contract_agent.data.external.router import _extract_names_via_llm
+
+        # Text starts with bare "Петров" so the span is (0, 6).
+        text = "Петров подписа договора"
+        # Sonnet + spaCy both emit the same name at the same span
+        # with identical casing.
+        self._stub_sonnet_success(monkeypatch, ["Петров"])
+        self._stub_spacy_success(monkeypatch, ["Петров"])
+
+        entities = _extract_names_via_llm(text, lang="bg")
+        # The compound dedup key is (casefold(text), start, end) so
+        # two identical detections of (0,6,"Петров") must collapse
+        # into exactly ONE entry. If someone ever switches the key
+        # to something weaker (e.g. just text, or skips one of the
+        # detectors), this assertion surfaces the regression.
+        same_span_entries = [
+            e for e in entities
+            if e["start"] == 0 and e["end"] == 6 and e["text"] == "Петров"
+        ]
+        assert len(same_span_entries) == 1, (
+            f"Expected exactly 1 dedup-collapsed entity for the "
+            f"same-span same-casing case. Got: {entities}"
+        )
+
+    def test_dedup_different_span_survives(self, monkeypatch):
+        """Cycle 1 T06 — same name at DIFFERENT positions must
+        NOT be collapsed.
+
+        Guards against over-dedup where the merge key ignores
+        position (e.g. keys on text only). Sonnet and spaCy both
+        emit 'Петров' but at distinct spans — the two occurrences
+        must both survive because pseudonymize walks entities
+        end-to-start and needs BOTH spans to blot out both
+        occurrences."""
+        from contract_agent.data.external.router import _extract_names_via_llm
+
+        # "Петров" appears at (0,6) and again at (15,21).
+        text = "Петров срещна Петров днес"
+        # Verify the positions we rely on.
+        assert text.index("Петров") == 0
+        assert text.index("Петров", 6) == 14  # sanity-check the input
+
+        # Sonnet finds the first occurrence, spaCy finds the second.
+        self._stub_sonnet_success(monkeypatch, ["Петров"])
+        # _stub_spacy_success.find() returns the FIRST match. To cover
+        # the second occurrence we replace the spacy fixture inline
+        # with one whose entities explicitly span (14,20).
+        from contract_agent.data import pii as pii_mod
+
+        class _FakeEnt:
+            def __init__(self, text, start, end):
+                self.text = text
+                self.label_ = "PERSON"
+                self.start_char = start
+                self.end_char = end
+
+        class _FakeDoc:
+            def __init__(self):
+                # Second "Петров" occurrence at positions 14..20.
+                self.ents = [_FakeEnt("Петров", 14, 20)]
+
+        class _FakeNlp:
+            def __call__(self, t):
+                return _FakeDoc()
+
+        monkeypatch.setattr(
+            pii_mod, "_load_spacy_model",
+            lambda lang="en": _FakeNlp(),
+        )
+
+        entities = _extract_names_via_llm(text, lang="bg")
+        spans = sorted((e["start"], e["end"]) for e in entities)
+        # Both spans survive because dedup is keyed on
+        # (casefold(text), start, end) — same text, DIFFERENT spans
+        # is two distinct keys.
+        assert (0, 6) in spans, (
+            f"Sonnet's (0,6) occurrence was over-deduped away. "
+            f"Entities: {entities}"
+        )
+        assert (14, 20) in spans, (
+            f"spaCy's (14,20) occurrence was over-deduped away. "
+            f"Entities: {entities}"
+        )
+        # Exactly two survivors.
+        assert len([e for e in entities if e["text"] == "Петров"]) == 2
+
+    def test_sonnet_ok_spacy_fail_sonnet_stands_alone(self, monkeypatch):
+        """spaCy errors out → Sonnet result returned unchanged."""
+        from contract_agent.data.external.router import _extract_names_via_llm
+
+        text = "Иван Петров работи в София"
+        self._stub_sonnet_success(monkeypatch, ["Иван Петров"])
+        self._stub_spacy_failure(monkeypatch)
+
+        entities = _extract_names_via_llm(text, lang="bg")
+        names = {e["text"] for e in entities}
+        assert names == {"Иван Петров"}
+
+    def test_sonnet_fail_spacy_ok_spacy_stands_alone(self, monkeypatch):
+        """Sonnet errors out → spaCy result returned unchanged."""
+        from contract_agent.data.external.router import _extract_names_via_llm
+
+        text = "Иван Петров работи в София"
+        self._stub_sonnet_failure(monkeypatch)
+        self._stub_spacy_success(monkeypatch, ["Иван Петров"])
+
+        entities = _extract_names_via_llm(text, lang="bg")
+        names = {e["text"] for e in entities}
+        assert names == {"Иван Петров"}
+
+    def test_both_fail_raises_pii_scrub_failed(self, monkeypatch):
+        """Sonnet timeout + spaCy EFS chain exhausted → PiiScrubFailed."""
+        from contract_agent.data.external.router import _extract_names_via_llm
+        from contract_agent.data.pii import PiiScrubFailed
+
+        text = "Иван Петров работи в София"
+        self._stub_sonnet_failure(monkeypatch)
+        self._stub_spacy_failure(monkeypatch)
+
+        with pytest.raises(PiiScrubFailed):
+            _extract_names_via_llm(text, lang="bg")
+
+    def test_non_bg_language_does_not_invoke_spacy_dual_path(self, monkeypatch):
+        """For non-BG lang, _extract_names_via_llm must NOT call
+        _load_spacy_model (that's pii.detect_pii's responsibility).
+        This keeps non-BG cost unchanged vs. pre-Cycle-1 baseline."""
+        from contract_agent.data.external.router import _extract_names_via_llm
+        from contract_agent.data import pii as pii_mod
+
+        calls = {"count": 0}
+
+        def _count_call(lang="en"):
+            calls["count"] += 1
+            raise AssertionError("spaCy should not be loaded for non-BG")
+
+        monkeypatch.setattr(pii_mod, "_load_spacy_model", _count_call)
+        self._stub_sonnet_success(monkeypatch, ["John Smith"])
+
+        text = "John Smith works in London"
+        entities = _extract_names_via_llm(text, lang="en")
+        assert calls["count"] == 0
+        assert any(e["text"] == "John Smith" for e in entities)
+
+    def test_bg_both_fail_propagates_to_scrub_sentinel(self, monkeypatch):
+        """End-to-end: when BG dual-path raises PiiScrubFailed, the
+        outer _scrub_pii catches it and returns the sentinel. This
+        verifies the router's fail-closed boundary still closes on
+        the new exception type."""
+        from contract_agent.data.external import router as router_mod
+
+        self._stub_sonnet_failure(monkeypatch)
+        self._stub_spacy_failure(monkeypatch)
+
+        result = router_mod._scrub_pii("Иван Петров", lang="bg")
+        assert result == router_mod._PII_SCRUB_FAILED_SENTINEL
+
+    def test_bg_dual_path_detectors_run_in_parallel(self, monkeypatch):
+        """Cycle 1 F06 + Stage 3 M07 — the two detectors (Sonnet +
+        spaCy) must run concurrently, not serially.
+
+        Flake-fix rationale (M07): the earlier form asserted a tight
+        50ms start-time gap between the two detectors, which is
+        prone to false failures under GitHub Actions CI contention
+        (ThreadPoolExecutor task dispatch can spike past 50ms on a
+        noisy runner). Replaced with a ``threading.Barrier(2)``
+        rendezvous that makes serialization detection deterministic
+        instead of timing-dependent:
+
+          - If the two detectors truly run in parallel, both reach
+            the barrier and release together; the sleep happens
+            concurrently; wall clock is ~SLEEP_SEC.
+          - If the implementation regresses to serial, the SECOND
+            detector never reaches the barrier (the first is busy
+            sleeping under serial dispatch, holding its thread
+            slot), the barrier times out, and the test fails
+            deterministically — no timing bound to tune.
+
+        Paired with a relaxed wall-clock upper bound (SLEEP_SEC *
+        1.8) as a secondary safety net: if the barrier somehow
+        passes but the code still ran serially, the wall-clock
+        bound catches the regression. Under true parallelism the
+        wall clock approaches SLEEP_SEC. Under serial execution
+        it would be ~2 * SLEEP_SEC. The 1.8x bound is loose enough
+        for CI jitter but tight enough to fail on serialization.
+        """
+        import time
+        import threading
+
+        from contract_agent.data.external.router import _extract_names_via_llm
+        from contract_agent.data.external import router as router_mod
+
+        SLEEP_SEC = 0.15
+        # Barrier(2) requires BOTH detectors to call .wait() before
+        # any of them proceeds. Under serial dispatch the second
+        # detector never reaches the barrier within the timeout,
+        # turning a timing test into a deterministic one.
+        rendezvous = threading.Barrier(2, timeout=2.0)
+        barrier_results: dict = {}
+
+        def _fake_sonnet(text, lang):
+            # Rendezvous BEFORE the sleep so both detectors have
+            # to be concurrently in-flight to cross the barrier.
+            try:
+                rendezvous.wait()
+                barrier_results["sonnet"] = "passed"
+            except threading.BrokenBarrierError:
+                barrier_results["sonnet"] = "broken"
+                return [], True
+            time.sleep(SLEEP_SEC)
+            return [], True  # no names, successful
+
+        def _fake_spacy(text, lang):
+            try:
+                rendezvous.wait()
+                barrier_results["spacy"] = "passed"
+            except threading.BrokenBarrierError:
+                barrier_results["spacy"] = "broken"
+                return [], True
+            time.sleep(SLEEP_SEC)
+            return [], True
+
+        monkeypatch.setattr(
+            router_mod, "_run_sonnet_name_extraction", _fake_sonnet
+        )
+        monkeypatch.setattr(
+            router_mod, "_run_spacy_name_extraction", _fake_spacy
+        )
+
+        wall_start = time.monotonic()
+        _extract_names_via_llm("Иван Петров", lang="bg")
+        wall_total = time.monotonic() - wall_start
+
+        # Primary assertion (deterministic): both detectors crossed
+        # the barrier, meaning they were both in-flight at the same
+        # moment. A serial implementation would have one detector
+        # waiting at the barrier indefinitely (until the 2s timeout)
+        # because the other never gets scheduled concurrently —
+        # BrokenBarrierError would fire on both sides and this
+        # assertion would catch it.
+        assert barrier_results.get("sonnet") == "passed", (
+            f"BG dual-path Sonnet detector failed to rendezvous "
+            f"with spaCy at the barrier (observed "
+            f"{barrier_results.get('sonnet')!r}). This is a "
+            f"deterministic parallelism check — a broken barrier "
+            f"means the executor ran the two detectors serially."
+        )
+        assert barrier_results.get("spacy") == "passed", (
+            f"BG dual-path spaCy detector failed to rendezvous "
+            f"with Sonnet at the barrier (observed "
+            f"{barrier_results.get('spacy')!r}). Serial dispatch "
+            f"would cause this."
+        )
+
+        # Secondary assertion (safety net): wall clock confirms
+        # real parallelism. SLEEP_SEC * 1.8 is loose enough for
+        # CI jitter (previously 1.8x was already in place, keep it
+        # as the robust upper bound; don't tighten further).
+        # Under true parallelism wall ~= SLEEP_SEC + barrier +
+        # overhead, well under 1.8x. Under serial it would be
+        # ~= 2 * SLEEP_SEC + overhead, exceeding the bound.
+        assert wall_total < SLEEP_SEC * 1.8, (
+            f"BG dual-path wall clock {wall_total:.3f}s exceeds parallel "
+            f"upper bound {SLEEP_SEC * 1.8:.3f}s — likely serial."
+        )

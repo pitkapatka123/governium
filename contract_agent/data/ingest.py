@@ -33,8 +33,30 @@ import hashlib
 import logging
 from pathlib import Path
 from . import get_embedding_function
+from ..logging_utils import hash_filename
 
 logger = logging.getLogger(__name__)
+
+# P04 fix: pre-compiled section-boundary regexes (were inside function
+# bodies, recompiled on every call). Moved to module level to avoid
+# per-invocation overhead.
+
+# Used by _chunk_prose_document() for contract clause/section splitting.
+_PROSE_SECTION_RE = re.compile(
+    r'\n\s*('
+    r'(?:Sub-[Cc]lause\s+)?\d{1,2}\.\d{1,2}(?:\.\d{1,2})?\.?\s'  # numbered clauses
+    r'|Чл\.\s?\d+\.?\s'                                            # Bulgarian articles
+    r'|\d{1,2}\.\s+[А-ЯA-Z]'                                      # numbered sections
+    r'|[ІIIVXVL]{1,4}\.\s+[А-ЯA-Z]'                               # Roman numerals
+    r')',
+    re.MULTILINE,
+)
+
+# Used by _chunk_tabular_document() for Roman numeral section splitting.
+_TABULAR_SECTION_RE = re.compile(
+    r'\n\s*([ІIIVXVL]{1,4})\s*\n',
+    re.MULTILINE,
+)
 
 # Default boilerplate patterns — can be overridden per-tenant
 DEFAULT_BOILERPLATE_PATTERNS = [
@@ -336,16 +358,8 @@ def chunk_prose(pages: list[dict], max_chunk_size: int = 800,
     if not full_text.strip():
         return []
 
-    # Combined regex for section boundaries
-    section_regex = re.compile(
-        r'\n\s*('
-        r'(?:Sub-[Cc]lause\s+)?\d{1,2}\.\d{1,2}(?:\.\d{1,2})?\.?\s'  # numbered clauses
-        r'|Чл\.\s?\d+\.?\s'                                            # Bulgarian articles
-        r'|\d{1,2}\.\s+[А-ЯA-Z]'                                      # numbered sections
-        r'|[ІIIVXVL]{1,4}\.\s+[А-ЯA-Z]'                               # Roman numerals
-        r')',
-        re.MULTILINE
-    )
+    # Use module-level pre-compiled regex for section boundaries (P04 fix)
+    section_regex = _PROSE_SECTION_RE
 
     # Find all section boundaries
     splits = [m.start() for m in section_regex.finditer(full_text)]
@@ -490,13 +504,8 @@ def chunk_tabular(pages: list[dict], max_chunk_size: int = 1000,
 
     doc_header = " | ".join(header_lines[:5])
 
-    # Split on Roman numeral sections or large gaps
-    section_regex = re.compile(
-        r'\n\s*([ІIIVXVL]{1,4})\s*\n',
-        re.MULTILINE
-    )
-
-    splits = [m.start() for m in section_regex.finditer(full_text)]
+    # Split on Roman numeral sections or large gaps (P04 fix: use module-level regex)
+    splits = [m.start() for m in _TABULAR_SECTION_RE.finditer(full_text)]
 
     if not splits:
         splits = [m.start() for m in re.finditer(r'\n\s*\n', full_text)]
@@ -719,6 +728,12 @@ def store_in_chromadb(chunks: list[dict], source_file: str,
             "sensitivity_level": sensitivity_level,
             # PII tracking — data_subject_ids from chunk-level PII detection
             "data_subject_ids": json.dumps(chunk.get("data_subject_ids", [])),
+            # DEC-060: Opus document intelligence metadata.
+            # Named "opus_sensitivity" to prevent confusion with the
+            # RBAC-controlling "sensitivity_level" field above.
+            "opus_sensitivity": chunk.get("opus_sensitivity", "INTERNAL"),
+            "language": chunk.get("language", "en"),
+            "opus_document_type": chunk.get("opus_document_type", "other"),
         }
         metadatas.append(meta)
 
@@ -771,9 +786,11 @@ def _check_design_consent(ingestion_meta, consent_checker, filename):
         return None
     if consent_checker(design_part):
         return None
-    logger.warning("DESIGN consent missing for specialty '%s', file '%s'. "
-                   "Document stays in S3 but will NOT be chunked/embedded.",
-                   design_part, filename)
+    logger.warning(
+        "DESIGN consent missing for specialty '%s', file_hash=%s. "
+        "Document stays in S3 but will NOT be chunked/embedded.",
+        design_part, hash_filename(filename),
+    )
     return {
         "file": filename,
         "status": "rejected_no_consent",
@@ -824,14 +841,54 @@ def _detect_and_chunk(pages, filename, ext, boilerplate_patterns):
     return doc_type, chunks
 
 
-def _process_pii(chunks, filename, pii_store, dry_run):
-    """Run PII detection + pseudonymization on chunks. Returns mapping count."""
+def _run_opus_analysis(chunks, filename, tenant_id):
+    """Run DEC-060 Opus document intelligence on chunks.
+
+    Returns a DocumentAnalysisResult (success=True on happy path,
+    success=False with safe defaults on any failure). Caller must
+    handle both cases — this function never raises.
+    """
+    try:
+        from .pii_llm import analyze_document_with_opus
+        return analyze_document_with_opus(chunks, filename, tenant_id or "")
+    except Exception as e:
+        logger.warning(
+            "DEC-060 Opus analysis import/call failed for file_hash=%s: %s. "
+            "Falling back to regex-only PII detection.",
+            hash_filename(filename), e,
+        )
+        from .pii_llm import DocumentAnalysisResult
+        return DocumentAnalysisResult(success=False, error=str(e))
+
+
+def _process_pii(chunks, filename, pii_store, dry_run, opus_result=None):
+    """Run PII detection + pseudonymization on chunks.
+
+    Merges regex PII detections with Opus PII entities (DEC-060
+    defense-in-depth: regex is the deterministic backstop, Opus
+    catches context-dependent PII that regex misses).
+
+    Returns mapping count.
+    """
     pii_mappings_all = []
     try:
         from .pii import detect_pii, pseudonymize, detect_language
-        for chunk in chunks:
+        from .pii_llm import merge_pii_detections
+
+        for i, chunk in enumerate(chunks):
             lang = detect_language(chunk["text"])
-            entities = detect_pii(chunk["text"], lang=lang)
+            regex_entities = detect_pii(chunk["text"], lang=lang)
+
+            # Merge Opus PII detections for this chunk (DEC-060)
+            opus_entities_for_chunk = []
+            if opus_result and opus_result.success:
+                opus_entities_for_chunk = [
+                    e for e in opus_result.pii_entities
+                    if e.get("chunk_index") == i
+                ]
+
+            entities = merge_pii_detections(regex_entities, opus_entities_for_chunk)
+
             if entities:
                 cleaned_text, mappings = pseudonymize(chunk["text"], entities)
                 chunk["text"] = cleaned_text
@@ -840,7 +897,13 @@ def _process_pii(chunks, filename, pii_store, dry_run):
             else:
                 chunk["data_subject_ids"] = []
     except Exception as e:
-        logger.warning("PII detection failed for %s: %s. Proceeding without pseudonymization.", filename, e)
+        # ACCEPTED RISK: fail-open for ingestion infra. If PII detection
+        # fails, chunks are stored with original text. Instrument CloudWatch
+        # alarm on this log pattern for operational alerting.
+        logger.warning(
+            "PII detection failed for file_hash=%s: %s. Proceeding without pseudonymization.",
+            hash_filename(filename), e,
+        )
         for chunk in chunks:
             chunk["data_subject_ids"] = []
 
@@ -848,7 +911,10 @@ def _process_pii(chunks, filename, pii_store, dry_run):
         try:
             pii_store.save_mappings(filename, pii_mappings_all)
         except Exception as e:
-            logger.warning("Failed to save PII mappings for %s: %s", filename, e)
+            logger.warning(
+                "Failed to save PII mappings for file_hash=%s: %s",
+                hash_filename(filename), e,
+            )
 
     return len(pii_mappings_all)
 
@@ -884,7 +950,7 @@ def ingest_file(filepath: str, vector_store_path: str = None,
     if skip:
         return skip
 
-    logger.info("Processing: %s", filename)
+    logger.info("Processing: file_hash=%s", hash_filename(filename))
 
     consent_reject = _check_design_consent(ingestion_meta, consent_checker, filename)
     if consent_reject:
@@ -912,10 +978,29 @@ def ingest_file(filepath: str, vector_store_path: str = None,
     if not chunks:
         return {"file": filename, "status": "skipped", "reason": "no chunks produced"}
 
-    # Step 3: PII detection + pseudonymization
-    pii_count = _process_pii(chunks, filename, pii_store, dry_run)
+    # Step 3: DEC-060 Opus document intelligence (PII + sensitivity +
+    # doc type + language detection). Runs BEFORE regex PII so Opus
+    # entities can be merged with regex entities in _process_pii.
+    opus_result = _run_opus_analysis(chunks, filename, tenant_id)
 
-    # Step 4: Store in ChromaDB (skip in dry run)
+    if not opus_result.is_valid_document:
+        logger.warning(
+            "DEC-060: Document flagged as invalid for tenant=%s file_hash=%s: %s. "
+            "Proceeding with ingestion (admin uploaded intentionally).",
+            tenant_id, hash_filename(filename), opus_result.validation_reasoning,
+        )
+
+    # Step 4: PII detection + pseudonymization (regex + Opus merge)
+    pii_count = _process_pii(chunks, filename, pii_store, dry_run, opus_result)
+
+    # Step 5: Annotate chunks with DEC-060 metadata before ChromaDB storage
+    from .pii_llm import get_sensitivity_for_chunk, get_language_for_chunk, SENSITIVITY_DEFAULT
+    for i, chunk in enumerate(chunks):
+        chunk["opus_sensitivity"] = get_sensitivity_for_chunk(opus_result, i)
+        chunk["language"] = get_language_for_chunk(opus_result, i)
+        chunk["opus_document_type"] = opus_result.document_type
+
+    # Step 6: Store in ChromaDB (skip in dry run)
     doc_document_type = ingestion_meta.get("document_type", "")
     if not dry_run:
         try:
@@ -947,6 +1032,9 @@ def ingest_file(filepath: str, vector_store_path: str = None,
         "min_chunk_size": min(chunk_sizes),
         "max_chunk_size": max(chunk_sizes),
         "pii_entities_found": pii_count,
+        "opus_analysis_success": opus_result.success,
+        "opus_document_type": opus_result.document_type,
+        "opus_is_valid_document": opus_result.is_valid_document,
     }
 
 

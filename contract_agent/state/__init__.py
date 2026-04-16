@@ -26,8 +26,8 @@ def get_store():
     from ..config import RUNTIME, DYNAMODB_TABLE
 
     if RUNTIME == "lambda":
-        from .dynamo_store import DynamoStore
-        return DynamoStore(DYNAMODB_TABLE)
+        from .dynamo_store import get_dynamo_store
+        return get_dynamo_store(DYNAMODB_TABLE)
     else:
         from .local_store import LocalStore
         return LocalStore()

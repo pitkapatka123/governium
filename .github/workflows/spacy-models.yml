@@ -1,0 +1,478 @@
+# ============================================================
+# Governium — spaCy Models: Download + Publish to S3
+# Ref: DEC-063 (spaCy on EFS, decoupled from Docker image);
+#      DEC-044 (VPC egress restricted by DNS Firewall —
+#      forbids runtime pypi/github downloads from any VPC
+#      subnet); §5.4 #73, §11.
+#
+# WHY this workflow exists:
+#   The prior design had a Fargate task in a VPC subnet
+#   download spaCy model wheels from GitHub Releases and
+#   pypi at runtime, then write them to EFS. DEC-044 (Route53
+#   DNS Firewall, VPC-wide) blocks that egress path — the
+#   firewall allowlist does not include
+#   objects.githubusercontent.com or pypi.org and widening it
+#   would weaken the allowlist for every other VPC workload.
+#
+#   The replacement topology moves the download OUT of the
+#   VPC entirely:
+#     1. GitHub Actions (runs on github-hosted runners,
+#        outside any VPC) downloads the 23 model wheels,
+#        verifies them against the DEC-063 sha256 wheel-hash
+#        manifest (the PRIMARY tamper defense), tars them,
+#        and uploads to a private S3 bucket via OIDC-assumed
+#        role.
+#     2. A Fargate task (infra-engineer) in a private subnet
+#        reads `latest.tar.gz` from S3 via the S3 Gateway
+#        VPC endpoint and extracts into EFS at
+#        /mnt/efs/models/spacy/<name>/.
+#   End state: zero public internet egress from the VPC at
+#   runtime; all supply-chain verification happens in CI
+#   where hashes and SHA-pinned actions apply.
+#
+# DEC-063 wheel-hash tamper defense (CRITICAL):
+#   The sha256 manifest at
+#     infrastructure/governium-infra/modules/spacy_uploader/
+#       scripts/spacy_models.sha256
+#   is checked out from the infra repo via sparse checkout
+#   and verified with `sha256sum --check --strict --status`
+#   BEFORE any `pip install` touches the wheels. This is the
+#   GHA-time trust boundary where pypi/github → our-infra
+#   handover happens — in the S3-mediated design the check
+#   MUST run here (Fargate only extracts a pre-verified
+#   tarball; it no longer touches upstream wheel URLs).
+#
+#   Hard-fail on mismatch (no "warn and continue"). `pip
+#   install --no-index --no-deps --find-links ${WHEEL_DIR}`
+#   pins install to the verified directory only; no surprise
+#   transitive downloads.
+#
+#   The model list is driven BY THE MANIFEST itself — no
+#   duplicated hardcoded model list in this workflow. Bumping
+#   the manifest in the infra repo is the single source of
+#   truth.
+#
+# Authoritative model list source:
+#   infrastructure/governium-infra/modules/spacy_uploader/
+#     main.tf (SPACY_MODELS env var, lines ~536-559) — 22
+#     language models + xx_ent_wiki_sm multilingual fallback
+#     = 23 wheels total. The list mirrors
+#     contract_agent/data/pii.py::_LANG_SUFFIX_MAP exactly
+#     (per DEC-059 multilingual PII expansion).
+#
+# Mirrors release.yml hygiene:
+#   - OIDC (no static AWS keys).
+#   - All actions SHA-pinned OR versioned to match release.yml.
+#   - Python 3.12 (Lambda runtime; matches PYTHON_VERSION).
+#   - AWS region eu-central-1 (DEC-037 EU data residency).
+#   - Hard-fail at every step; no partial tarball upload.
+#
+# Idempotency:
+#   If force_rebuild=false AND
+#   s3://.../versions/sha-${github.sha}.tar.gz already
+#   exists, we skip the download + upload and only refresh
+#   the `latest.tar.gz` pointer. This makes re-running
+#   the workflow for the same commit a no-op for compute +
+#   bandwidth while still correctly "publishing" that
+#   digest as latest.
+# ============================================================
+
+name: spaCy Models — Download + Publish to S3
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target S3 bucket environment"
+        required: true
+        type: choice
+        default: dev
+        options:
+          - dev
+          - staging
+          - prod
+      spacy_version:
+        description: "spaCy version to install. Must match the sha256 manifest at infrastructure/governium-infra/modules/spacy_uploader/scripts/spacy_models.sha256 (DEC-063 wheel-hash tamper defense). Bump this + the manifest together."
+        required: true
+        type: string
+        default: "3.7.1"
+      force_rebuild:
+        description: "Re-download + re-upload even if sha-<commit>.tar.gz already exists in S3"
+        required: false
+        type: boolean
+        default: false
+
+  # Re-enable when the pipeline has a declarative manifest:
+  #   - scripts/spacy-manifest.yml (model list + versions)
+  #   - requirements-spacy.txt    (spaCy + model wheel pins)
+  # Kept commented-out because auto-publishing on push could
+  # shadow a deliberately-staged model bump. Operators should
+  # dispatch explicitly for now.
+  #
+  # push:
+  #   branches: [main]
+  #   paths:
+  #     - "requirements-spacy.txt"
+  #     - "scripts/spacy-manifest.yml"
+  #     - ".github/workflows/spacy-models.yml"
+
+# One publish per (environment) at a time. Two dispatches against
+# the same env serialize; dev and prod can run concurrently.
+# cancel-in-progress is FALSE: a partial publish halfway through
+# must finish (or hard-fail) rather than be cut off and leave the
+# S3 bucket in an ambiguous state.
+concurrency:
+  group: spacy-models-${{ inputs.environment }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  PYTHON_VERSION: "3.12"
+  AWS_REGION: eu-central-1
+  # Account ID is fixed per DEC-037 (single eu-central-1 account).
+  # Bucket naming: governium-<env>-spacy-models-<account_id>.
+  AWS_ACCOUNT_ID: "538661800137"
+
+jobs:
+  publish:
+    name: "spaCy Models — Download + Publish"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      tarball_sha256: ${{ steps.hash.outputs.tarball_sha256 }}
+      tarball_size: ${{ steps.hash.outputs.tarball_size }}
+      s3_versioned_uri: ${{ steps.resolve.outputs.s3_versioned_uri }}
+      s3_latest_uri: ${{ steps.resolve.outputs.s3_latest_uri }}
+      skipped: ${{ steps.precheck.outputs.skipped }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Resolve S3 URIs + role ARN
+        id: resolve
+        run: |
+          set -euo pipefail
+          ENV_NAME="${{ inputs.environment }}"
+          BUCKET="governium-${ENV_NAME}-spacy-models-${AWS_ACCOUNT_ID}"
+          ROLE_ARN="arn:aws:iam::${AWS_ACCOUNT_ID}:role/governium-${ENV_NAME}-spacy-models-ci"
+          VERSIONED_KEY="versions/sha-${GITHUB_SHA}.tar.gz"
+          LATEST_KEY="latest.tar.gz"
+          echo "bucket=${BUCKET}"             >> "$GITHUB_OUTPUT"
+          echo "role_arn=${ROLE_ARN}"         >> "$GITHUB_OUTPUT"
+          echo "versioned_key=${VERSIONED_KEY}" >> "$GITHUB_OUTPUT"
+          echo "latest_key=${LATEST_KEY}"     >> "$GITHUB_OUTPUT"
+          echo "s3_versioned_uri=s3://${BUCKET}/${VERSIONED_KEY}" >> "$GITHUB_OUTPUT"
+          echo "s3_latest_uri=s3://${BUCKET}/${LATEST_KEY}"       >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ steps.resolve.outputs.role_arn }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # -------------------------------------------------------
+      # Idempotency gate: if a tarball for this exact commit
+      # already exists AND force_rebuild=false, skip the
+      # download+upload and just refresh `latest.tar.gz`.
+      # -------------------------------------------------------
+      - name: Pre-check — versioned tarball already in S3?
+        id: precheck
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.force_rebuild }}" = "true" ]; then
+            echo "force_rebuild=true — ignoring pre-existing versioned tarball"
+            echo "skipped=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BUCKET="${{ steps.resolve.outputs.bucket }}"
+          KEY="${{ steps.resolve.outputs.versioned_key }}"
+          if aws s3api head-object --bucket "${BUCKET}" --key "${KEY}" >/dev/null 2>&1; then
+            echo "tarball s3://${BUCKET}/${KEY} already exists — skipping download+upload, will refresh latest pointer"
+            echo "skipped=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "tarball s3://${BUCKET}/${KEY} does not exist — proceeding with full build"
+            echo "skipped=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # -------------------------------------------------------
+      # Fast path — idempotent re-run: copy existing versioned
+      # object to latest.tar.gz, emit its sha256, done.
+      # -------------------------------------------------------
+      - name: Fast-path — refresh latest pointer from existing versioned tarball
+        if: steps.precheck.outputs.skipped == 'true'
+        run: |
+          set -euo pipefail
+          BUCKET="${{ steps.resolve.outputs.bucket }}"
+          VKEY="${{ steps.resolve.outputs.versioned_key }}"
+          LKEY="${{ steps.resolve.outputs.latest_key }}"
+          aws s3 cp "s3://${BUCKET}/${VKEY}" "s3://${BUCKET}/${LKEY}"
+          echo "refreshed s3://${BUCKET}/${LKEY} → points at ${VKEY}"
+
+      - name: Fast-path — read sha256 from existing object metadata
+        id: hash_fastpath
+        if: steps.precheck.outputs.skipped == 'true'
+        run: |
+          set -euo pipefail
+          BUCKET="${{ steps.resolve.outputs.bucket }}"
+          VKEY="${{ steps.resolve.outputs.versioned_key }}"
+          # aws s3api head-object returns checksum SHA256 iff the object was
+          # uploaded with ChecksumAlgorithm=SHA256. We always do that below,
+          # so a prior run of this same workflow will have populated it.
+          CHECKSUM_B64="$(
+            aws s3api head-object \
+              --bucket "${BUCKET}" \
+              --key "${VKEY}" \
+              --checksum-mode ENABLED \
+              --query 'ChecksumSHA256' \
+              --output text 2>/dev/null || echo ''
+          )"
+          SIZE="$(
+            aws s3api head-object \
+              --bucket "${BUCKET}" \
+              --key "${VKEY}" \
+              --query 'ContentLength' \
+              --output text
+          )"
+          if [ -n "${CHECKSUM_B64}" ] && [ "${CHECKSUM_B64}" != "None" ]; then
+            # Convert base64 SHA256 → hex for consistency with full-path output.
+            SHA_HEX="$(echo "${CHECKSUM_B64}" | base64 -d | xxd -p -c 256)"
+          else
+            SHA_HEX="unknown-legacy-upload"
+          fi
+          echo "tarball_sha256=${SHA_HEX}" >> "$GITHUB_OUTPUT"
+          echo "tarball_size=${SIZE}"      >> "$GITHUB_OUTPUT"
+
+      # -------------------------------------------------------
+      # Full path — download, tar, upload.
+      # -------------------------------------------------------
+      - name: Install spaCy (pinned)
+        if: steps.precheck.outputs.skipped != 'true'
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade "pip==25.2"
+          python -m pip install "spacy==${{ inputs.spacy_version }}"
+
+      # Cross-repo sparse checkout of the DEC-063 sha256 wheel-hash
+      # manifest. Only the one file we need is materialized on the
+      # runner; no infra source code is pulled.
+      #
+      # Auth path (chosen): default GITHUB_TOKEN. Both repos
+      # (pitkapatka123/governium-claude-lab and
+      # pitkapatka123/governium-infra) live under the same owner,
+      # and GITHUB_TOKEN issued to this workflow can read the other
+      # repo provided either (a) the infra repo is public or (b) its
+      # Actions → General → "Access" setting permits this app repo.
+      # If checkout fails with 404/403 at runtime, the fallback is
+      # the fine-grained PAT already staged in the
+      # `github/governium/deploy` Secrets Manager secret
+      # (`INFRA_REPO_PAT`, contents:read on governium-infra) — swap
+      # `token:` to reference that env var after loading via
+      # aws-actions/aws-secretsmanager-get-secrets.
+      # See README addendum "Cross-repo manifest auth" for the
+      # decision record.
+      - name: Checkout infra manifest (DEC-063 sha256 source of truth)
+        if: steps.precheck.outputs.skipped != 'true'
+        uses: actions/checkout@v6
+        with:
+          repository: pitkapatka123/governium-infra
+          ref: dev
+          sparse-checkout: |
+            modules/spacy_uploader/scripts/spacy_models.sha256
+          sparse-checkout-cone-mode: false
+          path: infra-manifest
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download wheels + verify sha256 (DEC-063 PRIMARY tamper defense)
+        if: steps.precheck.outputs.skipped != 'true'
+        id: models
+        run: |
+          set -euo pipefail
+          WHEEL_DIR="/tmp/spacy-wheels"
+          mkdir -p "${WHEEL_DIR}"
+
+          # DEC-063: sha256 wheel-hash manifest is the PRIMARY tamper
+          # defense. Checked via `sha256sum --check --strict --status`
+          # BEFORE `pip install`. Hard-fail on any mismatch — no
+          # "warn and continue" mode.
+          MANIFEST="${GITHUB_WORKSPACE}/infra-manifest/modules/spacy_uploader/scripts/spacy_models.sha256"
+          if [ ! -f "${MANIFEST}" ]; then
+            echo "::error::DEC-063 sha256 manifest not found at ${MANIFEST}"
+            exit 1
+          fi
+
+          # Parse manifest rows: `<sha256>  <wheel-filename>`. Skip
+          # blanks + comments. Each wheel is fetched from the
+          # GitHub Releases URL derived from the filename.
+          MODEL_COUNT=0
+          while IFS= read -r LINE; do
+            case "${LINE}" in ""|\#*) continue ;; esac
+            SHA=$(echo "${LINE}" | awk '{print $1}')
+            WHL=$(echo "${LINE}" | awk '{print $2}')
+            # NAME_VER is WHL without the -py3-none-any.whl suffix
+            # (e.g. en_core_web_sm-3.7.1).
+            NAME_VER="${WHL%-py3-none-any.whl}"
+            URL="https://github.com/explosion/spacy-models/releases/download/${NAME_VER}/${WHL}"
+            echo "=== downloading ${WHL} ==="
+            curl -fsSL -o "${WHEEL_DIR}/${WHL}" "${URL}"
+            MODEL_COUNT=$((MODEL_COUNT + 1))
+          done < "${MANIFEST}"
+
+          # Verify ALL wheels against the manifest in one shot.
+          # --strict --status → exit non-zero on any mismatch,
+          # suppress per-file OK output (we emit our own summary).
+          echo "=== verifying wheel sha256 against DEC-063 manifest ==="
+          ( cd "${WHEEL_DIR}" && sha256sum --check --strict --status "${MANIFEST}" )
+          echo "=== all ${MODEL_COUNT} wheels verified ==="
+
+          echo "model_count=${MODEL_COUNT}" >> "$GITHUB_OUTPUT"
+
+      - name: Install wheels + stage model dirs for tarball
+        if: steps.precheck.outputs.skipped != 'true'
+        run: |
+          set -euo pipefail
+          WHEEL_DIR="/tmp/spacy-wheels"
+          OUT_DIR="/tmp/spacy-models-out"
+          mkdir -p "${OUT_DIR}"
+
+          # pip install ONLY the verified wheels:
+          #   --no-index + --find-links  pin pip to the trusted dir
+          #   --no-deps                  avoid pulling unverified transitives
+          # spaCy itself was installed in the pinned step above, so
+          # the model packages (which require spacy>=3.7.0,<3.8.0)
+          # import cleanly even with --no-deps.
+          pip install --no-index --no-deps --find-links "${WHEEL_DIR}" "${WHEEL_DIR}"/*.whl
+
+          # Each installed wheel exposes a <model> package directory
+          # with meta.json + model assets. Copy its contents into
+          # ${OUT_DIR}/<model>/ so the tarball structure matches the
+          # Fargate extractor's expectation:
+          # /mnt/efs/models/spacy/<model>/<meta.json + assets>
+          for WHL in "${WHEEL_DIR}"/*.whl; do
+            WHL_NAME=$(basename "${WHL}")
+            NAME_VER="${WHL_NAME%-py3-none-any.whl}"
+            # MODEL is NAME_VER with the trailing -<version> stripped
+            # (e.g. en_core_web_sm-3.7.1 → en_core_web_sm).
+            MODEL="${NAME_VER%-*}"
+            SRC_DIR="$(python -c "import ${MODEL}; print(${MODEL}.__path__[0])")"
+            if [ ! -f "${SRC_DIR}/meta.json" ]; then
+              echo "::error::${MODEL} missing meta.json at ${SRC_DIR}"
+              exit 1
+            fi
+            DEST="${OUT_DIR}/${MODEL}"
+            mkdir -p "${DEST}"
+            # cp -a preserves symlinks + mtimes (model files are binary).
+            cp -a "${SRC_DIR}/." "${DEST}/"
+            if [ ! -f "${DEST}/meta.json" ]; then
+              echo "::error::${MODEL} copy failed — meta.json not at ${DEST}"
+              exit 1
+            fi
+            echo "staged ${MODEL}: $(du -sh "${DEST}" | cut -f1)"
+          done
+
+          # Delete verified wheels from runner — only the extracted
+          # model dirs go into the tarball (DEC-063 design: no .whl
+          # files leave GHA).
+          rm -rf "${WHEEL_DIR}"
+
+          echo "=== staged model summary ==="
+          du -sh "${OUT_DIR}"/*
+          echo "total: $(du -sh "${OUT_DIR}" | cut -f1)"
+
+      - name: Create tarball
+        if: steps.precheck.outputs.skipped != 'true'
+        run: |
+          set -euo pipefail
+          # Tar from INSIDE the models dir so entries are
+          #   ./<name>/meta.json, ./<name>/tokenizer, ...
+          # Fargate extracts with `tar -xzf latest.tar.gz
+          # --strip-components=0 -C /mnt/efs/models/spacy` →
+          # /mnt/efs/models/spacy/<name>/meta.json (matches
+          # _EFS_MODEL_ROOT + <model_name> in
+          # contract_agent/data/pii.py).
+          tar -czf /tmp/spacy-models.tar.gz -C /tmp/spacy-models-out .
+          ls -la /tmp/spacy-models.tar.gz
+
+      - name: Hash tarball (SHA-256) + record size
+        if: steps.precheck.outputs.skipped != 'true'
+        id: hash_fullpath
+        run: |
+          set -euo pipefail
+          SHA_HEX="$(sha256sum /tmp/spacy-models.tar.gz | awk '{print $1}')"
+          SIZE="$(stat -c '%s' /tmp/spacy-models.tar.gz)"
+          echo "tarball_sha256=${SHA_HEX}" >> "$GITHUB_OUTPUT"
+          echo "tarball_size=${SIZE}"      >> "$GITHUB_OUTPUT"
+          echo "sha256: ${SHA_HEX}"
+          echo "size:   ${SIZE} bytes"
+
+      - name: Upload versioned tarball (immutable per-commit)
+        if: steps.precheck.outputs.skipped != 'true'
+        run: |
+          set -euo pipefail
+          BUCKET="${{ steps.resolve.outputs.bucket }}"
+          KEY="${{ steps.resolve.outputs.versioned_key }}"
+          aws s3 cp /tmp/spacy-models.tar.gz "s3://${BUCKET}/${KEY}" \
+            --checksum-algorithm SHA256 \
+            --metadata "source-sha=${GITHUB_SHA},spacy-version=${{ inputs.spacy_version }}"
+          echo "uploaded s3://${BUCKET}/${KEY}"
+
+      - name: Upload latest pointer (mutable)
+        if: steps.precheck.outputs.skipped != 'true'
+        run: |
+          set -euo pipefail
+          BUCKET="${{ steps.resolve.outputs.bucket }}"
+          LKEY="${{ steps.resolve.outputs.latest_key }}"
+          aws s3 cp /tmp/spacy-models.tar.gz "s3://${BUCKET}/${LKEY}" \
+            --checksum-algorithm SHA256 \
+            --metadata "source-sha=${GITHUB_SHA},spacy-version=${{ inputs.spacy_version }}"
+          echo "uploaded s3://${BUCKET}/${LKEY} (mutable pointer → sha-${GITHUB_SHA})"
+
+      # -------------------------------------------------------
+      # Consolidated output + summary (runs on BOTH paths).
+      # -------------------------------------------------------
+      - name: Consolidate hash output
+        id: hash
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.precheck.outputs.skipped }}" = "true" ]; then
+            SHA="${{ steps.hash_fastpath.outputs.tarball_sha256 }}"
+            SIZE="${{ steps.hash_fastpath.outputs.tarball_size }}"
+          else
+            SHA="${{ steps.hash_fullpath.outputs.tarball_sha256 }}"
+            SIZE="${{ steps.hash_fullpath.outputs.tarball_size }}"
+          fi
+          echo "tarball_sha256=${SHA}"  >> "$GITHUB_OUTPUT"
+          echo "tarball_size=${SIZE}"  >> "$GITHUB_OUTPUT"
+
+      - name: Job summary
+        run: |
+          {
+            echo "## spaCy models publish — ${{ inputs.environment }}"
+            echo ""
+            if [ "${{ steps.precheck.outputs.skipped }}" = "true" ]; then
+              echo "**Mode:** fast-path (versioned tarball already existed; refreshed \`latest.tar.gz\` pointer only)"
+            else
+              echo "**Mode:** full build (downloaded + tarred + uploaded)"
+            fi
+            echo ""
+            echo "- Source commit:   \`${GITHUB_SHA}\`"
+            echo "- spaCy version:   \`${{ inputs.spacy_version }}\`"
+            echo "- Model count:     **${{ steps.models.outputs.model_count || 'N/A (fast-path)' }}**"
+            echo "- Versioned S3:    \`${{ steps.resolve.outputs.s3_versioned_uri }}\`"
+            echo "- Latest S3:       \`${{ steps.resolve.outputs.s3_latest_uri }}\`"
+            echo "- Tarball size:    **${{ steps.hash.outputs.tarball_size }} bytes**"
+            echo "- Tarball sha256:  \`${{ steps.hash.outputs.tarball_sha256 }}\`"
+            echo ""
+            echo "Next step: Fargate uploader (infra repo) will read"
+            echo "\`latest.tar.gz\` via the S3 Gateway VPC endpoint and"
+            echo "extract into EFS at \`/mnt/efs/models/spacy/<name>/\`."
+          } >> "$GITHUB_STEP_SUMMARY"

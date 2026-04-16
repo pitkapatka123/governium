@@ -34,7 +34,7 @@ def _reload_config(**env_overrides):
     clean_env = {k: v for k, v in os.environ.items()}
     # Remove config keys so defaults take effect unless overridden
     for key in ["RUNTIME", "ENVIRONMENT", "DYNAMODB_TABLE", "S3_BUCKET",
-                "SQS_QUEUE_URL", "EFS_MOUNT_PATH", "COGNITO_USER_POOL_ID",
+                "SQS_QUEUE_URL", "CHROMADB_PATH", "COGNITO_USER_POOL_ID",
                 "COGNITO_CLIENT_ID", "LOG_LEVEL", "PII_TABLE"]:
         clean_env.pop(key, None)
     clean_env.update(env_overrides)
@@ -80,7 +80,7 @@ class TestLocalMode:
         Contract: EFS is not available on dev machines. The local directory
         mimics the same ChromaDB layout for development parity."""
         cfg = _reload_config(RUNTIME="local")
-        assert cfg.EFS_MOUNT_PATH == "./vector_store"
+        assert cfg.CHROMADB_PATH == "./vector_store"
 
 
 # =============================================================
@@ -148,11 +148,14 @@ class TestLambdaMode:
         assert mock_client.get_secret_value.call_count == 1
 
     def test_lambda_mode_efs_path(self):
-        """Lambda mode uses /mnt/chromadb (EFS access point mount).
-        Contract: Lambda mounts EFS at /mnt/chromadb via access point
-        fs-06a406f43ed80e87b. This is where ChromaDB persists vectors."""
+        """Lambda mode uses /mnt/efs/chromadb (EFS single-access-point mount).
+        Contract (DEC-063 pending — Option X): Lambda mounts EFS at /mnt/efs
+        via a root access point (fs-06a406f43ed80e87b). ChromaDB persists
+        vectors under /mnt/efs/chromadb/; spaCy models live under
+        /mnt/efs/models/spacy/. Prior topology scoped the access point to
+        /chromadb and mounted at /mnt/chromadb; Option X consolidates."""
         cfg = _reload_config(RUNTIME="lambda")
-        assert cfg.EFS_MOUNT_PATH == "/mnt/chromadb"
+        assert cfg.CHROMADB_PATH == "/mnt/efs/chromadb"
 
     def test_lambda_mode_region_hardcoded(self):
         """AWS region is always eu-central-1.
@@ -409,14 +412,60 @@ class TestEFSPath:
         Contract: Lambda uses EFS mount, local dev uses project directory.
         Same ChromaDB layout, different mount points."""
         cfg_local = _reload_config(RUNTIME="local")
-        local_path = cfg_local.EFS_MOUNT_PATH
+        local_path = cfg_local.CHROMADB_PATH
 
         cfg_lambda = _reload_config(RUNTIME="lambda")
-        lambda_path = cfg_lambda.EFS_MOUNT_PATH
+        lambda_path = cfg_lambda.CHROMADB_PATH
 
         assert local_path == "./vector_store"
-        assert lambda_path == "/mnt/chromadb"
+        assert lambda_path == "/mnt/efs/chromadb"
         assert local_path != lambda_path
+
+    def test_chromadb_path_env_var_name(self):
+        """Backend reads the env var named CHROMADB_PATH.
+
+        Contract (Cycle 1 F03): infrastructure/governium-infra sets
+        CHROMADB_PATH as a Lambda env var. Backend must read that
+        exact name — not EFS_MOUNT_PATH — or the infra → app contract
+        breaks at cold start. If this test fails because someone
+        renamed the env var, coordinate with the infra engineer
+        before landing."""
+        cfg = _reload_config(RUNTIME="lambda", CHROMADB_PATH="/mnt/custom")
+        assert cfg.CHROMADB_PATH == "/mnt/custom"
+
+    def test_chromadb_client_initialization_uses_efs_path(self, monkeypatch):
+        """handler._get_chromadb_client() is invoked with the value of
+        config.CHROMADB_PATH when the erasure path deletes chunks.
+
+        Contract (Cycle 1 T03): the handler call site must actually
+        READ config.CHROMADB_PATH at call time — not bake a hardcoded
+        path. This wire test monkeypatches chromadb.PersistentClient
+        and asserts it was called with exactly the config value.
+        Regression guard for the rename from EFS_MOUNT_PATH →
+        CHROMADB_PATH."""
+        cfg = _reload_config(RUNTIME="lambda", CHROMADB_PATH="/mnt/efs/chromadb")
+        # Force handler to pick up the reloaded config constant
+        import contract_agent.handler as handler
+        importlib.reload(handler)
+
+        fake_client = MagicMock()
+        fake_module = MagicMock()
+        fake_module.PersistentClient.return_value = fake_client
+
+        # _get_chromadb_client imports chromadb inside the function
+        # body, so monkeypatch sys.modules BEFORE the call.
+        import sys
+        monkeypatch.setitem(sys.modules, "chromadb", fake_module)
+
+        result = handler._get_chromadb_client(handler.CHROMADB_PATH)
+
+        assert result is fake_client
+        fake_module.PersistentClient.assert_called_once_with(
+            path="/mnt/efs/chromadb"
+        )
+        # And the module-level handler symbol must be the same object
+        # as config.CHROMADB_PATH — not a stale copy.
+        assert handler.CHROMADB_PATH == cfg.CHROMADB_PATH
 
 
 # =============================================================

@@ -474,3 +474,61 @@ class DynamoStore:
             return int(new_val)
         except (TypeError, ValueError):
             return 0
+
+
+# ============================================================
+# Module-level lazy singleton
+#
+# Lambda containers are reused across invocations. Creating a new
+# DynamoStore (and its underlying boto3 resource + Table handle)
+# on every invocation wastes ~50-100ms of cold-start time per call.
+# A module-level singleton is the correct pattern: one boto3 resource
+# per container lifetime.
+#
+# Tests can override the singleton via _reset_dynamo_store_singleton()
+# or by passing dynamodb_resource directly to DynamoStore() for
+# moto-backed tests.
+# ============================================================
+
+_dynamo_store_singleton: DynamoStore | None = None
+
+
+def get_dynamo_store(table_name: str | None = None) -> DynamoStore:
+    # NOT thread-safe — must not be called from within router.py ThreadPoolExecutor
+    """Return the module-level DynamoStore singleton.
+
+    On first call, instantiates with ``table_name`` (which MUST be
+    provided). Subsequent calls return the cached instance — the
+    ``table_name`` argument is ignored after the first call because
+    the table name does not change within a Lambda container's
+    lifetime.
+
+    For tests that need a fresh instance or a different table name,
+    call ``_reset_dynamo_store_singleton()`` first.
+    """
+    global _dynamo_store_singleton
+    if _dynamo_store_singleton is not None:
+        # F07 fix: catch mismatched table_name on subsequent calls
+        # instead of silently ignoring it. This detects configuration
+        # bugs where two callers disagree on the table name.
+        # NP01: raise ValueError instead of assert (assert is stripped
+        # by python -O).
+        if table_name is not None:
+            if _dynamo_store_singleton.table.name != table_name:
+                raise ValueError(
+                    f"DynamoStore singleton table mismatch: "
+                    f"existing={_dynamo_store_singleton.table.name}, "
+                    f"requested={table_name}"
+                )
+        return _dynamo_store_singleton
+    if table_name is None:
+        from ..config import DYNAMODB_TABLE
+        table_name = DYNAMODB_TABLE
+    _dynamo_store_singleton = DynamoStore(table_name)
+    return _dynamo_store_singleton
+
+
+def _reset_dynamo_store_singleton() -> None:
+    """Reset the singleton — for test teardown only."""
+    global _dynamo_store_singleton
+    _dynamo_store_singleton = None

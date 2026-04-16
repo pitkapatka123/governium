@@ -285,13 +285,15 @@ class TestMessageSanitization:
 class TestStoreSanitization:
     """Tests for empty-message stripping in save_session."""
 
-    def test_local_store_strips_empty_messages(self, tmp_path):
+    def test_local_store_strips_empty_messages(self, tmp_path, monkeypatch):
         """LocalStore.save_session must strip empty messages before writing.
-        Contract: prevents corrupt sessions from accumulating on disk."""
-        import os
-        from contract_agent.state.local_store import LocalStore, STORE_DIR
+        Contract: prevents corrupt sessions from accumulating on disk.
+        T03-TQ: monkeypatch STORE_DIR to tmp_path so cleanup is automatic
+        via pytest -- no manual os.remove that could skip on assertion failure."""
+        import contract_agent.state.local_store as ls_mod
+        monkeypatch.setattr(ls_mod, "STORE_DIR", str(tmp_path))
 
-        store = LocalStore()
+        store = ls_mod.LocalStore()
         messages = [
             {"role": "user", "content": "hello"},
             {"role": "assistant", "content": ""},
@@ -304,11 +306,6 @@ class TestStoreSanitization:
         assert len(loaded) == 2
         assert loaded[0]["content"] == "hello"
         assert loaded[1]["content"] == "world"
-
-        # Cleanup
-        path = os.path.join(STORE_DIR, "session_test-sanitize.json")
-        if os.path.exists(path):
-            os.remove(path)
 
 
 # =============================================================
@@ -466,10 +463,17 @@ class TestExternalSearchReachability:
     tool list. If a future refactor kills this path, the gate-open
     tests below catch it before production."""
 
-    def test_search_external_case_law_reachable_under_gate_open(self, monkeypatch):
+    @patch("contract_agent.agent._is_case_law_question_llm", return_value=True)
+    def test_search_external_case_law_reachable_under_gate_open(
+        self, mock_classifier, monkeypatch,
+    ):
         """Prove the 5th tool is reachable under at least one
         well-defined combination of messages + user_message. Prevents
-        a silent dead-code regression."""
+        a silent dead-code regression.
+
+        DEC-062: the classifier is patched to return True so we test
+        the gate's integration of conditions 1-5 without a real LLM
+        call. The classifier itself is tested in test_escalation_gate.py."""
         from contract_agent import config as cfg
         monkeypatch.setattr(cfg, "EXTERNAL_SEARCH_ENABLED", "true")
         monkeypatch.setattr(cfg, "EXTERNAL_PROVIDER_UK_CASELAW_ENABLED", "true")
@@ -556,10 +560,16 @@ class TestDispatcherGateRecheck:
         parsed = json.loads(result)
         assert parsed["status"] == STATUS_GATE_CLOSED
 
-    def test_gate_open_dispatcher_allows_execution(self, monkeypatch):
-        """Happy path: gate conditions all met → dispatcher proceeds
+    @patch("contract_agent.agent._is_case_law_question_llm", return_value=True)
+    def test_gate_open_dispatcher_allows_execution(
+        self, mock_classifier, monkeypatch,
+    ):
+        """Happy path: gate conditions all met -> dispatcher proceeds
         into the router. Verifies the gate re-check is not a hard
-        block on all external searches, only on gate-closed ones."""
+        block on all external searches, only on gate-closed ones.
+
+        DEC-062: the classifier is patched to return True so we test
+        the dispatcher gate without a real LLM call."""
         from contract_agent.agent import execute_tool
         from contract_agent import config as cfg
 
@@ -593,7 +603,7 @@ class TestDispatcherGateRecheck:
                     "What is the precedent for arbitration court rulings?"
                 ),
             )
-            # Gate open → router IS called.
+            # Gate open -> router IS called.
             assert mock_search.call_count == 1
 
         parsed = json.loads(result)
