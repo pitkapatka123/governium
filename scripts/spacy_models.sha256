@@ -1,0 +1,71 @@
+# =============================================================================
+# spaCy model wheel SHA-256 manifest — Cycle-1 audit fix S02 (2026-04-14)
+# =============================================================================
+# Purpose
+# -------
+# `upload.sh` verifies each downloaded wheel against the sha256 listed here
+# BEFORE `pip install`. spaCy models use pickle deserialization at
+# `spacy.load()` time, so a tampered wheel yields arbitrary code execution
+# at Lambda cold start. Without hash pinning, a compromise of GitHub
+# Releases or objects.githubusercontent.com propagates directly into the
+# Lambda runtime.
+#
+# Format (compatible with `sha256sum --check`)
+# --------------------------------------------
+#   <sha256>  <model-name-version>-py3-none-any.whl
+#
+# One line per model, two spaces between hash and filename, no leading
+# whitespace. Blank lines and `#` comment lines are allowed (upload.sh
+# strips them before invoking sha256sum).
+#
+# Regenerating the manifest (trusted workstation procedure)
+# ---------------------------------------------------------
+# When you intentionally upgrade spaCy or bump a model version, regenerate
+# this file from a TRUSTED workstation:
+#
+#   mkdir -p /tmp/spacy-hash-regen && cd /tmp/spacy-hash-regen
+#   # For each model-version in modules/spacy_uploader/main.tf::SPACY_MODELS:
+#   curl -sSL -O \
+#     "https://github.com/explosion/spacy-models/releases/download/<name-ver>/<name-ver>-py3-none-any.whl"
+#   # Then:
+#   sha256sum *.whl > new_manifest.sha256
+#   # Review, then copy the contents into this file preserving the comment
+#   # header. Commit with a message explaining what version bump prompted
+#   # the regeneration.
+#
+# Source of truth alignment
+# -------------------------
+# The model set listed here MUST match `SPACY_MODELS` in
+# `modules/spacy_uploader/main.tf` exactly. If you add a model there, add
+# a line here; if you remove one there, remove it here. `upload.sh` fails
+# closed if a model in SPACY_MODELS has no corresponding entry in this
+# file.
+#
+# Pinned spaCy minor version: 3.7.x (see SPACY_VERSION in main.tf). Model
+# wheels in the 3.7.0/3.7.1 line are pinned below. Bumping spaCy to 3.8.x
+# requires regenerating this ENTIRE file — the upstream release tag names
+# change (e.g., `en_core_web_sm-3.8.0`) and all hashes change.
+# =============================================================================
+
+86cc141f63942d4b2c5fcee06630fd6f904788d2f0ab005cce45aadb8fb73889  en_core_web_sm-3.7.1-py3-none-any.whl
+37e9f1f6a278a5138fabdabcc92cc559da917f9b24c76f0adf6758720d7eab10  fr_core_news_sm-3.7.0-py3-none-any.whl
+61e6e5530941f5880166855f09f60d7e6ba79ec1e8e45f96244bdb1eb169eb1d  es_core_news_sm-3.7.0-py3-none-any.whl
+c6a300c7d7b440cee6a896f648bce744c9f091375dc8d7ff834a8930d59eb4bd  it_core_news_sm-3.7.0-py3-none-any.whl
+a3a8eed42c600af17c70ed3c8720ffe2879b5353055e66fe0c998306329052fd  pt_core_news_sm-3.7.0-py3-none-any.whl
+9255c3ce9e639f0a7aa8e898f4514e6ad803284858241385e045f99637753770  nl_core_news_sm-3.7.0-py3-none-any.whl
+8e061ef7dbf7dbeeae8d90a6d7c3457cc39f519dfcabfbe2b5138b654fd8c5bb  el_core_news_sm-3.7.0-py3-none-any.whl
+94fd294e49f87fccf863f2792a1d89be1a0fd0a3c549790b2c8338ac304bee36  pl_core_news_sm-3.7.0-py3-none-any.whl
+28cbf267ec1b7dda264258d084000d6a82f4c3a7efd7ba1823c38d15914a4fc2  ro_core_news_sm-3.7.0-py3-none-any.whl
+7569255bcdc70d37cf408539ae46505da2f6078f2f032ba0f827cf9a3fa695ff  da_core_news_sm-3.7.0-py3-none-any.whl
+dea5364aebef2171c2a890c9c6aee42276abca3a792ec7a0a07a5996373954d5  sv_core_news_sm-3.7.0-py3-none-any.whl
+c369356d913a57b1bbfee4e79fa70f67e00a34837ecf57707474575795660340  fi_core_news_sm-3.7.0-py3-none-any.whl
+8ff55726043b411b9547824b465487901377ac12e0511b2ed579cec8d111fe69  lt_core_news_sm-3.7.0-py3-none-any.whl
+89fbd83bb72df219bcc37230ef409e9ef4f3a17177e15cbde890cf0babff5972  nb_core_news_sm-3.7.0-py3-none-any.whl
+ea46f2f225a2940067eb30268a01e4b41b02d3896362f969367641b59a24d88f  hr_core_news_sm-3.7.0-py3-none-any.whl
+cafb66848cc56a225ca16a376598cb75d0ec1db4ee356e7a385df8c630c5e57f  sl_core_news_sm-3.7.0-py3-none-any.whl
+782ab2dad21895039aaa77f721acc0a5be383d38447d8971e88750393373927a  uk_core_news_sm-3.7.0-py3-none-any.whl
+4b1c291c9b8991b708dadbf1b59f0fdaf7e70ca25e94df7fd3d523c4d5049754  ru_core_news_sm-3.7.0-py3-none-any.whl
+f51075665749e07406d629d1055ce5a68635fae6ab3c34257ee798c62b4fc431  zh_core_web_sm-3.7.0-py3-none-any.whl
+1191e5bbffcc90670146616c274a64850e54d12070bc5846e78a094f2f6fcfca  ja_core_news_sm-3.7.0-py3-none-any.whl
+b1a15a4987a8f9835031a6bd2fe57fe158097ab5304221c41df1bd4aab8cf458  ko_core_news_sm-3.7.0-py3-none-any.whl
+66c227a793f8a79814d6ca1da7c0ae633172e2fb0a94737bc8bd2e517479e73c  xx_ent_wiki_sm-3.7.0-py3-none-any.whl

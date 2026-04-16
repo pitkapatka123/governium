@@ -32,11 +32,12 @@
 #
 # DEC-063 wheel-hash tamper defense (CRITICAL):
 #   The sha256 manifest at
-#     infrastructure/governium-infra/modules/spacy_uploader/
-#       scripts/spacy_models.sha256
-#   is checked out from the infra repo via sparse checkout
-#   and verified with `sha256sum --check --strict --status`
-#   BEFORE any `pip install` touches the wheels. This is the
+#     scripts/spacy_models.sha256
+#   (same-repo, adjacent to this workflow — moved from infra repo
+#   post-Cycle-3 pivot because the manifest is an application-level
+#   concern: version bumps track the app's spaCy library bump) is
+#   verified with `sha256sum --check --strict --status` BEFORE any
+#   `pip install` touches the wheels. This is the
 #   GHA-time trust boundary where pypi/github → our-infra
 #   handover happens — in the S3-mediated design the check
 #   MUST run here (Fargate only extracts a pre-verified
@@ -92,7 +93,7 @@ on:
           - staging
           - prod
       spacy_version:
-        description: "spaCy version to install. Must match the sha256 manifest at infrastructure/governium-infra/modules/spacy_uploader/scripts/spacy_models.sha256 (DEC-063 wheel-hash tamper defense). Bump this + the manifest together."
+        description: "spaCy version to install. Must match the sha256 manifest at scripts/spacy_models.sha256 (DEC-063 wheel-hash tamper defense). Bump this + the manifest together in the same commit."
         required: true
         type: string
         default: "3.7.1"
@@ -262,35 +263,10 @@ jobs:
           python -m pip install --upgrade "pip==25.2"
           python -m pip install "spacy==${{ inputs.spacy_version }}"
 
-      # Cross-repo sparse checkout of the DEC-063 sha256 wheel-hash
-      # manifest. Only the one file we need is materialized on the
-      # runner; no infra source code is pulled.
-      #
-      # Auth path (chosen): default GITHUB_TOKEN. Both repos
-      # (pitkapatka123/governium-claude-lab and
-      # pitkapatka123/governium-infra) live under the same owner,
-      # and GITHUB_TOKEN issued to this workflow can read the other
-      # repo provided either (a) the infra repo is public or (b) its
-      # Actions → General → "Access" setting permits this app repo.
-      # If checkout fails with 404/403 at runtime, the fallback is
-      # the fine-grained PAT already staged in the
-      # `github/governium/deploy` Secrets Manager secret
-      # (`INFRA_REPO_PAT`, contents:read on governium-infra) — swap
-      # `token:` to reference that env var after loading via
-      # aws-actions/aws-secretsmanager-get-secrets.
-      # See README addendum "Cross-repo manifest auth" for the
-      # decision record.
-      - name: Checkout infra manifest (DEC-063 sha256 source of truth)
-        if: steps.precheck.outputs.skipped != 'true'
-        uses: actions/checkout@v6
-        with:
-          repository: pitkapatka123/governium-infra
-          ref: dev
-          sparse-checkout: |
-            modules/spacy_uploader/scripts/spacy_models.sha256
-          sparse-checkout-cone-mode: false
-          path: infra-manifest
-          token: ${{ secrets.GITHUB_TOKEN }}
+      # DEC-063 sha256 wheel-hash manifest lives in-repo at
+      # scripts/spacy_models.sha256 (moved from infra repo post-Cycle-3
+      # pivot). The workflow's `actions/checkout` at the top of the job
+      # already materialized it. Read it directly.
 
       - name: Download wheels + verify sha256 (DEC-063 PRIMARY tamper defense)
         if: steps.precheck.outputs.skipped != 'true'
@@ -304,7 +280,7 @@ jobs:
           # defense. Checked via `sha256sum --check --strict --status`
           # BEFORE `pip install`. Hard-fail on any mismatch — no
           # "warn and continue" mode.
-          MANIFEST="${GITHUB_WORKSPACE}/infra-manifest/modules/spacy_uploader/scripts/spacy_models.sha256"
+          MANIFEST="${GITHUB_WORKSPACE}/scripts/spacy_models.sha256"
           if [ ! -f "${MANIFEST}" ]; then
             echo "::error::DEC-063 sha256 manifest not found at ${MANIFEST}"
             exit 1

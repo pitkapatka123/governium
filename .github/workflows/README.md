@@ -232,10 +232,9 @@ gh workflow run release.yml \
 
 Separate workflow. Downloads the 22 language model wheels +
 `xx_ent_wiki_sm` fallback (23 wheels total; list authoritative in
-`infrastructure/governium-infra/modules/spacy_uploader/scripts/spacy_models.sha256`
-— the sha256 manifest IS the model list), verifies each wheel against
-the DEC-063 sha256 manifest, installs them, tars the extracted model
-dirs, and uploads to S3.
+`scripts/spacy_models.sha256` — the sha256 manifest IS the model list),
+verifies each wheel against the DEC-063 sha256 manifest, installs them,
+tars the extracted model dirs, and uploads to S3.
 
 **Why out-of-VPC:** DEC-063 puts spaCy models on EFS (decoupled from the
 Docker image). The prior design had a VPC-bound Fargate task download
@@ -262,18 +261,18 @@ versioned object.
 
 ### DEC-063 wheel-hash tamper defense — verified at GHA time
 
-The sha256 wheel-hash manifest at
-`infrastructure/governium-infra/modules/spacy_uploader/scripts/spacy_models.sha256`
-is the **PRIMARY tamper defense** for the spaCy supply chain (DEC-063).
-In the S3-mediated topology the check MUST run in this GitHub Actions
-workflow — it is the trust boundary where `pypi/github → our-infra`
-handover happens. Fargate only extracts the pre-verified tarball; it
-no longer touches upstream wheel URLs.
+The sha256 wheel-hash manifest at `scripts/spacy_models.sha256` (same
+repo as this workflow — moved from infra repo post-Cycle-3 pivot because
+the manifest is an application-level concern: version bumps track the
+app's spaCy library bump) is the **PRIMARY tamper defense** for the
+spaCy supply chain (DEC-063). In the S3-mediated topology the check MUST
+run in this GitHub Actions workflow — it is the trust boundary where
+`pypi/github → our-infra` handover happens. Fargate only extracts the
+pre-verified tarball; it no longer touches upstream wheel URLs.
 
 Flow:
-1. **Cross-repo sparse checkout** of the manifest from
-   `pitkapatka123/governium-infra` (see auth decision record below).
-   Only the one file is pulled; no infra source code lands on the runner.
+1. The repo `actions/checkout` at the top of the job already materializes
+   `scripts/spacy_models.sha256`. No cross-repo auth needed.
 2. **`curl` each wheel** from `github.com/explosion/spacy-models/releases`
    into `/tmp/spacy-wheels/`. Filenames are derived from the manifest
    itself — the manifest IS the model list, no duplicated hardcoded
@@ -294,29 +293,22 @@ it `tar -xzf latest.tar.gz -C /mnt/efs/models/spacy`, no hashing, no
 re-downloading. The DEC-063 manifest check has moved fully to GHA where
 hashes and SHA-pinned actions apply.
 
-### Cross-repo manifest auth
+### Regenerating the manifest
 
-The manifest lives in `pitkapatka123/governium-infra`. This workflow
-runs under `pitkapatka123/governium-claude-lab`. Both repos share the
-same owner, so **the default `GITHUB_TOKEN`** issued to this workflow
-is the first-choice auth path. It works provided either (a) the infra
-repo is public, or (b) the infra repo has its Actions → General →
-"Access" setting configured to allow this app repo to check it out.
+Pre-Cycle-3 this doc lived in the infra repo next to `upload.sh`;
+regeneration needs to run on a trusted workstation:
 
-**Fallback path if `GITHUB_TOKEN` fails at runtime** (403/404 on
-checkout): the fine-grained PAT `INFRA_REPO_PAT` already exists in the
-`github/governium/deploy` AWS Secrets Manager secret (scoped
-`contents: read` on governium-infra, used by `release.yml` for
-`repository_dispatch`). Load it via
-`aws-actions/aws-secretsmanager-get-secrets@v2` before the checkout
-step and rewire `token:` to reference
-`$GITHUB_GOVERNIUM_DEPLOY_INFRA_REPO_PAT`.
+```bash
+mkdir -p /tmp/spacy-hash-regen && cd /tmp/spacy-hash-regen
+# For each model-version currently pinned in scripts/spacy_models.sha256:
+curl -sSL -O \
+  "https://github.com/explosion/spacy-models/releases/download/<name-ver>/<name-ver>-py3-none-any.whl"
+sha256sum *-py3-none-any.whl > /path/to/scripts/spacy_models.sha256
+```
 
-OIDC-auth'd secret manifest fetch (option 3) was considered and
-rejected for this workflow — the manifest is not a secret (only its
-trust provenance matters) and OIDC→SecretsManager→manifest-string
-would add a redundant hop when the GitHub-native cross-repo checkout
-already provides the audit trail we need.
+Commit the new manifest + bump `spacy_version` default in the workflow
+in the SAME commit. A model-version bump without a manifest regen
+breaks the verify step on the next workflow run — by design.
 
 **Plugs into Fargate uploader** (infra repo, `modules/spacy_uploader/`):
 the task reads `latest.tar.gz` over the S3 Gateway VPC endpoint and
