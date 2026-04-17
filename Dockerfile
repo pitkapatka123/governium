@@ -62,8 +62,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 # contract_agent/data/__init__.py creates /tmp/hf_cache/ (writable) and
 # symlinks hub/ subdir to enable HF library metadata writes at runtime.
 # See DEC-066 follow-up (Cycle 3 Option 1 hybrid) for full rationale.
-RUN mkdir -p /var/task/hf_cache && \
-    python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2', revision='e8f8c211226b894fcb81acc59f3b34ba3efd5f42', cache_folder='/var/task/hf_cache')"
+RUN mkdir -p /var/task/hf_cache/hub && \
+    python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2', revision='e8f8c211226b894fcb81acc59f3b34ba3efd5f42', cache_folder='/var/task/hf_cache/hub')"
 
 # Copy application code
 COPY contract_agent/ ${LAMBDA_TASK_ROOT}/contract_agent/
