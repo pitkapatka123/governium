@@ -1,3 +1,46 @@
+import os
+from pathlib import Path
+
+
+def _setup_hf_cache_runtime():
+    """Runtime HF cache setup for Lambda read-only FS.
+
+    Dockerfile bakes the sentence-transformers model at /var/task/hf_cache/
+    (read-only at Lambda runtime per AWS container FS semantics). The HF
+    library needs a writable location for metadata (token file, etc.). We
+    create /tmp/hf_cache/ (writable) and symlink the hub/ subdir to the
+    baked read-only location. Reads resolve through the symlink; writes go
+    to /tmp/hf_cache/.
+
+    Idempotent: safe to call on warm-container invocations (symlink check
+    prevents re-creation).
+    """
+    baked = Path("/var/task/hf_cache")
+    runtime = Path("/tmp/hf_cache")
+
+    # Only active inside the Lambda container. Local dev uses whatever
+    # HF defaults.
+    if not baked.is_dir():
+        return
+
+    if runtime.exists() and not runtime.is_symlink():
+        # Already set up (warm container). Nothing to do.
+        return
+
+    runtime.mkdir(parents=True, exist_ok=True)
+    hub_link = runtime / "hub"
+    hub_src = baked / "hub"
+    if hub_src.is_dir() and not hub_link.exists():
+        try:
+            hub_link.symlink_to(hub_src)
+        except OSError:
+            # Symlink failed; noop (HF will fall back to fresh location)
+            pass
+
+
+_setup_hf_cache_runtime()
+
+
 def get_embedding_function():
     """
     Multilingual embedding model — handles Bulgarian, English, and cross-language queries.
