@@ -55,8 +55,28 @@ def get_embedding_function():
     downloads the LATEST version from HuggingFace — which may differ from
     production. Do NOT ingest documents locally and then deploy those vectors
     to production EFS. Always re-ingest in the target environment.
+
+    LOAD-BEARING kwarg ``cache_folder="/tmp/hf_cache/hub"`` (T081 fix):
+        sentence-transformers, when given only a model_name, defaults its
+        cache path to ``~/.cache/torch/sentence_transformers/`` — NOT the
+        huggingface_hub cache under ``$HF_HOME/hub``. The Dockerfile bakes
+        the model weights into ``/var/task/hf_cache/hub`` and the runtime
+        symlink ``_setup_hf_cache_runtime()`` exposes them at
+        ``/tmp/hf_cache/hub`` (Lambda writable FS). Without ``cache_folder``,
+        sentence-transformers ignores the baked location entirely, attempts
+        a fresh download from huggingface.co, is blocked by
+        ``HF_HUB_OFFLINE=1``, and silently falls through to a mean-pooling
+        fallback — corrupting embeddings across ingestion and search.
+        The env vars ``HF_HOME`` / ``HF_HUB_OFFLINE`` /
+        ``TRANSFORMERS_OFFLINE`` / ``SENTENCE_TRANSFORMERS_HOME`` govern
+        huggingface_hub's internal behavior (which sentence-transformers
+        calls downstream) — they do NOT route the top-level ST cache. Only
+        the ``cache_folder`` kwarg does. Do NOT remove it as "redundant
+        with env vars" — this is what ``tests/test_embedding_cache.py``
+        pins. See T081 diagnostic, 2026-04-18.
     """
     from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunction
     return SentenceTransformerEmbeddingFunction(
-        model_name="paraphrase-multilingual-MiniLM-L12-v2"
+        model_name="paraphrase-multilingual-MiniLM-L12-v2",
+        cache_folder="/tmp/hf_cache/hub",
     )
