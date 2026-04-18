@@ -33,9 +33,12 @@ def _setup_hf_cache_runtime():
     if hub_src.is_dir() and not hub_link.exists():
         try:
             hub_link.symlink_to(hub_src)
-        except OSError:
-            # Symlink failed; noop (HF will fall back to fresh location)
-            pass
+        except OSError as e:
+            # Symlink failed; noop (HF will fall back to fresh location).
+            # Print for CloudWatch observability — this is the same silent-failure
+            # class as T081 (F02 per S12 4-lens audit). If it fires we want to
+            # see it in logs rather than re-diagnose identical symptoms.
+            print(f"HF_SYMLINK_FAIL: {type(e).__name__} {e!s}")
 
 
 _setup_hf_cache_runtime()
