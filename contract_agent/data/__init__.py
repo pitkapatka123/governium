@@ -1,4 +1,4 @@
-import os
+import functools
 import shutil
 from pathlib import Path
 
@@ -118,10 +118,33 @@ def _setup_hf_cache_runtime():
 _setup_hf_cache_runtime()
 
 
+@functools.lru_cache(maxsize=1)
 def get_embedding_function():
     """
     Multilingual embedding model — handles Bulgarian, English, and cross-language queries.
     Single source of truth: used by both ingestion and search.
+
+    MEMOIZATION (T084 P01 residual, 2026-04-18):
+        ``@functools.lru_cache(maxsize=1)`` turns this into a module-level
+        singleton across the warm container lifetime. The function takes no
+        arguments, so ``maxsize=1`` means the first call constructs the
+        ``SentenceTransformerEmbeddingFunction`` (which internally
+        constructs a ``SentenceTransformer`` — the ~1.5-3 s cost) and every
+        subsequent call within the same warm container returns the cached
+        instance.
+
+        Rationale: ``ContractSource.__init__`` and the ingestion entrypoint
+        both call this helper unconditionally. chromadb's
+        ``SentenceTransformerEmbeddingFunction`` does NOT cache the inner
+        ``SentenceTransformer`` object — each construction re-instantiates
+        it. Without memoization, every ingestion invocation (and every
+        ``ContractSource`` build on a search turn) paid that cost again.
+
+        Tests that want a pristine construction call (e.g. to assert the
+        ``cache_folder`` kwarg contract in ``test_embedding_cache.py``) MUST
+        call ``get_embedding_function.cache_clear()`` before invoking the
+        helper, otherwise they will see whatever the first cached call
+        produced for that process.
 
     WARNING (S-03): Model weights are pinned by commit hash in the Dockerfile.
     Changing the model or its version requires full re-ingestion of ALL tenant

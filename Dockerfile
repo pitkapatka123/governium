@@ -61,7 +61,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 # runtime; readable OK for model loads). Lambda init-time code in
 # contract_agent/data/__init__.py creates /tmp/hf_cache/ (writable) and
 # symlinks hub/ subdir to enable HF library metadata writes at runtime.
-# See DEC-066 follow-up (Cycle 3 Option 1 hybrid) for full rationale.
+# See T081 diagnostic + state/BACKEND_STATE.md § Cycle 3 Option 1 hybrid for full rationale.
 RUN mkdir -p /var/task/hf_cache/hub && \
     python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2', revision='e8f8c211226b894fcb81acc59f3b34ba3efd5f42', cache_folder='/var/task/hf_cache/hub')" && \
     mkdir -p /var/task/hf_cache/hub/models--sentence-transformers--paraphrase-multilingual-MiniLM-L12-v2/refs && \
@@ -71,6 +71,11 @@ RUN mkdir -p /var/task/hf_cache/hub && \
 # rather than at Lambda cold-start). If ST library rename, path convention
 # changes, or the bake silently produces a broken layout, this RUN fails
 # and the image build fails — broken image never reaches ECR.
+#
+# Note: this self-test verifies the BAKE at /var/task/hf_cache/hub/ only.
+# The runtime symlink chain (/tmp/hf_cache/hub -> /var/task/hf_cache/hub) is
+# installed by contract_agent/data/__init__.py::_setup_hf_cache_runtime()
+# at Lambda cold-start and is covered by tests/test_embedding_cache.py.
 RUN HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HOME=/var/task/hf_cache \
     python -c "from sentence_transformers import SentenceTransformer; \
 m = SentenceTransformer('sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2', cache_folder='/var/task/hf_cache/hub'); \
