@@ -67,6 +67,17 @@ RUN mkdir -p /var/task/hf_cache/hub && \
     mkdir -p /var/task/hf_cache/hub/models--sentence-transformers--paraphrase-multilingual-MiniLM-L12-v2/refs && \
     echo -n 'e8f8c211226b894fcb81acc59f3b34ba3efd5f42' > /var/task/hf_cache/hub/models--sentence-transformers--paraphrase-multilingual-MiniLM-L12-v2/refs/main
 
+# Verify baked cache works in offline mode (catches bake regressions at CI time
+# rather than at Lambda cold-start). If ST library rename, path convention
+# changes, or the bake silently produces a broken layout, this RUN fails
+# and the image build fails — broken image never reaches ECR.
+RUN HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HOME=/var/task/hf_cache \
+    python -c "from sentence_transformers import SentenceTransformer; \
+m = SentenceTransformer('sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2', cache_folder='/var/task/hf_cache/hub'); \
+v = m.encode(['bake verification']); \
+assert len(v[0]) == 384, f'expected 384-dim, got {len(v[0])}'; \
+print(f'Dockerfile bake self-test PASSED — {len(v[0])}-dim vector')"
+
 # Copy application code
 COPY contract_agent/ ${LAMBDA_TASK_ROOT}/contract_agent/
 COPY pyproject.toml ${LAMBDA_TASK_ROOT}/

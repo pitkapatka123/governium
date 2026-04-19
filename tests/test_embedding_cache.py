@@ -1,5 +1,6 @@
 """
-Regression wall for the sentence-transformers cache routing contract (T081).
+Regression wall for the sentence-transformers cache routing contract (T081)
+AND for the runtime cache-setup correctness contract (T081 depth, 2026-04-18).
 
 WHY THIS TEST EXISTS
 --------------------
@@ -33,6 +34,11 @@ invokes SentenceTransformerEmbeddingFunction's real constructor and never
 touches the network. It monkeypatches the constructor to capture the
 kwargs and asserts the cache_folder contract is intact.
 
+The later tests in this file pin the runtime correctness contract on
+``_setup_hf_cache_runtime()``. The helper must either set up a readable
+cache OR raise ``RuntimeError`` — no silent-swallow path where the helper
+exits "successfully" but downstream ST hits a broken cache.
+
 DO NOT WEAKEN
 -------------
 The ``cache_folder`` kwarg is load-bearing. A future refactor that
@@ -41,9 +47,17 @@ T081 failure. This test exists to break the build the moment that
 happens. See the expanded docstring on
 ``contract_agent.data.get_embedding_function`` for the full routing
 explanation.
+
+The fail-loud contract in ``_setup_hf_cache_runtime()`` is equally
+load-bearing. A future refactor that restores the silent-swallow
+``try/except OSError: pass`` pattern will reintroduce the T081 silent-
+failure class. The tests on the runtime helper exist to break the build
+the moment that happens.
 """
 
 from __future__ import annotations
+
+from pathlib import Path
 
 import pytest
 
@@ -187,4 +201,316 @@ def test_get_embedding_function_does_not_drop_cache_folder_when_other_kwargs_add
         f"Both model_name (pinned model contract) and cache_folder (T081 "
         f"cache routing) are load-bearing — see the docstring on "
         f"contract_agent.data.get_embedding_function."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Hermetic tests for _setup_hf_cache_runtime() — T081-depth fail-loud contract
+#
+# These tests NEVER touch the real /var/task or /tmp filesystem. They use a
+# small scripted state model keyed by path string, and monkeypatch the
+# relevant pathlib.Path and shutil methods to dispatch against it. Other
+# Path instances in pathlib internals (e.g. for stdlib imports) keep their
+# real behavior because the monkeypatched methods fall through to the
+# originals for non-scripted paths.
+# ---------------------------------------------------------------------------
+
+
+# Paths the helper operates on. We dispatch scripted behavior only for
+# these; everything else hits the real filesystem (unchanged).
+_BAKED = "/var/task/hf_cache"
+_RUNTIME = "/tmp/hf_cache"
+_HUB_SRC = "/var/task/hf_cache/hub"
+_HUB_LINK = "/tmp/hf_cache/hub"
+_EXPECTED = (
+    "/tmp/hf_cache/hub/"
+    "models--sentence-transformers--paraphrase-multilingual-MiniLM-L12-v2/"
+    "refs/main"
+)
+
+
+class _PathState:
+    """In-memory scripted state for a handful of pathlib.Path queries.
+
+    Keys are str(Path). Values describe is_dir / is_file / is_symlink /
+    exists per-path. Only paths explicitly registered are scripted;
+    everything else falls through to real pathlib behavior. This keeps
+    the test hermetic for the helper's queries without breaking unrelated
+    Path usage elsewhere in the process (including inside shutil and
+    pathlib internals).
+    """
+
+    def __init__(self):
+        self._state: dict[str, dict[str, bool]] = {}
+
+    def set(self, path: str, *, is_dir=False, is_file=False, is_symlink=False, exists=None):
+        if exists is None:
+            exists = is_dir or is_file or is_symlink
+        self._state[path] = {
+            "is_dir": is_dir,
+            "is_file": is_file,
+            "is_symlink": is_symlink,
+            "exists": exists,
+        }
+
+    def has(self, path: str) -> bool:
+        return path in self._state
+
+    def query(self, path: str, attr: str) -> bool:
+        return self._state[path][attr]
+
+
+@pytest.fixture
+def path_state(monkeypatch):
+    """Install scripted is_dir/is_file/is_symlink/exists on pathlib.Path.
+
+    The monkeypatches dispatch based on str(self): if the path is in the
+    scripted state, return the scripted answer; otherwise fall through to
+    the real pathlib implementation. This keeps unrelated Path usage in
+    the process (stdlib imports, etc.) unchanged.
+    """
+    state = _PathState()
+
+    real_is_dir = Path.is_dir
+    real_is_file = Path.is_file
+    real_is_symlink = Path.is_symlink
+    real_exists = Path.exists
+
+    def fake_is_dir(self):
+        p = str(self)
+        if state.has(p):
+            return state.query(p, "is_dir")
+        return real_is_dir(self)
+
+    def fake_is_file(self):
+        p = str(self)
+        if state.has(p):
+            return state.query(p, "is_file")
+        return real_is_file(self)
+
+    def fake_is_symlink(self):
+        p = str(self)
+        if state.has(p):
+            return state.query(p, "is_symlink")
+        return real_is_symlink(self)
+
+    def fake_exists(self):
+        p = str(self)
+        if state.has(p):
+            return state.query(p, "exists")
+        return real_exists(self)
+
+    monkeypatch.setattr(Path, "is_dir", fake_is_dir)
+    monkeypatch.setattr(Path, "is_file", fake_is_file)
+    monkeypatch.setattr(Path, "is_symlink", fake_is_symlink)
+    monkeypatch.setattr(Path, "exists", fake_exists)
+
+    return state
+
+
+def _neutralize_mutations(monkeypatch):
+    """Make mkdir/unlink/rmtree no-ops so the helper's cleanup logic does
+    not attempt to touch a real filesystem. Called by every runtime test
+    that passes the ``baked.is_dir()`` gate.
+    """
+    monkeypatch.setattr(Path, "mkdir", lambda self, **kwargs: None)
+    monkeypatch.setattr(Path, "unlink", lambda self, **kwargs: None)
+    import shutil as _shutil
+    monkeypatch.setattr(_shutil, "rmtree", lambda path, **kwargs: None)
+
+
+def test_setup_hf_cache_runtime_raises_when_verification_fails(path_state, monkeypatch):
+    """End-state verification catches the case where mechanical setup
+    succeeded (mkdir + symlink_to both returned) but the expected baked
+    model file is not readable through the runtime path. In that case we
+    MUST raise ``RuntimeError`` rather than returning success — silently
+    returning would let downstream ST fall back to mean-pooling.
+    """
+    # State: inside Lambda container (baked dir exists). No prior warm-
+    # container state. Symlink target (hub_src) exists. Expected file
+    # (refs/main) does NOT exist through the runtime path — the post-
+    # setup verification must catch this.
+    path_state.set(_BAKED, is_dir=True)
+    path_state.set(_RUNTIME, is_dir=False, exists=False)
+    path_state.set(_HUB_SRC, is_dir=True)
+    path_state.set(_HUB_LINK, is_symlink=False, is_file=False, exists=False)
+    path_state.set(_EXPECTED, is_file=False, exists=False)
+
+    _neutralize_mutations(monkeypatch)
+
+    # symlink_to succeeds (mechanical success). Verification then fails
+    # because _EXPECTED is_file=False.
+    monkeypatch.setattr(Path, "symlink_to", lambda self, target, **kwargs: None)
+
+    from contract_agent.data import _setup_hf_cache_runtime
+
+    with pytest.raises(RuntimeError, match="verification failed"):
+        _setup_hf_cache_runtime()
+
+
+def test_setup_hf_cache_runtime_falls_back_to_copytree_on_symlink_failure(
+    path_state, monkeypatch, capsys
+):
+    """When ``symlink_to`` raises ``OSError`` (permissions, filesystem
+    edge), the helper MUST:
+
+    1. Print ``HF_SYMLINK_FAIL:`` (observability preserved from 01505fd).
+    2. Call ``shutil.copytree`` as the fallback strategy.
+    3. Run end-state verification on the copytree result.
+
+    The pre-hardening code silently swallowed the OSError (log-and-pray);
+    this test pins the real fallback behavior.
+    """
+    path_state.set(_BAKED, is_dir=True)
+    path_state.set(_RUNTIME, is_dir=False, exists=False)
+    path_state.set(_HUB_SRC, is_dir=True)
+    path_state.set(_HUB_LINK, is_symlink=False, is_file=False, exists=False)
+    # Verification passes AFTER copytree runs — we toggle this via the
+    # copytree stub below so the assertions can check ordering.
+    path_state.set(_EXPECTED, is_file=True)
+
+    _neutralize_mutations(monkeypatch)
+
+    def failing_symlink(self, target, **kwargs):
+        raise OSError("simulated permission denied")
+
+    monkeypatch.setattr(Path, "symlink_to", failing_symlink)
+
+    copytree_calls: list[tuple[str, str]] = []
+
+    def fake_copytree(src, dst, **kwargs):
+        copytree_calls.append((str(src), str(dst)))
+        # dirs_exist_ok must be passed by the helper — without it, copytree
+        # would raise if the dest exists. Assert the kwarg is forwarded.
+        assert kwargs.get("dirs_exist_ok") is True, (
+            "helper must pass dirs_exist_ok=True to shutil.copytree so "
+            "cleanup churn on warm containers does not break fallback"
+        )
+        return dst
+
+    import shutil as _shutil
+    monkeypatch.setattr(_shutil, "copytree", fake_copytree)
+
+    from contract_agent.data import _setup_hf_cache_runtime
+
+    # Must not raise — copytree fallback succeeds, verification passes.
+    _setup_hf_cache_runtime()
+
+    out = capsys.readouterr().out
+    assert "HF_SYMLINK_FAIL:" in out, (
+        "observability print from 01505fd must survive into the fallback "
+        "path — future CloudWatch investigations depend on this log line"
+    )
+    assert "OSError" in out
+    assert "simulated permission denied" in out
+
+    assert len(copytree_calls) == 1, (
+        f"copytree must be called exactly once as the fallback; got "
+        f"{len(copytree_calls)} calls"
+    )
+    assert copytree_calls[0] == (_HUB_SRC, _HUB_LINK), (
+        f"copytree src/dst drifted; got {copytree_calls[0]!r}"
+    )
+
+
+def test_setup_hf_cache_runtime_skips_when_already_set_up(path_state, monkeypatch):
+    """Warm-container guard: if ``hub_link`` is already a symlink AND the
+    expected file is readable through it, the helper MUST return without
+    touching symlink_to or copytree. The pre-hardening guard
+    (``runtime.exists() and not runtime.is_symlink()``) checked the wrong
+    thing — a regular-dir runtime passed the check and short-circuited
+    even on first-invocation-with-broken-state, because the guard was a
+    proxy instead of the real target state.
+    """
+    path_state.set(_BAKED, is_dir=True)
+    # Warm state: runtime dir exists, hub link is a symlink, expected file
+    # is readable. Helper should early-return without mutation.
+    path_state.set(_RUNTIME, is_dir=True, exists=True)
+    path_state.set(_HUB_SRC, is_dir=True)
+    path_state.set(_HUB_LINK, is_symlink=True, exists=True)
+    path_state.set(_EXPECTED, is_file=True)
+
+    symlink_calls: list[tuple[str, str]] = []
+    copytree_calls: list[tuple[str, str]] = []
+
+    def fake_symlink_to(self, target, **kwargs):
+        symlink_calls.append((str(self), str(target)))
+
+    def fake_copytree(src, dst, **kwargs):
+        copytree_calls.append((str(src), str(dst)))
+
+    monkeypatch.setattr(Path, "symlink_to", fake_symlink_to)
+    monkeypatch.setattr(Path, "mkdir", lambda self, **kwargs: None)
+    monkeypatch.setattr(Path, "unlink", lambda self, **kwargs: None)
+    import shutil as _shutil
+    monkeypatch.setattr(_shutil, "copytree", fake_copytree)
+    monkeypatch.setattr(_shutil, "rmtree", lambda path, **kwargs: None)
+
+    from contract_agent.data import _setup_hf_cache_runtime
+
+    _setup_hf_cache_runtime()
+
+    assert symlink_calls == [], (
+        "warm-container guard failed: symlink_to was called when the "
+        "cache was already set up. The guard now checks real target "
+        "state (is_symlink + is_file); a regression that restores the "
+        "proxy check (runtime.exists() and not runtime.is_symlink()) "
+        "would make this firing path non-idempotent"
+    )
+    assert copytree_calls == [], (
+        "warm-container guard failed: copytree was called on a "
+        "container where the cache was already set up — this would "
+        "cost 1-3 s on every warm invocation in a pathological fallback "
+        "loop"
+    )
+
+
+def test_setup_hf_cache_runtime_raises_when_both_strategies_fail(
+    path_state, monkeypatch, capsys
+):
+    """Defense in depth: if BOTH ``symlink_to`` and ``shutil.copytree``
+    raise ``OSError``, the helper MUST raise ``RuntimeError`` with both
+    underlying errors chained. Module import then fails, Lambda Init
+    fails cleanly, and the alarm fires. This replaces the pre-hardening
+    behavior where the helper silently returned "successfully" after a
+    symlink failure and downstream ST hit a missing cache.
+    """
+    path_state.set(_BAKED, is_dir=True)
+    path_state.set(_RUNTIME, is_dir=False, exists=False)
+    path_state.set(_HUB_SRC, is_dir=True)
+    path_state.set(_HUB_LINK, is_symlink=False, is_file=False, exists=False)
+    # Verification would also fail, but copytree raises first and must
+    # short-circuit into RuntimeError before verification runs.
+    path_state.set(_EXPECTED, is_file=False, exists=False)
+
+    _neutralize_mutations(monkeypatch)
+
+    def failing_symlink(self, target, **kwargs):
+        raise OSError("simulated symlink EACCES")
+
+    def failing_copytree(src, dst, **kwargs):
+        raise OSError("simulated copytree ENOSPC")
+
+    monkeypatch.setattr(Path, "symlink_to", failing_symlink)
+    import shutil as _shutil
+    monkeypatch.setattr(_shutil, "copytree", failing_copytree)
+
+    from contract_agent.data import _setup_hf_cache_runtime
+
+    with pytest.raises(RuntimeError) as exc_info:
+        _setup_hf_cache_runtime()
+
+    msg = str(exc_info.value)
+    assert "symlink" in msg and "copytree" in msg, (
+        f"RuntimeError must mention both failure modes; got: {msg!r}"
+    )
+    assert "EACCES" in msg or "ENOSPC" in msg, (
+        f"RuntimeError must surface the underlying OSError detail for "
+        f"CloudWatch triage; got: {msg!r}"
+    )
+
+    out = capsys.readouterr().out
+    assert "HF_SYMLINK_FAIL:" in out, (
+        "observability print must fire even when both strategies fail — "
+        "it's the first signal in CloudWatch that setup went sideways"
     )
