@@ -514,3 +514,69 @@ def test_setup_hf_cache_runtime_raises_when_both_strategies_fail(
         "observability print must fire even when both strategies fail — "
         "it's the first signal in CloudWatch that setup went sideways"
     )
+
+
+def test_setup_hf_cache_runtime_proceeds_when_symlink_exists_but_target_missing(
+    path_state, monkeypatch
+):
+    """F02 regression wall: pins the ONLY state where the NEW guard
+    (``hub_link.is_symlink() and expected.is_file()``) and the OLD guard
+    (``runtime.exists() and not runtime.is_symlink()``) behave differently.
+
+    Scripted broken-warm state:
+        * ``_RUNTIME`` is a regular dir (``exists=True, is_symlink=False``).
+          The OLD guard would short-circuit here (``True and True``),
+          returning silently and leaving the broken cache in place —
+          downstream ST would then fall back to mean-pooling.
+        * ``_HUB_LINK`` is a stale symlink (``is_symlink=True``) from a
+          prior failed init.
+        * ``_EXPECTED`` is NOT readable (``is_file=False``) — the broken-
+          bake condition the fail-loud contract must catch.
+
+    Under the NEW guard, ``is_symlink=True and is_file=False`` → falls
+    through; cleanup unlinks the stale symlink, primary symlink_to is
+    attempted, end-state verification then fails because ``_EXPECTED``
+    stays ``is_file=False`` throughout — ``RuntimeError`` is raised.
+
+    Regression this catches: any mutation restoring the old
+    ``runtime.exists() and not runtime.is_symlink()`` guard (F02).
+    That would make this test fail because the helper would return
+    silently instead of raising.
+    """
+    path_state.set(_BAKED, is_dir=True)
+    path_state.set(_RUNTIME, is_dir=True, is_symlink=False, exists=True)
+    path_state.set(_HUB_SRC, is_dir=True)
+    path_state.set(_HUB_LINK, is_symlink=True, exists=True, is_file=False)
+    path_state.set(_EXPECTED, is_file=False, exists=False)
+
+    _neutralize_mutations(monkeypatch)
+
+    symlink_calls: list[tuple[str, str]] = []
+    copytree_calls: list[tuple[str, str]] = []
+
+    def fake_symlink_to(self, target, **kwargs):
+        symlink_calls.append((str(self), str(target)))
+
+    def fake_copytree(src, dst, **kwargs):
+        copytree_calls.append((str(src), str(dst)))
+        return dst
+
+    monkeypatch.setattr(Path, "symlink_to", fake_symlink_to)
+    import shutil as _shutil
+    monkeypatch.setattr(_shutil, "copytree", fake_copytree)
+
+    from contract_agent.data import _setup_hf_cache_runtime
+
+    with pytest.raises(RuntimeError, match="verification failed"):
+        _setup_hf_cache_runtime()
+
+    # The helper MUST have fallen through the guard and attempted setup.
+    # If the OLD guard is restored, this assertion fails because the
+    # helper short-circuits before either strategy runs.
+    assert len(symlink_calls) + len(copytree_calls) >= 1, (
+        "F02 regression: helper took the early-return path on broken-warm "
+        "state (is_symlink=True, is_file=False). A mutation restoring the "
+        "old ``runtime.exists() and not runtime.is_symlink()`` guard would "
+        "cause this — the cache stays broken and downstream ST falls back "
+        "to mean-pooling silently"
+    )
