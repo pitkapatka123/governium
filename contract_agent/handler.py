@@ -10,7 +10,7 @@ import boto3
 from contract_agent.config import (
     RUNTIME, DYNAMODB_TABLE, S3_BUCKET, S3_BUCKET_OWNER, PII_TABLE,
     CHROMADB_PATH, AWS_REGION, S3_CLIENT_CONFIG, today_iso,
-    AUDIT_HMAC_KEY_VERSION,
+    AUDIT_HMAC_KEY_VERSION, ENVIRONMENT,
 )
 # NOTE: This import creates a dependency chain: handler → upload_validator → ingest.
 # If ingest.py fails to import (e.g., missing chromadb/sentence-transformers),
@@ -538,6 +538,469 @@ def _erasure_delete_external_artifacts(dynamo_store, tenant_id):
 
 
 # ============================================================
+# Dev-only tenant teardown backdoor
+# ------------------------------------------------------------
+# Enables full cleanup of synthetic test tenants (e.g. smoketest)
+# whose residue cannot be dropped via the GDPR Art.17 subject-
+# scoped erasure path — that path filters ChromaDB chunks by
+# subject PII entities and cannot drop entire collections, nor
+# does it touch session/audit/consent rows that have no
+# PII-mapping linkage.
+#
+# This path is NOT wired to any API Gateway route. It is
+# triggered by direct Lambda invoke with the payload shape
+# {"action": "tenant_teardown", "tenant_id": "<id>"}. The
+# erasure_handler dispatches to _tenant_teardown when it sees
+# this shape.
+#
+# Guards:
+#   1. config.ENVIRONMENT must be "dev" or "staging". Prod
+#      aborts with 403 before any destructive call fires.
+#   2. tenant_id must match _SAFE_ID_RE (same regex used for
+#      session/tenant IDs elsewhere).
+#
+# Deletion order mirrors DEC-025 / DEC-046 erasure discipline —
+# data first, mappings last, then audit:
+#   1. ChromaDB collections (all 7 sensitivity levels 0..6)
+#   2. S3 objects under {tenant_id}/ prefix (bulk delete)
+#   3. PII mapping rows (PK=TENANT#{id}, SK=PII#*)
+#   4. Tenant-data rows (PK=TENANT#{id}, any SK — sessions,
+#      audits, config, consent, EXTCACHE#, EXTBUDGET#)
+#   5. HMAC-signed teardown audit record written AFTER the
+#      tenant-data sweep. This record intentionally survives in
+#      the tenant-data table under a fresh PK=TENANT#{id},
+#      SK=AUDIT#...#... — the sweep in step 4 ran to
+#      completion BEFORE the audit row is created, so the
+#      audit row records the state that was left behind and
+#      can itself be cleaned up by a subsequent teardown.
+# ============================================================
+
+
+def _teardown_delete_chromadb_collections(tenant_id):
+    """Step 1: Drop all 7 ChromaDB collections for a tenant.
+
+    Returns ``(deleted_count, errors)``. Each collection that is
+    missing counts as 0 deleted (expected — not every tenant
+    has chunks at every sensitivity level); collection-delete
+    failures are captured in ``errors`` but do not halt the
+    sweep.
+    """
+    deleted = 0
+    errors = []
+    try:
+        chroma_client = _get_chromadb_client(CHROMADB_PATH)
+    except Exception as e:
+        logger.error(
+            "TEARDOWN tenant=%s env=%s: ChromaDB client init failed: %s",
+            tenant_id, ENVIRONMENT, e, exc_info=True,
+        )
+        errors.append(f"ChromaDB client init: {e}")
+        return deleted, errors
+
+    for level in range(MAX_SENSITIVITY_LEVEL):
+        collection_name = f"tenant_{tenant_id}_level_{level}"
+        try:
+            chroma_client.delete_collection(name=collection_name)
+            deleted += 1
+            logger.warning(
+                "TEARDOWN tenant=%s env=%s: deleted ChromaDB collection %s",
+                tenant_id, ENVIRONMENT, collection_name,
+            )
+        except Exception as e:
+            # Expected miss when the tenant never ingested at
+            # this sensitivity level. chromadb raises for a
+            # missing collection — we log at debug to keep
+            # CloudWatch signal-to-noise high for real failures
+            # but still capture unknown errors in `errors`.
+            msg = str(e).lower()
+            if "does not exist" in msg or "not found" in msg:
+                logger.debug(
+                    "TEARDOWN tenant=%s env=%s: collection %s absent (ok)",
+                    tenant_id, ENVIRONMENT, collection_name,
+                )
+                continue
+            logger.warning(
+                "TEARDOWN tenant=%s env=%s: delete_collection %s failed: %s",
+                tenant_id, ENVIRONMENT, collection_name, e,
+            )
+            errors.append(f"ChromaDB {collection_name}: {e}")
+    return deleted, errors
+
+
+def _teardown_delete_s3_objects(tenant_id):
+    """Step 2: Bulk-delete every S3 object under ``{tenant_id}/``.
+
+    Uses list_objects_v2 pagination + delete_objects in batches
+    of up to 1000 (the S3 API max). Returns ``(deleted_count,
+    errors)``. Partial failures are captured in ``errors`` and
+    do not halt the sweep.
+    """
+    deleted = 0
+    errors = []
+    prefix = f"{tenant_id}/"
+    continuation = None
+    max_pages = 100
+    page = 0
+    try:
+        while True:
+            page += 1
+            if page > max_pages:
+                logger.error(
+                    "TEARDOWN tenant=%s env=%s: S3 sweep exceeded %d pages",
+                    tenant_id, ENVIRONMENT, max_pages,
+                )
+                errors.append(f"S3 scan incomplete: exceeded {max_pages} page limit")
+                break
+            list_kwargs = {
+                "Bucket": S3_BUCKET,
+                "Prefix": prefix,
+                "ExpectedBucketOwner": S3_BUCKET_OWNER,
+            }
+            if continuation:
+                list_kwargs["ContinuationToken"] = continuation
+            response = _s3_client.list_objects_v2(**list_kwargs)
+            contents = response.get("Contents", []) or []
+            if not contents:
+                break
+            # Batch in groups of up to 1000 (S3 DeleteObjects max).
+            for i in range(0, len(contents), 1000):
+                batch = contents[i:i + 1000]
+                try:
+                    del_response = _s3_client.delete_objects(
+                        Bucket=S3_BUCKET,
+                        Delete={
+                            "Objects": [{"Key": obj["Key"]} for obj in batch],
+                            "Quiet": True,
+                        },
+                        ExpectedBucketOwner=S3_BUCKET_OWNER,
+                    )
+                    # In Quiet=True mode, only errors are returned.
+                    errors_reported = del_response.get("Errors", []) or []
+                    deleted += len(batch) - len(errors_reported)
+                    for err in errors_reported:
+                        logger.warning(
+                            "TEARDOWN tenant=%s env=%s: S3 delete failed for "
+                            "key_hash=%s code=%s msg=%s",
+                            tenant_id, ENVIRONMENT,
+                            hash_filename(err.get("Key", "")),
+                            err.get("Code", ""), err.get("Message", ""),
+                        )
+                        errors.append(
+                            f"S3 delete {err.get('Code', 'unknown')}: "
+                            f"{err.get('Message', '')}"
+                        )
+                except Exception as e:
+                    logger.warning(
+                        "TEARDOWN tenant=%s env=%s: S3 bulk-delete batch "
+                        "failed (size=%d): %s",
+                        tenant_id, ENVIRONMENT, len(batch), e,
+                    )
+                    errors.append(f"S3 delete_objects batch: {e}")
+            if not response.get("IsTruncated"):
+                break
+            continuation = response.get("NextContinuationToken")
+            if not continuation:
+                break
+    except Exception as e:
+        logger.error(
+            "TEARDOWN tenant=%s env=%s: S3 list_objects_v2 failed: %s",
+            tenant_id, ENVIRONMENT, e, exc_info=True,
+        )
+        errors.append(f"S3 list_objects_v2: {e}")
+    return deleted, errors
+
+
+def _teardown_delete_pii_mappings(pii_store, tenant_id):
+    """Step 3: Delete every PII mapping row for the tenant.
+
+    Matches DynamoPiiStore PK/SK convention: PK=TENANT#{id},
+    SK=PII#*. Paginated; bulk-deletes individually (DynamoDB
+    DeleteItem, not BatchWriteItem, to keep partial-failure
+    semantics simple and stay inside Quiet-table permissions).
+    Returns ``(deleted_count, errors)``.
+    """
+    from boto3.dynamodb.conditions import Key
+
+    deleted = 0
+    errors = []
+    query_kwargs = {
+        "KeyConditionExpression": (
+            Key("PK").eq(f"TENANT#{tenant_id}")
+            & Key("SK").begins_with("PII#")
+        ),
+        "ProjectionExpression": "PK, SK",
+    }
+    max_pages = 1000
+    page = 0
+    try:
+        while True:
+            page += 1
+            if page > max_pages:
+                logger.error(
+                    "TEARDOWN tenant=%s env=%s: PII sweep exceeded %d pages",
+                    tenant_id, ENVIRONMENT, max_pages,
+                )
+                errors.append(
+                    f"PII scan incomplete: exceeded {max_pages} page limit"
+                )
+                break
+            response = pii_store.table.query(**query_kwargs)
+            if not isinstance(response, dict):
+                logger.warning(
+                    "TEARDOWN tenant=%s env=%s: PII query returned "
+                    "non-dict %s",
+                    tenant_id, ENVIRONMENT, type(response).__name__,
+                )
+                break
+            items = response.get("Items", [])
+            if not isinstance(items, list):
+                logger.warning(
+                    "TEARDOWN tenant=%s env=%s: PII 'Items' is not a "
+                    "list, got %s",
+                    tenant_id, ENVIRONMENT, type(items).__name__,
+                )
+                break
+            for item in items:
+                try:
+                    pii_store.table.delete_item(
+                        Key={"PK": item["PK"], "SK": item["SK"]}
+                    )
+                    deleted += 1
+                except Exception as e:
+                    logger.warning(
+                        "TEARDOWN tenant=%s env=%s: PII delete failed "
+                        "for SK=%s: %s",
+                        tenant_id, ENVIRONMENT,
+                        item.get("SK", "unknown"), e,
+                    )
+                    errors.append(f"PII delete {item.get('SK', 'unknown')}: {e}")
+            last_key = response.get("LastEvaluatedKey")
+            if not last_key:
+                break
+            query_kwargs["ExclusiveStartKey"] = last_key
+    except Exception as e:
+        logger.error(
+            "TEARDOWN tenant=%s env=%s: PII sweep failed: %s",
+            tenant_id, ENVIRONMENT, e, exc_info=True,
+        )
+        errors.append(f"PII scan: {e}")
+    return deleted, errors
+
+
+def _teardown_delete_tenant_data(dynamo_store, tenant_id):
+    """Step 4: Delete every tenant-data row.
+
+    Catches sessions, audits, config, consent records, external
+    cache (DEC-042 EXTCACHE#), and external budget counters
+    (DEC-046 EXTBUDGET#). PK=TENANT#{id}, any SK.
+
+    Returns ``(deleted_count, errors)``. Paginated; same shape
+    guards as the existing Step C2 erasure sweep.
+    """
+    from boto3.dynamodb.conditions import Key
+
+    deleted = 0
+    errors = []
+    query_kwargs = {
+        "KeyConditionExpression": Key("PK").eq(f"TENANT#{tenant_id}"),
+        "ProjectionExpression": "PK, SK",
+    }
+    max_pages = 1000
+    page = 0
+    try:
+        while True:
+            page += 1
+            if page > max_pages:
+                logger.error(
+                    "TEARDOWN tenant=%s env=%s: tenant-data sweep "
+                    "exceeded %d pages",
+                    tenant_id, ENVIRONMENT, max_pages,
+                )
+                errors.append(
+                    f"Tenant data scan incomplete: exceeded "
+                    f"{max_pages} page limit"
+                )
+                break
+            response = dynamo_store.table.query(**query_kwargs)
+            if not isinstance(response, dict):
+                logger.warning(
+                    "TEARDOWN tenant=%s env=%s: tenant-data query "
+                    "returned non-dict %s",
+                    tenant_id, ENVIRONMENT, type(response).__name__,
+                )
+                break
+            items = response.get("Items", [])
+            if not isinstance(items, list):
+                logger.warning(
+                    "TEARDOWN tenant=%s env=%s: tenant-data 'Items' "
+                    "is not a list, got %s",
+                    tenant_id, ENVIRONMENT, type(items).__name__,
+                )
+                break
+            for item in items:
+                try:
+                    dynamo_store.table.delete_item(
+                        Key={"PK": item["PK"], "SK": item["SK"]}
+                    )
+                    deleted += 1
+                except Exception as e:
+                    logger.warning(
+                        "TEARDOWN tenant=%s env=%s: tenant-data delete "
+                        "failed for SK=%s: %s",
+                        tenant_id, ENVIRONMENT,
+                        item.get("SK", "unknown"), e,
+                    )
+                    errors.append(
+                        f"Tenant-data delete {item.get('SK', 'unknown')}: {e}"
+                    )
+            last_key = response.get("LastEvaluatedKey")
+            if not last_key:
+                break
+            query_kwargs["ExclusiveStartKey"] = last_key
+    except Exception as e:
+        logger.error(
+            "TEARDOWN tenant=%s env=%s: tenant-data sweep failed: %s",
+            tenant_id, ENVIRONMENT, e, exc_info=True,
+        )
+        errors.append(f"Tenant-data scan: {e}")
+    return deleted, errors
+
+
+def _tenant_teardown(event, context):
+    """Dev-only tenant-scoped teardown. NOT a GDPR Art.17 path.
+
+    See the docstring block above this function group for the
+    full rationale, guards, and deletion ordering.
+
+    Returns an API-Gateway-shaped response with 403 (prod),
+    400 (bad tenant_id), or 200 (teardown ran; check `errors`
+    for partial failures). Never raises to the caller.
+    """
+    # ---- Guard 1 (load-bearing): environment gate ----
+    # This is the single most important line in the function.
+    # If it is removed or softened, prod direct-invoke can drop
+    # an entire tenant's data in one call. Pinned by
+    # test_tenant_teardown_prod_returns_403.
+    if ENVIRONMENT not in ("dev", "staging"):
+        logger.warning(
+            "TEARDOWN REJECTED env=%s: tenant_teardown disabled outside "
+            "dev/staging",
+            ENVIRONMENT,
+        )
+        return {
+            "statusCode": 403,
+            "body": json.dumps({
+                "error": "tenant_teardown disabled outside dev/staging",
+                "environment": ENVIRONMENT,
+            }),
+        }
+
+    # ---- Guard 2: tenant_id validation ----
+    tenant_id = event.get("tenant_id", "") if isinstance(event, dict) else ""
+    if not tenant_id or not _SAFE_ID_RE.match(tenant_id):
+        logger.warning(
+            "TEARDOWN REJECTED env=%s: invalid tenant_id (len=%d)",
+            ENVIRONMENT, len(tenant_id or ""),
+        )
+        return {
+            "statusCode": 400,
+            "body": json.dumps({
+                "error": "Invalid tenant_id format",
+                "environment": ENVIRONMENT,
+            }),
+        }
+
+    logger.warning(
+        "TEARDOWN START env=%s tenant=%s: destructive dev-only teardown "
+        "initiated",
+        ENVIRONMENT, tenant_id,
+    )
+
+    all_errors = []
+
+    # ---- Step 1: ChromaDB collections ----
+    chroma_deleted, chroma_errors = _teardown_delete_chromadb_collections(tenant_id)
+    all_errors.extend(chroma_errors)
+
+    # ---- Step 2: S3 objects ----
+    s3_deleted, s3_errors = _teardown_delete_s3_objects(tenant_id)
+    all_errors.extend(s3_errors)
+
+    # ---- Step 3: PII mappings (DEC-025 data-first, mappings-last) ----
+    # PII store is a SEPARATE DynamoDB table. The audit record
+    # in step 5 lives on the tenant-data store so the two
+    # stores are addressed independently.
+    pii_store = get_pii_store(PII_TABLE)
+    pii_deleted, pii_errors = _teardown_delete_pii_mappings(pii_store, tenant_id)
+    all_errors.extend(pii_errors)
+
+    # ---- Step 4: Tenant-data rows (sessions, audits, config, etc.) ----
+    dynamo_store = get_dynamo_store(DYNAMODB_TABLE)
+    tenant_data_deleted, tenant_data_errors = _teardown_delete_tenant_data(
+        dynamo_store, tenant_id,
+    )
+    all_errors.extend(tenant_data_errors)
+
+    # ---- Step 5: Audit record (AFTER tenant-data sweep) ----
+    # Must run after step 4 — otherwise the sweep would delete
+    # the audit row we just wrote. This row records the
+    # teardown event itself; it will be cleaned up by a
+    # subsequent teardown if needed. HMAC-signed per DEC-034.
+    audit_record_id = ""
+    try:
+        teardown_summary = json.dumps({
+            "action": "tenant_teardown",
+            "tenant_id": tenant_id,
+            "environment": ENVIRONMENT,
+            "collections_deleted": chroma_deleted,
+            "s3_objects_deleted": s3_deleted,
+            "pii_mappings_deleted": pii_deleted,
+            "tenant_data_deleted": tenant_data_deleted,
+            "error_count": len(all_errors),
+        }, ensure_ascii=False)
+        audit_record_id = f"teardown#{today_iso()}#{tenant_id}"
+        dynamo_store.append_audit(tenant_id, "teardown", {
+            "action": "tenant_teardown",
+            "environment": ENVIRONMENT,
+            "collections_deleted": chroma_deleted,
+            "s3_objects_deleted": s3_deleted,
+            "pii_mappings_deleted": pii_deleted,
+            "tenant_data_deleted": tenant_data_deleted,
+            "errors": all_errors,
+            "content_hmac": _hmac_content(teardown_summary),
+            "hmac_key_version": AUDIT_HMAC_KEY_VERSION,
+        })
+    except Exception as e:
+        logger.error(
+            "TEARDOWN tenant=%s env=%s: step 5 (audit) failed: %s",
+            tenant_id, ENVIRONMENT, e, exc_info=True,
+        )
+        all_errors.append(f"Audit record: {e}")
+
+    logger.warning(
+        "TEARDOWN COMPLETE env=%s tenant=%s: collections=%d s3=%d "
+        "pii_mappings=%d tenant_data=%d errors=%d",
+        ENVIRONMENT, tenant_id,
+        chroma_deleted, s3_deleted, pii_deleted, tenant_data_deleted,
+        len(all_errors),
+    )
+
+    return {
+        "statusCode": 200,
+        "body": json.dumps({
+            "tenant_id": tenant_id,
+            "environment": ENVIRONMENT,
+            "collections_deleted": chroma_deleted,
+            "s3_objects_deleted": s3_deleted,
+            "pii_mappings_deleted": pii_deleted,
+            "tenant_data_deleted": tenant_data_deleted,
+            "errors": all_errors,
+            "audit_record_id": audit_record_id,
+        }, ensure_ascii=False),
+    }
+
+
+# ============================================================
 # SQS-triggered ingestion handler
 # Ref: Whitepaper Section 4.1 ingestion flow, Phase 2 task list
 # ============================================================
@@ -732,6 +1195,16 @@ def erasure_handler(event, context):
     Ref: Whitepaper Section 9, Phase 5 #24, DEC-046.
     Handler string for Terraform: contract_agent.handler.erasure_handler
     """
+    # ---- Dev-only tenant teardown backdoor ----
+    # If the event carries {"action": "tenant_teardown",
+    # "tenant_id": "..."}, delegate to the tenant-scoped teardown
+    # helper. This path is NOT wired to any API Gateway route —
+    # direct-invoke-only, and gated to dev/staging environments
+    # inside _tenant_teardown itself. Ref: doc block above
+    # _teardown_delete_chromadb_collections.
+    if isinstance(event, dict) and event.get("action") == "tenant_teardown":
+        return _tenant_teardown(event, context)
+
     # ---- Extract and validate subject_id ----
     try:
         subject_id = event.get("pathParameters", {}).get("subject_id", "")
