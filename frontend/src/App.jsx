@@ -129,7 +129,28 @@ export default function App() {
     <HashRouter>
       <SkipToMainContent />
       <ChatProvider>
-        <Suspense fallback={null}>
+        {/*
+         * Suspense fallback must be non-empty for accessibility: during the
+         * cold chunk fetch of a lazy route (Login/Callback/TOS/Privacy), a
+         * `fallback={null}` produces a blank white screen that screen readers
+         * cannot announce. A short `role="status" aria-live="polite"` region
+         * lets assistive tech say "Loading…" while the chunk downloads. This
+         * is the only route-level loading state we render; once the chunk is
+         * resolved, the target component takes over. `useSyncExternalStore`
+         * based auth (see PrivateRoute.jsx) is synchronous and needs no
+         * equivalent fallback.
+         */}
+        <Suspense
+          fallback={
+            <p
+              role="status"
+              aria-live="polite"
+              className="p-4 text-sm text-gray-600 dark:text-gray-400"
+            >
+              Loading…
+            </p>
+          }
+        >
           <Routes>
             <Route
               path="/"

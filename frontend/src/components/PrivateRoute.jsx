@@ -6,27 +6,13 @@
 // they were unauthenticated when the first `fetch` to `/chat` failed with
 // "failed to fetch" (CORS preflight rejected / 401 depending on backend state).
 //
-// Behaviour:
-//   1. While `useAuth` hasn't finished its initial resolution, render an
-//      accessible loading placeholder. The hook's `isAuthenticated` starts
-//      false, so naively redirecting would bounce authenticated users to
-//      `/login` on every page refresh (the in-memory token has been wiped by
-//      the refresh) — that's fine, they re-auth through Cognito. The only
-//      observable "loading" window is the sub-millisecond mount before the
-//      `useSyncExternalStore` snapshot fires. We still render the placeholder
-//      so screen-reader users are informed that something is in progress
-//      instead of a flash of empty content.
-//   2. If not authenticated, redirect to `/login` with `replace` so the
-//      unauthenticated history entry does not pollute back/forward navigation.
-//   3. Otherwise, render `children` (the chat layout).
-//
-// Accessibility (#48 WCAG 2.1 AA):
-//   - The loading placeholder uses `role="status"` and `aria-busy="true"` so
-//     assistive tech announces the pending state. `aria-live="polite"`
-//     prevents the announcement from interrupting higher-priority speech.
-//   - The placeholder text is plain prose, not an ambiguous spinner glyph.
-//   - The component contains no untrusted content, so DOMPurify is not in
-//     play here (the LLM output render path is untouched).
+// Behaviour: synchronous snapshot via `useAuth` (backed by
+// `useSyncExternalStore`) → redirect to `/login` if Cognito is not configured
+// or the user is not authenticated, else render `children`. No loading state
+// is needed because `useSyncExternalStore` reads are synchronous at render
+// time — there is no async resolution gap between mount and the first auth
+// snapshot. `replace` is used on the `<Navigate>` so the unauthenticated
+// history entry does not pollute back/forward navigation.
 import { Navigate } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth';
 

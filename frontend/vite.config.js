@@ -2,6 +2,20 @@
 import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 
+// Helper: safely extract `scheme://host[:port]` from a possibly-full URL so
+// the result is a CSP-friendly origin source (no path). Returns null if the
+// input is empty or unparseable. Used by the csp-prod-only plugin to avoid
+// emitting path-qualified CSP source expressions, which trigger exact-path
+// matching in browsers and reject legitimate sub-path fetches.
+function toOriginOrNull(maybeUrl) {
+  if (!maybeUrl) return null;
+  try {
+    return new URL(maybeUrl).origin;
+  } catch {
+    return null;
+  }
+}
+
 // Phase 4 hardening notes:
 //   - Production bundles DO NOT emit sourcemaps (compliance #67 — "source
 //     maps may expose code"). `build.sourcemap = false` is the default,
@@ -48,6 +62,19 @@ import react from '@vitejs/plugin-react';
 // always saw `undefined` unless CI exported the var into the shell — so every
 // built `index.html` shipped the wildcard fallback even when `.env.production`
 // had the exact domain. Now the plugin reads the loaded env directly.
+//
+// S17 follow-up (post-Pass-1 F01 fix): CSP `connect-src` sources are
+// origin-granularity. Per CSP Level 3 §6.6.2.8, when a source expression
+// carries a non-slash-terminated path component, the browser performs an
+// EXACT path match. `VITE_API_BASE_URL` is a full URL including the
+// `/dev` API Gateway stage path, so a literal interpolation would produce
+// `https://we4afdbhv8.../dev` as the source expression. The actual fetch
+// target is `https://we4afdbhv8.../dev/chat` which does NOT match `/dev`
+// under exact-match semantics, so every chat request would be CSP-rejected
+// at runtime. The fix: derive `new URL(apiBaseUrl).origin` so only the
+// scheme+host goes into the CSP source expression. The fetch code in
+// `utils/api.js` still uses the full URL (it needs the path); only the
+// CSP derivation is origin-only.
 function cspProdOnly(command, env) {
   return {
     name: 'csp-prod-only',
@@ -60,7 +87,11 @@ function cspProdOnly(command, env) {
           (env && env.VITE_COGNITO_DOMAIN) || process.env.VITE_COGNITO_DOMAIN || '';
         let cognitoSource;
         if (rawCognitoDomain) {
-          cognitoSource = `https://${rawCognitoDomain}`;
+          // Cognito domain env is historically a bare hostname. Normalise
+          // through new URL() so a future env that accidentally ships a
+          // trailing path still collapses to origin-only.
+          cognitoSource = toOriginOrNull(`https://${rawCognitoDomain}`) ||
+            `https://${rawCognitoDomain}`;
         } else {
           cognitoSource = 'https://*.auth.eu-central-1.amazoncognito.com';
           // eslint-disable-next-line no-console
@@ -71,25 +102,55 @@ function cspProdOnly(command, env) {
           );
         }
 
-        // Per-environment API host. Defaults to the dev host so local
-        // builds still work; infra-engineer passes VITE_API_BASE_URL or
-        // similar into the per-env build.
-        const apiSource =
+        // Per-environment API base URL. We derive the ORIGIN (scheme+host)
+        // for CSP — CSP source expressions with a path do exact path match,
+        // so interpolating the full URL (with `/dev` stage suffix) would
+        // reject every `/dev/chat` fetch at runtime.
+        //
+        // If VITE_API_BASE_URL is not set at build time, we OMIT an
+        // API-specific source entirely and only emit the fixed Cognito +
+        // JWKS + `'self'` sources. A preview build without an API can still
+        // load the SPA; the chat path itself will fail on its own (no API
+        // URL to fetch from), which is the desired behaviour — it is
+        // preferable to an over-broad stale fallback origin silently
+        // shipping in production CSP.
+        const rawApi =
           (env && env.VITE_API_BASE_URL) ||
           process.env.VITE_API_BASE_URL ||
-          'https://api-dev.governium.ai';
+          '';
+        const apiOrigin = toOriginOrNull(rawApi);
+        if (rawApi && !apiOrigin) {
+          // eslint-disable-next-line no-console
+          console.warn(
+            `[vite csp-prod-only] VITE_API_BASE_URL (${rawApi}) is not a ` +
+              'parseable URL — omitting from CSP connect-src. Chat requests ' +
+              'will fail at runtime until this is fixed.'
+          );
+        } else if (!rawApi) {
+          // eslint-disable-next-line no-console
+          console.warn(
+            '[vite csp-prod-only] VITE_API_BASE_URL not set — CSP connect-src ' +
+              'will not include an API origin. Chat requests will fail at ' +
+              'runtime until .env.production (or build env) is configured.'
+          );
+        }
 
         // IMPORTANT: do NOT include `frame-ancestors` or
         // `upgrade-insecure-requests` — they are ignored by browsers in
         // meta tags. Both live ONLY in the CloudFront response headers
         // policy (see docs/SECURITY_HEADERS.md §3).
+        const connectSrcSources = ["'self'"];
+        if (apiOrigin) connectSrcSources.push(apiOrigin);
+        connectSrcSources.push('https://cognito-idp.eu-central-1.amazonaws.com');
+        connectSrcSources.push(cognitoSource);
+
         const csp = [
           "default-src 'self'",
           "script-src 'self'",
           "style-src 'self' 'unsafe-inline'",
           "img-src 'self' data:",
           "font-src 'self' data:",
-          `connect-src 'self' ${apiSource} https://cognito-idp.eu-central-1.amazonaws.com ${cognitoSource}`,
+          `connect-src ${connectSrcSources.join(' ')}`,
           "object-src 'none'",
           "base-uri 'self'",
           "form-action 'self'",
