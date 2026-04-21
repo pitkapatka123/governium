@@ -297,6 +297,103 @@ def test_demo_sh_dry_run_exits_zero():
         f"--dry-run exited {r.returncode}\n"
         f"stderr (last 500c): {r.stderr[-500:]}"
     )
-    # Confirm all phases ran via stderr stream
-    for phase in ["Phase 1", "Phase 2", "Phase 5", "Phase 6", "Phase 7"]:
+    # C11 fix from audit: enforce Phase 3 (ingest) is also emitted in dry-run
+    for phase in ["Phase 1", "Phase 2", "Phase 3", "Phase 5", "Phase 6", "Phase 7"]:
         assert phase in r.stderr, f"phase missing in dry-run stderr: {phase}"
+
+
+# ---- S16 Stage-2 fix lock-ins (audit findings S01, S02, S03) ---------------
+
+
+_EGN_WEIGHTS = [2, 4, 8, 5, 10, 9, 7, 3, 6]
+
+
+def _egn_checksum_valid(egn: str) -> bool:
+    """Bulgarian ЕГН checksum per nationally-standard algorithm:
+    digits[0..8] dot-product with weights, mod 11. If result < 10 → check
+    digit = result. If result == 10 → check digit = 0."""
+    if len(egn) != 10 or not egn.isdigit():
+        return False
+    digits = [int(c) for c in egn]
+    s = sum(d * w for d, w in zip(digits[:9], _EGN_WEIGHTS))
+    expected = s % 11
+    if expected == 10:
+        expected = 0
+    return digits[9] == expected
+
+
+def _extract_all_egns():
+    """Return the full set of ЕГНs referenced in the FTIOI corpus."""
+    pat = re.compile(r"ЕГН\s*(\d{10})")
+    out = set()
+    for p in FTIOI_DIR.glob("*.md"):
+        for m in pat.finditer(p.read_text(encoding="utf-8")):
+            out.add(m.group(1))
+    return out
+
+
+def test_all_egns_have_invalid_checksum():
+    """S01 lock-in (S16 audit). The Bulgarian ЕГН checksum algorithm is
+    deterministic; if a fixture-author types a random 10-digit number it has
+    a ~1/11 chance of being a valid checksum and therefore of colliding with
+    a real person's national ID. GDPR Art.4(1) "indirectly identifiable"
+    risk. Every ЕГН in the corpus MUST fail the checksum — this is the
+    structural guard so no author accidentally re-introduces a valid one."""
+    egns = _extract_all_egns()
+    assert egns, "no ЕГНs found in corpus (check _extract_all_egns regex)"
+    valid = [e for e in egns if _egn_checksum_valid(e)]
+    assert not valid, (
+        f"{len(valid)} ЕГН(s) in corpus have VALID Bulgarian checksums and "
+        f"could collide with real persons: {sorted(valid)}. "
+        f"Fix: change the last digit to any value OTHER than the algorithmic "
+        f"check digit (see _egn_checksum_valid for the algorithm)."
+    )
+
+
+def test_no_real_domains_in_corpus():
+    """S02 lock-in (S16 audit). Every fixture email must use RFC 6761
+    reserved TLDs (.example / .test / .invalid / .localhost / .local) to
+    avoid real-domain collisions. Catch-all pattern for any email TLD that
+    isn't one of these reserved ones."""
+    email_pat = re.compile(r"[\w.\-]+@([\w.\-]+\.[a-zA-Z]{2,})")
+    reserved_tlds = {"example", "test", "invalid", "localhost", "local"}
+    offenders = []
+    for p in FTIOI_DIR.glob("*.md"):
+        text = p.read_text(encoding="utf-8")
+        for m in email_pat.finditer(text):
+            domain = m.group(1)
+            tld = domain.rsplit(".", 1)[-1].lower()
+            if tld not in reserved_tlds:
+                offenders.append((p.name, m.group(0)))
+    assert not offenders, (
+        f"{len(offenders)} email(s) use non-reserved TLDs (real-domain "
+        f"collision risk): {offenders[:10]}. "
+        f"Fix: rewrite to a .example / .test / .invalid subdomain."
+    )
+
+
+_REAL_COMPANY_FORBIDDEN = [
+    # Companies explicitly flagged by the S16 security audit
+    "Munich Re",
+    "Banque Internationale Luxembourg",
+    "Marsh Bulgaria",
+]
+
+
+def test_no_real_company_employee_attributions():
+    """S03 lock-in (S16 audit). Attaching fictional named individuals to real
+    company names creates defamation-adjacent content. Real institutions
+    (like Herrenknecht, Robbins, TÜV SÜD, AWS EMEA SARL) may still be
+    referenced institutionally — but only where NO employee name is
+    attached. This test enforces the S03 forbidden-company list."""
+    offenders = []
+    for p in FTIOI_DIR.glob("*.md"):
+        text = p.read_text(encoding="utf-8")
+        for company in _REAL_COMPANY_FORBIDDEN:
+            if company in text:
+                offenders.append((p.name, company))
+    assert not offenders, (
+        f"Real company name(s) found in corpus: {offenders}. "
+        f"Fix: replace with fictional analogues (e.g. Munich Re → Eastern Re, "
+        f"Banque Internationale Luxembourg → Capital Trust Luxembourg)."
+    )
