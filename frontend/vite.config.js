@@ -1,4 +1,5 @@
 /// <reference types="vitest" />
+import { createHash } from 'node:crypto';
 import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 
@@ -14,6 +15,41 @@ function toOriginOrNull(maybeUrl) {
   } catch {
     return null;
   }
+}
+
+// Compute the CSP `'sha256-...'` source expression for an inline-script body.
+// Per CSP Level 3 §6.6.2.4 ("Matching Integrity Metadata"), the hash MUST be
+// taken over the EXACT bytes between `<script>` and `</script>` — including
+// leading/trailing whitespace — so the body parameter must NOT be stripped
+// before hashing. `createHash('sha256').update(body).digest('base64')` matches
+// the browser's subresource-integrity algorithm.
+function cspSha256InlineScript(body) {
+  const digest = createHash('sha256').update(body, 'utf8').digest('base64');
+  return `'sha256-${digest}'`;
+}
+
+// Scan the HTML template for inline `<script>...</script>` blocks (i.e.
+// script tags WITHOUT `src=`) and return the SHA-256 CSP source expressions
+// for each. Whitelist-by-construction: we hash only what is literally in the
+// committed template, so a future inline script addition that nobody
+// audited would either (a) produce a new hash that CI snapshots can flag,
+// or (b) be blocked at runtime if the plugin somehow misses it. We prefer
+// fail-closed: silently falling back to `'unsafe-inline'` is NOT OK.
+function extractInlineScriptHashes(html) {
+  const hashes = [];
+  // Match `<script ...>BODY</script>` where the opening tag has NO `src=`.
+  // Non-greedy body capture. Tolerate attributes (e.g. nonce/integrity) on
+  // the opening tag for future-proofing — we just reject src-bearing tags.
+  const re = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+  let match;
+  while ((match = re.exec(html)) !== null) {
+    const attrs = match[1] || '';
+    const body = match[2];
+    if (/\bsrc\s*=/i.test(attrs)) continue; // external script — covered by 'self'
+    if (body.length === 0) continue; // empty tag, no hash needed
+    hashes.push(cspSha256InlineScript(body));
+  }
+  return hashes;
 }
 
 // Phase 4 hardening notes:
@@ -144,9 +180,18 @@ function cspProdOnly(command, env) {
         connectSrcSources.push('https://cognito-idp.eu-central-1.amazonaws.com');
         connectSrcSources.push(cognitoSource);
 
+        // Inline-script hashes (CSP Level 3). The OAuth-callback bootstrap
+        // in index.html runs BEFORE the React bundle loads, so it must be
+        // inline + synchronous. We hash its body at build time and inject
+        // the `'sha256-...'` source into `script-src`, keeping the policy
+        // strict ('unsafe-inline' remains forbidden). A future edit to the
+        // inline script auto-rehashes; a new inline script will be picked
+        // up automatically by the scanner.
+        const scriptSrcSources = ["'self'", ...extractInlineScriptHashes(html)];
+
         const csp = [
           "default-src 'self'",
-          "script-src 'self'",
+          `script-src ${scriptSrcSources.join(' ')}`,
           "style-src 'self' 'unsafe-inline'",
           "img-src 'self' data:",
           "font-src 'self' data:",

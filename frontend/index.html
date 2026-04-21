@@ -31,6 +31,16 @@
       type="image/svg+xml"
       href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>&#9728;</text></svg>"
     />
+    <script>
+      // OAuth callback bootstrap: Cognito redirects to /callback (no fragment).
+      // HashRouter can only route hash-based URLs, so we rewrite the URL
+      // before React mounts. Keep this inline + synchronous; React bundle
+      // must see the hash-form URL when HashRouter initializes.
+      if (window.location.pathname === '/callback') {
+        const suffix = window.location.search + window.location.hash;
+        history.replaceState(null, '', '/#/callback' + suffix);
+      }
+    </script>
   </head>
   <body class="bg-white dark:bg-gray-900">
     <noscript>

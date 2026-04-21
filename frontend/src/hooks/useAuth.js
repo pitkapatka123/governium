@@ -144,10 +144,12 @@ export function __isSessionValidForTests() {
 }
 
 function redirectUri() {
-  // `window.location.origin` avoids hardcoding the env. For the HashRouter
-  // we use, `/callback` is handled by the `Callback.jsx` component mounted
-  // at the `#/callback` hash route.
-  return `${window.location.origin}/#/callback`;
+  // OAuth 2.0 RFC 6749 §3.1.2 forbids fragments in redirect_uri, and
+  // AWS Cognito's callback_urls allowlist does not accept URIs with `#`.
+  // So we send `/callback` (no fragment) and the tiny bootstrap script
+  // in index.html converts `/callback?...` → `/#/callback?...` before
+  // React mounts, so HashRouter can still route to Callback.jsx.
+  return `${window.location.origin}/callback`;
 }
 
 function cognitoConfigured() {
