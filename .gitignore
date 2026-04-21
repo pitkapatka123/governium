@@ -15,6 +15,12 @@
 # Exception: .env.example is a committed template with placeholder values
 # (no secrets). It documents which VITE_* env vars the frontend reads.
 !frontend/.env.example
+# Exception: .env.production carries production VITE_* values that are ALREADY
+# compiled into the public bundle (API Gateway URL, Cognito public client ID —
+# no client secret exists for a Cognito Public client). Committing makes CI
+# builds and engineer rebuilds reproducible. See frontend/.env.production
+# header comment for the full confidentiality rationale.
+!frontend/.env.production
 *.pem
 *.key
 secrets/

@@ -24,6 +24,7 @@ import ChatArea from './components/ChatArea';
 import InputBar from './components/InputBar';
 import Footer from './components/Footer';
 import SkipToMainContent from './components/SkipToMainContent';
+import PrivateRoute from './components/PrivateRoute';
 import { useChat } from './hooks/useChat';
 
 // Lazy routes — these are not on the hot path for the chat experience.
@@ -130,12 +131,26 @@ export default function App() {
       <ChatProvider>
         <Suspense fallback={null}>
           <Routes>
-            <Route path="/" element={<ChatLayout />} />
+            <Route
+              path="/"
+              element={
+                <PrivateRoute>
+                  <ChatLayout />
+                </PrivateRoute>
+              }
+            />
             <Route path="/tos" element={<LegalPageShell><TermsOfService /></LegalPageShell>} />
             <Route path="/privacy" element={<LegalPageShell><PrivacyPolicy /></LegalPageShell>} />
             <Route path="/login" element={<LegalPageShell><Login /></LegalPageShell>} />
             <Route path="/callback" element={<LegalPageShell><Callback /></LegalPageShell>} />
-            <Route path="*" element={<ChatLayout />} />
+            <Route
+              path="*"
+              element={
+                <PrivateRoute>
+                  <ChatLayout />
+                </PrivateRoute>
+              }
+            />
           </Routes>
         </Suspense>
       </ChatProvider>

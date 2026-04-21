@@ -1,5 +1,5 @@
 /// <reference types="vitest" />
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 
 // Phase 4 hardening notes:
@@ -40,7 +40,15 @@ import react from '@vitejs/plugin-react';
 // is not set at build time (e.g. unconfigured preview build), we fall back
 // to the wildcard and emit a build-time warning so CI cannot silently ship
 // an over-broad CSP.
-function cspProdOnly(command) {
+//
+// The env object is passed in from the caller (loaded via Vite's `loadEnv`),
+// NOT read from `process.env`. `.env.production` is loaded by Vite for the
+// `import.meta.env` replacement pass, but it does NOT populate `process.env`.
+// Before this refactor the plugin read `process.env.VITE_COGNITO_DOMAIN` and
+// always saw `undefined` unless CI exported the var into the shell — so every
+// built `index.html` shipped the wildcard fallback even when `.env.production`
+// had the exact domain. Now the plugin reads the loaded env directly.
+function cspProdOnly(command, env) {
   return {
     name: 'csp-prod-only',
     transformIndexHtml: {
@@ -48,7 +56,8 @@ function cspProdOnly(command) {
       handler(html) {
         if (command !== 'build') return html;
 
-        const rawCognitoDomain = process.env.VITE_COGNITO_DOMAIN || '';
+        const rawCognitoDomain =
+          (env && env.VITE_COGNITO_DOMAIN) || process.env.VITE_COGNITO_DOMAIN || '';
         let cognitoSource;
         if (rawCognitoDomain) {
           cognitoSource = `https://${rawCognitoDomain}`;
@@ -57,8 +66,8 @@ function cspProdOnly(command) {
           // eslint-disable-next-line no-console
           console.warn(
             '[vite csp-prod-only] VITE_COGNITO_DOMAIN not set — falling back ' +
-              'to wildcard in CSP connect-src. Set VITE_COGNITO_DOMAIN in the ' +
-              'build environment to narrow the allowlist.'
+              'to wildcard in CSP connect-src. Set VITE_COGNITO_DOMAIN in ' +
+              '.env.production or the build environment to narrow the allowlist.'
           );
         }
 
@@ -66,7 +75,9 @@ function cspProdOnly(command) {
         // builds still work; infra-engineer passes VITE_API_BASE_URL or
         // similar into the per-env build.
         const apiSource =
-          process.env.VITE_API_BASE_URL || 'https://api-dev.governium.ai';
+          (env && env.VITE_API_BASE_URL) ||
+          process.env.VITE_API_BASE_URL ||
+          'https://api-dev.governium.ai';
 
         // IMPORTANT: do NOT include `frame-ancestors` or
         // `upgrade-insecure-requests` — they are ignored by browsers in
@@ -97,48 +108,60 @@ function cspProdOnly(command) {
   };
 }
 
-export default defineConfig(({ command }) => ({
-  plugins: [react(), cspProdOnly(command)],
-  base: './',
-  cacheDir: '/tmp/vite-governium',
-  build: {
-    sourcemap: false,
-    // Hash every asset so the CloudFront cache policy can be
-    // immutable+long TTL without risking stale clients.
-    rollupOptions: {
-      output: {
-        entryFileNames: 'assets/[name]-[hash].js',
-        chunkFileNames: 'assets/[name]-[hash].js',
-        assetFileNames: 'assets/[name]-[hash][extname]',
-        // P01: split vendor deps into long-cached chunks. The app entry
-        // chunk churns on every commit; these vendor chunks rarely do.
-        // Keep the groups small and aligned to actual bundle boundaries —
-        // we do NOT group everything under a single 'vendor' chunk because
-        // that would re-download Prism grammars every time React ships.
-        manualChunks: {
-          react: ['react', 'react-dom', 'react-router-dom'],
-          markdown: ['react-markdown', 'remark-gfm'],
-          syntax: ['react-syntax-highlighter'],
-          sanitize: ['dompurify'],
-          auth: ['jose'],
+export default defineConfig(({ command, mode }) => {
+  // `loadEnv` reads `.env`, `.env.local`, `.env.{mode}`, `.env.{mode}.local`
+  // in the root dir (here cwd). The third arg is a prefix filter; `''` means
+  // "load all keys, not just VITE_*". We pass the result into cspProdOnly so
+  // the CSP plugin sees `VITE_COGNITO_DOMAIN` / `VITE_API_BASE_URL` from the
+  // same `.env.production` file that Vite's `import.meta.env` replacement
+  // uses — they stay in sync by construction instead of by CI-shell
+  // convention. Prior to this, the plugin only read `process.env.*` which
+  // Vite does NOT populate from `.env.*` files, so every prod build shipped
+  // the wildcard-fallback CSP even when the env file had exact values.
+  const env = loadEnv(mode, process.cwd(), '');
+  return {
+    plugins: [react(), cspProdOnly(command, env)],
+    base: './',
+    cacheDir: '/tmp/vite-governium',
+    build: {
+      sourcemap: false,
+      // Hash every asset so the CloudFront cache policy can be
+      // immutable+long TTL without risking stale clients.
+      rollupOptions: {
+        output: {
+          entryFileNames: 'assets/[name]-[hash].js',
+          chunkFileNames: 'assets/[name]-[hash].js',
+          assetFileNames: 'assets/[name]-[hash][extname]',
+          // P01: split vendor deps into long-cached chunks. The app entry
+          // chunk churns on every commit; these vendor chunks rarely do.
+          // Keep the groups small and aligned to actual bundle boundaries —
+          // we do NOT group everything under a single 'vendor' chunk because
+          // that would re-download Prism grammars every time React ships.
+          manualChunks: {
+            react: ['react', 'react-dom', 'react-router-dom'],
+            markdown: ['react-markdown', 'remark-gfm'],
+            syntax: ['react-syntax-highlighter'],
+            sanitize: ['dompurify'],
+            auth: ['jose'],
+          },
         },
       },
     },
-  },
-  // Vitest configuration. `environment: 'jsdom'` gives the sanitize tests a
-  // real DOM (DOMPurify requires it) and the useAuth tests a window with
-  // `crypto.subtle` / `sessionStorage`. `env` seeds the Vite env vars that
-  // useAuth.js captures into module-level consts at load time — without
-  // these, the Cognito config is empty strings and tests fail.
-  test: {
-    environment: 'jsdom',
-    globals: false,
-    setupFiles: [],
-    env: {
-      VITE_COGNITO_USER_POOL_ID: 'eu-central-1_TESTPOOL',
-      VITE_COGNITO_CLIENT_ID: 'test-client-id',
-      VITE_COGNITO_DOMAIN: 'test.auth.eu-central-1.amazoncognito.com',
-      VITE_COGNITO_REGION: 'eu-central-1',
+    // Vitest configuration. `environment: 'jsdom'` gives the sanitize tests
+    // a real DOM (DOMPurify requires it) and the useAuth tests a window with
+    // `crypto.subtle` / `sessionStorage`. `env` seeds the Vite env vars that
+    // useAuth.js captures into module-level consts at load time — without
+    // these, the Cognito config is empty strings and tests fail.
+    test: {
+      environment: 'jsdom',
+      globals: false,
+      setupFiles: [],
+      env: {
+        VITE_COGNITO_USER_POOL_ID: 'eu-central-1_TESTPOOL',
+        VITE_COGNITO_CLIENT_ID: 'test-client-id',
+        VITE_COGNITO_DOMAIN: 'test.auth.eu-central-1.amazoncognito.com',
+        VITE_COGNITO_REGION: 'eu-central-1',
+      },
     },
-  },
-}));
+  };
+});
