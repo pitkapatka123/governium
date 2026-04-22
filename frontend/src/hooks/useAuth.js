@@ -284,7 +284,7 @@ export async function buildLoginUrl() {
   const params = new URLSearchParams({
     client_id: CLIENT_ID,
     response_type: 'code',
-    scope: 'openid email',
+    scope: 'openid email profile',
     redirect_uri: redirectUri(),
     state,
     nonce,
