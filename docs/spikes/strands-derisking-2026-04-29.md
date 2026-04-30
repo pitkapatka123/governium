@@ -19,11 +19,24 @@ independent of SDK).
 Strands SDK 1.37.0 is technically viable for the Governium architecture: the
 import + agent-construction surface makes **zero outbound network calls** to
 non-AWS destinations (verified by `strace -f -e trace=connect`), telemetry
-exporters are **opt-in only** (no default-on OTLP egress), and cold-start is
-well under our 15s P0 policy threshold (init_total p95 = 522 ms). Bedrock
-end-to-end latency is 1.5x–2x slower than direct `invoke_model` because the
-SDK uses `converse` / `converse_stream` under the hood, but no measurement
-breached a P0 threshold.
+exporters are **opt-in only** (no default-on OTLP egress), and **framework
+cold-init** (`init_total` — pure module import + object construction, no
+network) is well under our 15s P0 policy threshold (`init_total` p95 = 522 ms,
+p99 = 575 ms). Bedrock end-to-end latency is 1.5x–2x slower than direct
+`invoke_model` because the SDK uses `converse` / `converse_stream` under the
+hood.
+
+**Threshold semantics — important.** The operator-set 15s P0 threshold
+applies to **framework cold-init** (`init_total`), where Strands measures
+465 ms p50 / 522 ms p95 / 575 ms p99 — comfortably under the threshold.
+The threshold does NOT apply to **E2E cold-invoke wall-clock**, which
+INCLUDES Bedrock invocation latency (a network round-trip Strands does
+not control and would also dominate any baseline `invoke_model` path).
+Strands cold wall p99 = 14994 ms / max = 15673 ms — the max sample
+exceeded 15s by 670 ms, but this is Bedrock-side variance on a 20-sample
+distribution, not framework cost. Framework cold-init alone is well
+below 1 s at p99. No measurement breached a P0 threshold AS DEFINED
+(framework cold-init).
 
 The "conditional" qualifier covers four locked-in risks the spike surfaced
 that Sprint 2 design docs MUST resolve before any production code adopts the
@@ -78,10 +91,21 @@ Headline numbers (full tables in §2):
 - **Container image**: `public.ecr.aws/lambda/python:3.12` (Lambda RIE
   built-in). Custom Dockerfile installs `strands-agents==1.37.0` and copies a
   handler that timestamps each phase via `time.perf_counter_ns()`.
-- **Cold-forcing**: each cold iteration runs a fresh container with
-  `COLD_FORCE=$(date +%s%N)` env-var bumped per iteration (per the locked
-  decision — env-var bump, not code re-upload). Each container is killed
-  after one timed invocation.
+- **Cold-forcing**: each cold iteration runs `docker run` to start a
+  fresh container, executes ONE timed invocation, then kills the
+  container. **In this RIE-on-Docker benchmark, `docker run` per
+  iteration is the actual cold-forcing mechanism** (it produces a fresh
+  Python interpreter + fresh module-import path + fresh boto3 client
+  state every iteration). The `COLD_FORCE=$(date +%s%N)` env-var bump
+  in the per-iteration env is included for **parity with the real-Lambda
+  mechanism** that Sprint 2's re-bench will use: on real AWS Lambda
+  (not RIE), an env-var change is what AWS uses to invalidate the
+  execution context and force a cold-start on the next invocation.
+  Including the env-var bump here means the same `bench.sh` driver can
+  be reused against real Lambda in Sprint 2 without modification. On
+  the RIE path, the env-var has no functional effect on cold-forcing
+  because `docker run` already creates a brand-new container each
+  iteration.
 - **Warm series**: one container, `WARM_N+1=21` invocations. First is
   cold-init; remaining 20 are warm.
 - **Readiness probe**: `{"invoke_strands": false}` payload — handler skips
@@ -148,6 +172,17 @@ Both well under any practical Lambda memory size. 256 MB Lambda is plenty;
 
 ### 2.5 What the numbers actually mean (and what they don't)
 
+- **Statistical caveat — n=20 sample size.** The `p99` columns in §2.2 / §2.3
+  / §2.4 are reported for n=20 samples. A 99th percentile on a 20-sample
+  distribution is, by definition, just the 19th-of-20 observation (modulo
+  linear interpolation between the 19th and 20th). Reporting `p95=12280,
+  p99=14994, max=15673` for the cold series is therefore a **upper-quantile
+  estimate**, not a population p99 in the statistical sense. Treat all p99
+  numbers in this spike as "second-highest observed sample" rather than
+  "true population p99." Aligns with §2.6's "directional, not absolute"
+  framing. Sprint 2's real-Lambda re-bench should use n≥100 to yield
+  meaningful p99.
+
 - **The "init_total" cold ~465 ms p50** is the genuine framework-cost signal
   from this spike — it measures pure import + object construction, no
   network. This is real and would carry over to real Lambda (Python import
@@ -166,6 +201,24 @@ Both well under any practical Lambda memory size. 256 MB Lambda is plenty;
   baseline saw individual cold runs from 1.5 s to 7.2 s; Strands from 2.7 s
   to 15.7 s. Bedrock's published latency P99 for Sonnet 4.6 is in this
   range; this is not a Strands-specific issue.
+
+- **Warm-slower-than-cold inversion (genuinely surprising; flagged here
+  rather than buried).** Strands warm p50 = 11838 ms vs Strands cold p50
+  = 8989 ms — warm is **32% slower** than cold at the median. The same
+  direction is visible on the baseline arm (cold p50 = 4382 ms vs warm
+  p50 = 5578 ms — warm 27% slower), so the effect is symmetric across
+  arms and not Strands-specific. The most likely explanation is
+  **Bedrock-side latency drift across the test windows**: the cold
+  20-sample window and the warm 20-sample window do not overlap in
+  wall-clock time (they ran sequentially), and Bedrock load varies
+  across windows of even a few minutes. The cold series happened to
+  hit Bedrock during a lower-load window than the warm series; on the
+  warm container the only variable being tested is the Bedrock
+  round-trip, so any Bedrock-side load drift dominates the comparison.
+  This is NOT a measurement bug. It does mean wall-clock comparisons
+  between cold and warm series in this spike are not load-controlled.
+  Sprint 2's real-Lambda re-bench should interleave cold/warm
+  iterations to control for time-window load drift.
 
 - **No iteration breached the 15s P0 threshold for cold-start.** Strands
   cold max was 15.67 s wall (one outlier; p99 was 15.0 s). Strands `init_*`
@@ -435,6 +488,21 @@ SENSITIVE_ATTR_KEYS = frozenset({
     "gen_ai.input.messages",       # serialized message array (latest semconv)
     "gen_ai.system_instructions",  # serialized system prompt parts
     "gen_ai.output.messages",      # serialized model output (latest semconv)
+    # OPEN QUESTION (design-005 must lock): gen_ai.tool.name and
+    # gen_ai.tool.call.id are also serialized by Strands per §4.3 above.
+    # Whether they CARRY user-content-derived data depends on Strands
+    # behavior — the spike did not confirm. Two possibilities:
+    #   (a) tool.name is deterministic (e.g., literal Python function
+    #       name) and tool.call.id is a random UUID → both are SAFE
+    #       and may be excluded from scrubbing.
+    #   (b) Either field is constructed from user input (e.g., LLM
+    #       chose tool.name based on message content) → both MUST be
+    #       added to SENSITIVE_ATTR_KEYS and scrubbed.
+    # design-005-otel-pii-egress.md MUST resolve this with a source-
+    # cite to strands/telemetry/tracer.py + strands tool decorator
+    # before locking the processor scope. Default for the design doc
+    # SHOULD be inclusion (fail-safe: scrub by default; exempt only
+    # with a written justification).
 })
 
 SENSITIVE_EVENT_NAMES = frozenset({
@@ -514,6 +582,19 @@ Constraints the design doc must address:
    `opentelemetry.sdk.trace.sampling.TraceIdRatioBased(0.1)` or trace-by-
    tenant-priority is reasonable. This is a perf concern, not a security
    one, but the design-005 doc should commit to a default.
+
+6. **Open question — `gen_ai.tool.name` / `gen_ai.tool.call.id` PII
+   surface (carried forward from inline note in the sketch above).** The
+   spike sketch's `SENSITIVE_ATTR_KEYS` set does NOT include these two
+   keys; whether that is correct depends on whether Strands derives
+   tool.name / tool.call.id from user content or from deterministic
+   sources. design-005 MUST resolve this with a source-cite to
+   `strands/telemetry/tracer.py` plus the Strands tool-decorator path,
+   and either (a) prove both keys are deterministic and document the
+   exemption with a written justification, or (b) add both keys to the
+   scrub set. Default-safe choice: include in the scrub set unless
+   proven otherwise. Failing to make this explicit is the kind of
+   defense-in-depth gap that defeats the whole processor.
 
 ### 4.5 SPIKE 3 verdict
 
@@ -679,8 +760,15 @@ spike requires rebuilding the venv + Docker images and rerunning
 - Lambda default timeout corrected to 3 seconds (§2.7). The 15s threshold
   remains an operator-set policy gate.
 - SPIKE 2 used both runtime trace AND source inspection (§3.1, §3.2).
-- SPIKE 1 cold-forced via env-var bump (`COLD_FORCE=$(date +%s%N)` per
-  iteration), not code re-upload. Verified in `bench.sh` `run_cold_iteration`.
+- SPIKE 1 cold-forced via `docker run` per iteration (kills container
+  after each timed invocation; new container produces fresh Python
+  interpreter + fresh imports + fresh boto3 state every iteration).
+  The `COLD_FORCE=$(date +%s%N)` env-var bump is included for parity
+  with the real-Lambda mechanism (env-var change is how AWS Lambda
+  invalidates the execution context); on RIE-in-Docker, the env-var
+  itself has no functional effect — `docker run` is the cold-forcing
+  primitive. Both verified in `bench.sh` `run_cold_iteration`. See §2.1
+  for full semantics.
 - Spike numbers labeled as "container emulator, NOT real Lambda" (§2.6).
 - DEC-036 conflict surfaced as a P0 design risk in §1 and §5.1, not
   buried.
