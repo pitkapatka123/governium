@@ -66,8 +66,8 @@ The current `llm_client.invoke()` has an implicit `else` branch (the `if/else` f
 DEC-038's "phone-flippable from the Lambda console" property requires that the killswitch be a single environment variable. This design preserves that:
 
 - Lambda console → Configuration → Environment variables → `LLM_PROVIDER=anthropic` → Save → next cold-start picks up the new value.
-- The `governium-{env}/anthropic-api-key` Secrets Manager secret stays provisioned (DEC-038 "DO NOT CHANGE" — and `lifecycle { prevent_destroy = true }` per the DEC-032 supersession note).
-- The `anthropic` package stays in `requirements.txt`. (Strands' `AnthropicModel` depends on it transitively; this is the same dependency posture as today.)
+- The `governium-{env}/anthropic-api-key` Secrets Manager secret stays provisioned (DEC-038 "DO NOT CHANGE" — and `lifecycle { prevent_destroy = true }` per DEC-038 architecture lockup, with per-secret KMS CMK per DEC-057). [Pass-2 P3 update: F08 — citation now points to load-bearing DECs DEC-038 + DEC-057, not the unrelated DEC-032 supersession note.]
+- The `anthropic` package stays in `requirements.txt` as a **direct pin** (Pass-2 clarification — S09 P3). Strands' `AnthropicModel` depends on `anthropic` transitively, but we keep it as a DIRECT pin in our `requirements.txt` so that (a) version control over the dormant-path SDK is explicit at the Governium layer, not delegated to whatever Strands' transitive constraint resolves to, and (b) a CVE in `anthropic` triggers a Snyk alert against our direct dependency surface (faster signal than waiting for Strands to publish a new release with the bumped transitive). The lock file (design-004 Sub-decision B) captures both the direct pin and Strands' transitive constraint; pip's resolver checks they are compatible at install time.
 
 **No silent flips.** No on-error fallback (DEC-020, DEC-038 "rejected alternatives — On-error automatic fallback"). No provider mixing within a conversation. The killswitch is an explicit admin action, full stop.
 
@@ -153,6 +153,43 @@ Why rejected: DEC-038 "DO NOT CHANGE." The dormant fallback is the load-bearing 
 3. **`AnthropicModel` path's smoke-test plan.** The current dormant Anthropic SDK fallback has not been smoke-tested since the original Bedrock migration. Sprint 2 must include a deliberate `LLM_PROVIDER=anthropic` smoke in dev environment. Specifics: design-006 §"Killswitch smoke."
 
 4. **Strands `Model` interface stability across SDK versions.** v1.37.0 is the current pin (caveat 3, design-004). If a future SDK upgrade changes the `Model` ABC signature, the factory needs an update. The CVE response process (design-004) is the primary monitor; integration tests on the killswitch path are the backstop.
+
+## Test plan
+
+> Per `.claude/rules/orchestration.md` §"Design-doc carve-out from trivial-skip" expectations.
+
+### 1. Unit test category
+
+- **`tests/test_strands_factory.py`** (NEW, M1 commit) — exercises factory branching across `LLM_PROVIDER` values:
+  - `LLM_PROVIDER=bedrock` → returns `BedrockModel` instance with `model_id == config.MAIN_MODEL` and `region_name == "eu-central-1"` (literal).
+  - `LLM_PROVIDER=anthropic` → returns `AnthropicModel` instance with `model == config.MAIN_MODEL_ANTHROPIC` and `api_key` resolved from `config.get_api_key()` (mock the Secrets Manager fetch).
+  - `LLM_PROVIDER=` (empty) → raises `ValueError` (sub-decision B fail-closed posture upgrade).
+  - `LLM_PROVIDER=banana` (or any unrecognized non-empty value) → raises `ValueError`.
+  - Lower bound: ≥ 6 tests (per design-006 sub-decision F table).
+- **`tests/test_resolve_main_model.py`** (existing, may need updates) — `resolve_main_model()` returns `config.MAIN_MODEL` under bedrock mode and `config.MAIN_MODEL_ANTHROPIC` under anthropic mode. Sub-decision D invariant.
+
+### 2. Integration test category
+
+- **`tests/test_killswitch_smoke.py`** (NEW per design-006 sub-decision H.1) — mock-based integration: flip `LLM_PROVIDER` via `monkeypatch.setenv`; reload `contract_agent.config`; invoke `handle_message`; assert response carries Art.50 stamp with the Anthropic model ID, audit record's `model_id` field reflects Anthropic model ID, HMAC field non-empty under DEC-035 `v1`, no Bedrock client constructed (mock side-effect).
+- **Live-credential smoke (sub-decision H.2 in design-006, NOT part of this design's test surface)** — operator-driven Sprint 2 W2 deliverable; out-of-scope for design-001's CI test suite.
+
+### 3. Regression test (catches drift / future weakening)
+
+- **Fail-closed posture lock-in:** `tests/test_strands_factory.py` includes a parameterized test over a list of unrecognized provider strings (`""`, `"banana"`, `"BEDROCK"` (case mismatch), `"openai"`, `None`-ish if applicable) — each MUST raise `ValueError`. Locks the upgrade against a future regression that re-introduces an implicit-Anthropic-fallback else branch.
+- **DEC-038 secret persistence:** an infra-side regression test (cicd-engineer territory) asserts `governium-{env}/anthropic-api-key` Secrets Manager secret has `lifecycle.prevent_destroy = true` and is NOT removed by `terraform plan` on any branch. Cross-territory dependency; flagged here for traceability.
+- **`anthropic` package direct-pin lock-in:** `scripts/check-strands-pin.sh` (or a sibling script) extends to assert `anthropic==X.Y.Z` is present as a direct pin in `requirements.txt`. Locks the S09 P3 clarification.
+
+### 4. Negative test (failure mode)
+
+- `LLM_PROVIDER=banana` raises (per unit test category above).
+- Mid-conversation provider swap is not supported (alternative-considered) — no test exists because the SDK does not expose the affordance; the absence of a swap-mid-conversation API is the lock.
+- Implicit-fallback-on-Bedrock-error is not implemented — no test exists; the absence of an exception-handler-that-rebuilds-as-Anthropic in the migrated code path is the lock.
+
+### 5. Phase-boundary game-day assertion
+
+- Sprint 2 close: the killswitch-active live smoke (design-006 sub-decision H.2) MUST have been executed against the dev environment with operator GO recorded in the session note. A NO-GO is a phase-boundary blocker.
+- The factory's fail-closed posture upgrade (sub-decision B) MUST be reflected in the audit-record verifier tests passing under all four `LLM_PROVIDER` value classes (bedrock / anthropic / unrecognized / empty).
+- The DEC-038 "phone-flippable" property MUST be operator-verifiable: a documented runbook entry (`docs/RUNBOOK.md` or its successor) describes the Lambda-console flip procedure verbatim.
 
 ## References
 

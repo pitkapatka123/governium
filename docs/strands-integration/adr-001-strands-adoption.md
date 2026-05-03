@@ -154,6 +154,44 @@ Why rejected: operator pushback per S18 WU-17 deliberation. Pre-beta with zero c
 
 5. **Test impact.** The current pytest baseline is 757 tests (per `state/STATUS_UPDATE.md` last update). The migration will rewrite some test fixtures (Strands `Agent` is a different mock target than the current `llm_client.invoke()` patch sites). Estimating the impact requires reading every test that mocks `llm_client.invoke` or asserts against tool-dispatch shape. Detailed accounting: `design-006` §"Test impact."
 
+## Test plan
+
+> Per `.claude/rules/orchestration.md` §"Design-doc carve-out from trivial-skip" expectations. ADR-001 is the architectural lock; concrete test invariants live in the sibling design docs (`design-001` through `design-006`). This section enumerates the lock-in tests for ADR-001's DEC-036 amendment and its three caveats.
+
+### 1. Unit test category
+
+- The DEC-036 amendment is verified at code-level by `tests/test_strands_factory.py` (design-001) — the factory constructs `BedrockModel` (which calls `converse_stream` per the SDK) instead of the legacy `boto3.client("bedrock-runtime").invoke_model(...)` path. The wire-format-parity invariant moves from "we build identical request bodies" (legacy DEC-036) to "each `Model` subclass owns its own wire format" (amended).
+- Caveat 1 (region pinning) → `tests/test_strands_region_pinning.py` (design-002).
+- Caveat 2 (PII span scrubbing) → `tests/test_pii_scrubbing_span_processor.py` (design-003).
+- Caveat 3 (version-pin discipline) → `scripts/check-strands-pin.sh` (design-004 sub-decision F) + `tests/test_strands_pin_format.py` (NEW; asserts `requirements.txt` has exactly one line matching `^strands-agents==[0-9]+\.[0-9]+\.[0-9]+$`).
+
+### 2. Integration test category
+
+- M5 end-to-end integration test (`tests/test_strands_agent_integration.py` per design-006) is the load-bearing integration confidence for the amendment as a whole — it exercises the migrated `agent.py` against the new SDK surface end-to-end.
+- The Strands de-risking spike's no-phone-home script (`scripts/strands-no-phone-home-check.sh` per design-004 sub-decision E) re-runs at every Strands version bump as a regression smoke.
+
+### 3. Regression test (catches drift / future weakening)
+
+- The DEC-031 + DEC-056 brand regression wall scans every file under `claude_architect_lab/` for banned tokens. The migration's new modules (`contract_agent/telemetry/`, `contract_agent/tools/strands_adapters.py`) and the new design-doc directory (`claude_architect_lab/docs/strands-integration/`) are scanned automatically; no allowlist additions.
+- Pin-format CI gate (`scripts/check-strands-pin.sh`, design-004 sub-decision F) blocks any future PR that floats the Strands pin.
+- The audit-record HMAC scope (DEC-034 / DEC-035) is unchanged by the amendment; verifier tests against pre-migration audit records continue to pass after the amendment lands.
+
+### 4. Negative test (failure mode)
+
+- `LLM_PROVIDER=banana` raises `ValueError` at factory construction (design-001 sub-decision B; tested in `tests/test_strands_factory.py`).
+- A `BedrockModel` constructed without `region_name="eu-central-1"` is rejected by `tests/test_strands_region_pinning.py` (caveat 1 enforcement).
+- A telemetry boot path that registers an exporter BEFORE the PII scrubber fails `tests/test_pii_scrubbing_span_processor.py::test_registration_order_regression` (caveat 2 enforcement).
+- A `requirements.txt` with `strands-agents>=1.37.0` (or any non-exact-equality form) fails `scripts/check-strands-pin.sh` (caveat 3 enforcement).
+
+### 5. Phase-boundary game-day assertion
+
+At Sprint 2 close, the full 4-lens audit fires on the M1–M6 commit range. The assertions:
+
+- **Correctness:** the DEC-036 amendment text in `state/DECISIONS_APPEND.md` (operator-authored at next claude.ai web round-trip) accurately reflects the implementation. The whitepaper §3 ADR #15 update similarly reflects.
+- **Security:** the three caveats are implemented and verified by their respective test files. The killswitch flip has been live-tested (design-006 sub-decision H.2 smoke).
+- **Performance:** real-Lambda cold-init re-bench (design-006 sub-decision E) confirms the ~290 ms framework delta is stable.
+- **Test quality:** the lower-bound test counts in design-006 sub-decision F are met.
+
 ## References
 
 - **DEC-019** (`regulatory_sources/Governium_WhitePaper_v1_6.md` §3): zero brand/training-knowledge keyword block. Preserved.

@@ -88,7 +88,7 @@ The CI pipeline does NOT include automated dependency-bump tooling (Dependabot, 
 
 If a future operator decides auto-bump is worth the operational tax, the auto-bump tool's PRs MUST gate on (a) Snyk pass, (b) full pytest pass, (c) a re-run of the spike's no-phone-home check (extracted into `scripts/strands-no-phone-home-check.sh` or equivalent). Without those gates, auto-bump is not safe.
 
-### Sub-decision F — Quarterly forced review (lazy-default backstop)
+### Sub-decision F — Quarterly forced review (lazy-default backstop) + CI pin-enforcement
 
 To prevent "we never bump until a CVE forces us to" drift, the operator commits to a quarterly review of the pinned Strands version. Each quarter (calendar Q1/Q2/Q3/Q4):
 
@@ -97,6 +97,48 @@ To prevent "we never bump until a CVE forces us to" drift, the operator commits 
 3. Decide: bump or stay? Document the decision in `cve-changelog.md` with rationale.
 
 This is a lazy-default backstop. It catches the "the pin is fine until it isn't" failure mode where a long-deferred upgrade accumulates a multi-version delta that becomes painful to apply.
+
+**Pin-format enforcement (Pass-2 addition, post-Pass-1 audit T04 P1) — `scripts/check-strands-pin.sh`:**
+
+A new script `scripts/check-strands-pin.sh` (created at M1 commit time alongside the `strands-agents` line addition to `requirements.txt`) enforces the exact-equality pin format. The script:
+
+```
+#!/usr/bin/env bash
+# scripts/check-strands-pin.sh — fail if strands-agents pin is anything other than ==X.Y.Z
+set -euo pipefail
+LINE=$(grep '^strands-agents' claude_architect_lab/requirements.txt || true)
+if [[ -z "$LINE" ]]; then
+    echo "ERROR: strands-agents not found in requirements.txt" >&2
+    exit 1
+fi
+if [[ ! "$LINE" =~ ^strands-agents==[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "ERROR: strands-agents pin format violation. Expected '==X.Y.Z'; got '$LINE'" >&2
+    echo "DEC-029 + design-004 require exact-equality pin. No '~=', no '>=', no comma-extras." >&2
+    exit 1
+fi
+echo "OK: strands-agents pinned at $LINE"
+```
+
+The script integrates into the build via TWO surfaces:
+
+1. **Pre-commit hook** (`.pre-commit-config.yaml`, cicd-engineer territory at first-migration time) runs the script on every commit that touches `claude_architect_lab/requirements.txt`.
+2. **CI step in `.github/workflows/pr.yml`** (cicd-engineer territory at first-migration time) runs the script as a build-failing step on every PR.
+
+**Hash-based reproducibility (Pass-2 addition, post-Pass-1 audit T04 P1) — `pip install --require-hashes`:**
+
+The Dockerfile's `pip install` step uses `pip install --require-hashes -r requirements-lock.txt` to enforce that every transitive dependency installed at build time matches a hash recorded in the lock file. This closes the supply-chain attack class where a malicious mirror serves a tampered package whose hash differs from the published-at-pin-time hash. The lock file is generated with hashes via `pip-compile --generate-hashes`.
+
+**KEV-listed CVE override clause (Pass-2 addition, post-Pass-1 audit S06 P2) — Sub-decision D extension:**
+
+Sub-decision D's CVSS-driven response cadence (HIGH/CRITICAL → emergency bump; MEDIUM/LOW → next sprint) is overridden when ANY of the following independent conditions fire, in which case the response IMMEDIATELY escalates to HIGH/CRITICAL emergency bump regardless of the CVSS base score:
+
+1. **CISA KEV (Known Exploited Vulnerabilities) catalog listing.** If the CVE appears in https://www.cisa.gov/known-exploited-vulnerabilities-catalog, treat as HIGH/CRITICAL. Active exploitation is the load-bearing signal, not the CVSS score (which can lag exploitation evidence by days or weeks).
+2. **Active-exploitation note in the upstream advisory.** GitHub security advisories sometimes include free-text notes like "We are aware of in-the-wild exploitation." If present, treat as HIGH/CRITICAL.
+3. **Snyk CRITICAL classification overriding CVSS.** Snyk's risk-scoring may classify a CVE as CRITICAL even when the CVSS base score is MEDIUM, based on Snyk's own threat-intelligence overlay. If Snyk says CRITICAL, treat as CRITICAL.
+
+The CVE-changelog entry records which override fired. The override path goes through the same emergency-bump mechanics as a CVSS-HIGH/CRITICAL response (sub-decision D step 3) — operator-driven, dedicated commit, full Pass-2-lens-set audit on the bump commit.
+
+This override exists because the CVSS scoring methodology is known to produce HIGH-impact-LOW-score outliers (e.g., a "low complexity, no privileges, network attack vector" with HIGH impact may score MEDIUM if availability is the only impact pillar exercised — yet KEV-listing means it is being actively exploited). For an SDK on the agent loop's critical path, treating active exploitation as the primary signal is the safer posture.
 
 ## Consequences
 
@@ -160,6 +202,42 @@ Why rejected: bypasses PyPI's package signing + AWS Lambda image-build cache. Th
 4. **`mcp` default-dep treatment.** The spike noted `mcp` is transitively imported but inactive on the Bedrock path. If a `mcp` CVE fires, our response under sub-decision D step 2 is "exploitability is zero in our deployment, monitor for upstream patch." This is correct AS LONG AS we do not start using MCP-protocol tools in the future. If we do, the assessment changes. Documented.
 
 5. **`strands-agents-tools` package.** This is independently versioned from the SDK. We may not use it (the agent loop's tools are our own). If we do not import from `strands_agents_tools`, the dependency can be omitted from `requirements.txt` entirely. Tracked for design-006: confirm at implementation time whether the migrated `agent.py` imports anything from `strands_agents_tools`.
+
+## Test plan
+
+> Per `.claude/rules/orchestration.md` §"Design-doc carve-out from trivial-skip" expectations.
+
+### 1. Unit test category
+
+- **`tests/test_strands_pin_format.py`** (NEW, M1 commit) — read `claude_architect_lab/requirements.txt`; assert exactly one line matches the regex `^strands-agents==[0-9]+\.[0-9]+\.[0-9]+$`. Assert exactly one line matches `^strands-agents-tools==[0-9]+\.[0-9]+\.[0-9]+$` (or, if `strands_agents_tools` is unused per design-006, assert the line is ABSENT). Run via pytest; same regex used by `scripts/check-strands-pin.sh`. Lower bound: ≥ 3 tests (strands-agents pin-format, strands-agents-tools pin-format-or-absence, anthropic direct-pin per design-001 S09 P3 reciprocal).
+- **`tests/test_anthropic_direct_pin.py`** (NEW, M1 commit) — read `claude_architect_lab/requirements.txt`; assert exactly one line matches `^anthropic==[0-9]+\.[0-9]+\.[0-9]+$`. Locks the design-001 sub-decision C clarification (anthropic stays as direct pin alongside transitive).
+
+### 2. Integration test category
+
+- **`scripts/check-strands-pin.sh`** integrates as a CI step in `.github/workflows/pr.yml` (cicd-engineer territory). Every PR runs the script as a build-failing step. A PR with `strands-agents>=1.37.0` (or any non-exact-equality form) fails CI before merge.
+- **`scripts/strands-no-phone-home-check.sh`** (extracted from the spike's bench script) re-runs at every Strands version-bump PR. Asserts the SDK does not initiate any non-AWS `connect()` syscall during `Agent` construction.
+- **Lock-file integrity:** the Dockerfile's `pip install --require-hashes -r requirements-lock.txt` step fails the container build if any package's installed hash differs from the lock-file-recorded hash. This catches supply-chain tampering at build time.
+
+### 3. Regression test (catches drift / future weakening)
+
+- **Pin-format regression:** the CI gate (`scripts/check-strands-pin.sh`) blocks any future PR that floats the pin. Documented forward-compat against "operator decides to use ~= for convenience."
+- **Anthropic direct-pin regression:** `tests/test_anthropic_direct_pin.py` blocks accidental removal of the `anthropic==` line from `requirements.txt`. The package would still install transitively via Strands, but the direct pin's CVE-channel value would be lost.
+- **Quarterly review evidence trail:** `cve-changelog.md` (NEW; created at first CVE response) records every CVE response. A reviewer can audit the changelog and confirm the operator has executed the quarterly review cadence (or surface the lapse if not).
+- **KEV override lock-in:** the CVE-changelog entries explicitly note when the KEV / active-exploitation override fired (sub-decision F). A reviewer can confirm the override has been correctly applied to past CVEs.
+
+### 4. Negative test (failure mode)
+
+- A `requirements.txt` modified to `strands-agents>=1.37.0` fails `tests/test_strands_pin_format.py` and `scripts/check-strands-pin.sh` simultaneously. Locks the format under both pytest and CI gate.
+- A `requirements-lock.txt` regenerated with stale hashes (an `anthropic` hash that does not match the published-at-pin-time hash) fails the Dockerfile's `pip install --require-hashes` step.
+- A future PR that pins `strands-agents` to a version released AFTER the documented pin without re-running the no-phone-home script triggers a CI step from `scripts/strands-no-phone-home-check.sh` (when the script integrates as a CI step on Strands version-bump PRs).
+
+### 5. Phase-boundary game-day assertion
+
+- Sprint 2 close: the lock file (`requirements-lock.txt`) is committed and reflects the actual transitive set installed in dev. Hash-based reproducibility verified (`pip install --require-hashes` succeeds).
+- The CI pin-format gate has fired on at least one PR during Sprint 2 (test-driven validation that the gate is not silently bypassed).
+- The operator confirms GitHub security advisory subscription on `strands-agents/sdk-python` is active (sub-decision C step 1–2 verified).
+- Quarterly review checkpoint: the operator confirms a calendar reminder for Q1/Q2/Q3/Q4 reviews; the lazy-default backstop is operationalized.
+- KEV override clause has been onboarded into the operator's runbook (`docs/RUNBOOK.md` or its successor).
 
 ## References
 

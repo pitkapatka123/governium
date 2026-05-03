@@ -61,7 +61,7 @@ Tests that need a different region (none currently anticipated, but if a future 
 
 The literal-string pinning leaves no room for a "wrong region" misconfiguration AT THE BEDROCKMODEL CONSTRUCTION SITE. However, a deeper misconfiguration class still exists: a Lambda deployed to a non-eu region (a hypothetical mistake) would be `boto3`-aware of `eu-central-1` (the literal string) but would invoke cross-region — i.e., the `eu-central-1` Bedrock endpoint from a non-eu Lambda execution environment. This is technically allowed by AWS (cross-region API calls are routine) but it routes the request through cross-region networking that may not pass the same Schrems II analysis.
 
-**Mitigation (orthogonal — infra-engineer territory):** the Lambda deployment is locked to `eu-central-1` per ADR #15 and `state/INFRA_STATE.md`. The Terraform `aws_lambda_function` resources in `infrastructure/governium-infra/modules/lambda/` are deployed in the `eu-central-1` provider context. A test against this would be: `aws lambda get-function --function-name governium-{env}-query-handler --region eu-central-1` returns success; the same call with `--region us-east-1` returns 404. This is infra-engineer territory; this design doc only flags the dependency.
+**Mitigation (orthogonal — infra-engineer territory; Pass-2 P3 F07 — explicit Terraform reference):** the Lambda deployment is locked to `eu-central-1` per ADR #15 and `state/INFRA_STATE.md`. The Terraform `aws_lambda_function` resources in `infrastructure/governium-infra/modules/lambda/main.tf` (the `aws_lambda_function` resource block) are deployed under the `eu-central-1` provider context configured at `infrastructure/governium-infra/environments/dev/providers.tf` (or its production equivalent in `environments/prod/`). The provider-region pinning is what guarantees that `terraform apply` cannot accidentally deploy the Lambda to a non-EU region — Terraform fails the apply if the region in the resource arguments diverges from the provider's region. A test against this would be: `aws lambda get-function --function-name governium-{env}-query-handler --region eu-central-1` returns success; the same call with `--region us-east-1` returns 404. This is infra-engineer territory; this design doc only flags the dependency.
 
 **Mitigation (in-scope — backend test):** a unit test in `tests/test_strands_region_pinning.py` (NEW; specified by design-006) constructs the factory and asserts:
 - `Agent.model.region_name == "eu-central-1"` (or whatever attribute the SDK exposes for the bound region — verify against v1.37.0 source)
@@ -80,6 +80,12 @@ Same pinning rule applies: every `BedrockModel(model_id=config.CLASSIFIER_MODEL,
 The `AnthropicModel(api_key=..., model=...)` constructor does not take a region_name (Anthropic API is a single global endpoint). DEC-037 EU residency does NOT apply to the Anthropic dormant path — that path is the killswitch fallback under DEC-038, and a regional incident IS the trigger for using it. If a tenant flips to `LLM_PROVIDER=anthropic` due to a Bedrock incident, the Anthropic call routes to Anthropic's global endpoint (US-hosted under their default architecture). This is a known degradation of the data-residency posture during a killswitch-active incident, NOT a regression of DEC-037 (which only covers the Bedrock path). The Art.50 disclosure stamp (per DEC-039) reflects the Anthropic model ID under killswitch-active mode, providing tenant-visible evidence that the routing has changed.
 
 (If a tenant has SCC-incompatible data residency requirements that prohibit even a transient Anthropic fallback, that tenant must NOT have the killswitch flipped. This is operator-territory mitigation, not a code-level constraint.)
+
+**Pass-2 candidate-DEC pointer (post-Pass-1 audit S08 P3):** at Beta-pilot-live phase transition, an SCC-aware per-tenant killswitch routing decision becomes load-bearing. Today the killswitch is a global Lambda-environment-variable flip — every tenant on the Lambda is routed to whichever provider is selected. A SCC-incompatible tenant that loaded onto a Lambda in killswitch-active mode would trigger an Art.44–46 violation. The candidate decision (filed at next claude.ai web round-trip; flagged here so the gap is on-record):
+
+> **DEC-XXX candidate (SCC-aware tenant routing under killswitch-active mode):** when `LLM_PROVIDER=anthropic` is flipped, the Lambda must consult per-tenant SCC-compatibility flags (stored in DynamoDB tenant-config table) before processing the request. SCC-incompatible tenants either (a) receive a service-unavailable response with operator-defined messaging, OR (b) are routed to a separate eu-central-1-only Lambda that lacks the killswitch flip. The choice between (a) and (b) is operator-judged at DEC-filing time.
+
+This candidate-DEC's filing is gated on Beta-pilot-live phase transition + the first SCC-incompatible tenant being onboarded. Not load-bearing for pre-beta exploration with synthetic tenants.
 
 ## Consequences
 
@@ -132,6 +138,39 @@ Why rejected: overengineered. The literal-string pin + grep regression test deli
 2. **Sonnet calls — single `BedrockModel` or two?** Design-006 deliberates whether the migrated path constructs one `BedrockModel(model_id=MAIN_MODEL, ...)` for Opus calls and a second `BedrockModel(model_id=CLASSIFIER_MODEL, ...)` for Sonnet calls, OR whether a single `Model` instance can switch model IDs per-call. Strands `Agent(model=...)` is bound to one model; multi-model patterns may require separate `Agent` instances or a different SDK affordance. Tracked in design-006.
 
 3. **DEC-064 input-size guard interaction.** The Opus input-size guard (DEC-064) runs before `Agent.invoke(...)`. The migrated code path enters `Agent` only after the guard passes. This is unchanged by the region-pinning concern but flagged because design-006 may rearrange the call order. Cross-reference: design-006 §"Pre-invoke guards."
+
+## Test plan
+
+> Per `.claude/rules/orchestration.md` §"Design-doc carve-out from trivial-skip" expectations.
+
+### 1. Unit test category
+
+- **`tests/test_strands_region_pinning.py`** (NEW, M1 commit) — lower bound ≥ 4 tests:
+  - **Construction-site grep regression:** `grep -rn 'BedrockModel(' contract_agent/` returns N matches. Walk every match, parse each `BedrockModel(...)` invocation, assert `region_name="eu-central-1"` (literal-string substring) is present in the kwargs of every match.
+  - **Bound-region attribute readback (Pass-2 P3 T08 — runtime-attribute layer):** construct the factory under `LLM_PROVIDER=bedrock`; capture the bound `Agent.model` instance; assert the SDK-exposed region attribute (e.g., `Agent.model.config.region_name` or `Agent.model._region_name` — verify the actual attribute name against Strands v1.37.0 source at M1 implementation time). This catches the failure mode "the construction-site grep passes but Strands' constructor silently rewrites the region kwarg" — independent runtime assertion against the construction-time grep.
+  - **Negative: explicit non-eu region rejected:** monkey-patch the factory to construct `BedrockModel(model_id=..., region_name="us-east-1")`; assert the construction-site grep test fails (locks the test against itself).
+  - **Sonnet (`CLASSIFIER_MODEL`) construction:** if a separate `BedrockModel(model_id=config.CLASSIFIER_MODEL, ...)` is constructed (per sub-decision D), the same `region_name="eu-central-1"` literal must be present.
+
+### 2. Integration test category
+
+- The integration confidence for region pinning is delivered by the M5 end-to-end test in `tests/test_strands_agent_integration.py` (design-006). When run against the real Bedrock service in dev, the test invokes `Agent.invoke` and confirms the Bedrock response is from the `eu.anthropic.claude-opus-4-6-v1` inference profile. This is operator-driven validation, not a unit test.
+- An infra-level integration test (cicd-engineer territory): `aws lambda get-function --function-name governium-{env}-query-handler --region eu-central-1` returns success; `--region us-east-1` returns 404. Flagged here as a cross-territory dependency.
+
+### 3. Regression test (catches drift / future weakening)
+
+- The construction-site grep regression IS the durable invariant. Every future refactor that adds a `BedrockModel` construction site without the literal-string region pin fails the test.
+- The runtime-attribute readback test (Pass-2 P3 T08) IS an independent regression layer — even if a buggy Strands version silently swaps `region_name` for `aws_region` and the construction-time grep still passes against the old kwarg name, the runtime attribute readback will detect the mismatch.
+
+### 4. Negative test (failure mode)
+
+- A deliberate non-eu region in any future code (e.g., a developer accidentally writing `BedrockModel(..., region_name="us-east-1", ...)`) is caught by the construction-site grep test.
+- A test that explicitly constructs `BedrockModel` without `region_name` at all (defaulting to boto3 metadata-region resolution) MUST fail the grep test (the regex requires `region_name="eu-central-1"` literal at every construction site).
+
+### 5. Phase-boundary game-day assertion
+
+- Sprint 2 close: the construction-site grep test passes against the M1–M6 commit range.
+- The runtime-attribute readback test passes against the bound `BedrockModel` constructed in dev.
+- Schrems II / GDPR Art.44–46 invariant (DEC-037) preserved end-to-end: a regulator audit can read `grep -rn 'region_name=' claude_architect_lab/contract_agent/` and visually verify every Bedrock construction site is pinned to `eu-central-1`.
 
 ## References
 
