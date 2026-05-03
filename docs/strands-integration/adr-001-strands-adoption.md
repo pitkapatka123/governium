@@ -114,7 +114,7 @@ What it is: keep the current `llm_client.invoke()` Bedrock-or-Anthropic branchin
 Why rejected:
 - The hand-rolled loop has accumulated 1301 LOC of tightly-coupled tool dispatch, message-history walking, gate predicates, and disclosure-stamping. Every new feature (Bedrock Guardrails, OTel observability, retry policy refinement) adds another inline branch.
 - The killswitch wire-format-parity invariant (the original DEC-036 rationale) is genuinely costly to maintain — the Bedrock branch and the Anthropic branch in `llm_client.invoke()` build near-identical-but-not-identical request bodies, and any drift introduces a regression that DEC-039's audit-record fix had to chase.
-- Bedrock Guardrails integration (S18 WU-17 decision A) would require custom wrapper code on the existing Bedrock client. Strands ships this as a first-class constructor argument.
+- Bedrock Guardrails integration (S18 WU-17 decision A) would require custom wrapper code on the existing Bedrock client. Strands provides this via the call-builder extensibility hook (per design-005 sub-decision C — call-time `guardrailConfig` injection per request, NOT constructor-bound).
 - OTel observability would require a from-scratch instrumentation layer. Strands ships this as a built-in surface (with the PII risk we're locking caveat #2 against).
 
 ### LangChain agent framework

@@ -183,7 +183,7 @@ Tests in `tests/test_strands_guardrails.py` (NEW) lock the design (Pass-2 update
 **Positive:**
 - AWS-managed content-safety baseline applied to every Bedrock call.
 - Defense-in-depth: complements DEC-050 trust-boundary wrapping at a different layer.
-- First-class SDK affordance: no custom Bedrock client wrapping required.
+- First-class SDK affordance: per-request `guardrailConfig` injection via the call-builder hook (sub-decision C); no custom Bedrock client wrapping required for the call-time path. (If sub-decision C's Open Question 1 resolves to fallback option (c), a thin `BedrockModel` subclass wrapping is added — bounded scope.)
 - Audit-record visibility: regulators auditing a guardrail-blocked event can see the categories that fired.
 - Phase 2 path (masking, custom topics, tenant-administered) is mechanism-already-wired.
 
