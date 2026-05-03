@@ -1,4 +1,4 @@
-# Design-005 — Bedrock Guardrails integration via Strands `BedrockModel(guardrail_id=...)` (Phase 1)
+# Design-005 — Bedrock Guardrails integration via call-time `guardrailConfig` (Phase 1)
 
 **Status:** DRAFT
 **Authors:** backend-engineer (drafted 2026-05-03, S19)
@@ -15,7 +15,7 @@ In the pre-Strands code path, applying a guardrail to `boto3.client("bedrock-run
 
 Under Strands, the agent loop's underlying call surface is `bedrock-runtime.converse_stream(...)` (per the DEC-036 amendment in ADR-001 sub-decision A). The Bedrock Runtime API exposes guardrails via the **call-time `guardrailConfig` field** on `converse` / `converse_stream`, which carries `guardrailIdentifier` + `guardrailVersion` per call. Strands' `BedrockModel` provides hooks (per the SDK's documented call-builder extensibility points) to inject this `guardrailConfig` per request.
 
-**Pass-2 correction (post-Pass-1 audit F01 P1):** an earlier draft of this design proposed wiring guardrails via a `BedrockModel(guardrail_id=...)` constructor kwarg. That posture is **rejected** here — it is Strands-specific (per ADR-001 §Open Question 1 it was unverified in the v1.37.0 source) AND it diverges from the AWS Bedrock Runtime API's actual surface (which is call-time, not constructor-bound). The infra side (`infrastructure/governium-infra/...` per `infra-amendment-001-bedrock-guardrails.md` at infra commit `d63ece5`) wires `BEDROCK_GUARDRAIL_ID` env var into the Lambda; the backend side (this design) consumes it via call-time `guardrailConfig` injection on each `converse_stream` invocation. This aligns the two sides on a single call-time semantics.
+**Pass-2 correction (post-Pass-1 audit F01 P1):** an earlier draft of this design proposed wiring guardrails via a `BedrockModel(guardrail_id=...)` constructor kwarg. That posture is **rejected** here — it is Strands-specific (per ADR-001 §Open Question 1 it was unverified in the v1.37.0 source) AND it diverges from the AWS Bedrock Runtime API's actual surface (which is call-time, not constructor-bound). The infra side (`infrastructure/governium-infra/...` per `infra-amendment-001-bedrock-guardrails.md` at infra commit `5be1ea8`) wires `BEDROCK_GUARDRAIL_ID` env var into the Lambda; the backend side (this design) consumes it via call-time `guardrailConfig` injection on each `converse_stream` invocation. This aligns the two sides on a single call-time semantics.
 
 Once wired, every `Agent.invoke(...)` call carries the guardrailConfig per request. The guardrail can:
 
@@ -50,7 +50,7 @@ These are AWS Bedrock Guardrails' standard "harmful categories" — a baseline s
 
 Phase 1's value is "AWS-managed safety baseline as defense-in-depth." It does NOT replace the application-layer defenses; it is a redundant net for the four standard harmful categories only.
 
-**Cross-doc alignment note (Pass-2 — post-Pass-1 audit S03 P1 reconciliation):** the infra-engineer's parallel fix commit on `d63ece5` aligns the infra-side Terraform Phase 1 policy to this DENY-only baseline (the prior draft of `infra-amendment-001-bedrock-guardrails.md` shipped EMAIL/PHONE/IP/CREDIT-DEBIT/PASSWORD/AWS-keys/EGN/CF/Steuer-ID PII filters; those are dropped in the infra fix per S03 reconciliation). After both fix commits land, backend and infra are aligned on "Phase 1 = the 4 standard harmful categories + nothing else; PII handled by DEC-024/DEC-059/design-003."
+**Cross-doc alignment note (Pass-2 — post-Pass-1 audit S03 P1 reconciliation):** the infra-engineer's parallel fix commit on `5be1ea8` aligns the infra-side Terraform Phase 1 policy to this DENY-only baseline (the prior draft of `infra-amendment-001-bedrock-guardrails.md` shipped EMAIL/PHONE/IP/CREDIT-DEBIT/PASSWORD/AWS-keys/EGN/CF/Steuer-ID PII filters; those are dropped in the infra fix per S03 reconciliation). After both fix commits land, backend and infra are aligned on "Phase 1 = the 4 standard harmful categories + nothing else; PII handled by DEC-024/DEC-059/design-003."
 
 ### Sub-decision B — Policy ID + version management
 
@@ -193,7 +193,6 @@ Tests in `tests/test_strands_guardrails.py` (NEW) lock the design (Pass-2 update
 - False-positive risk: a Guardrails category fires on legitimate contract content (e.g., a contract clause discussing a workplace-injury indemnity might trip "violence" deny). Mitigation: monitor blocked-rate; tune in Phase 2.
 - Killswitch-active mode degrades safety posture (sub-decision F). Documented; operator-accepted tradeoff.
 - Audit-record schema change: adding the three-state `guardrail_status` field (per sub-decision D) requires migration / forward-compat consideration. Handled in design-006.
-- Strands `BedrockModel(guardrail_id=...)` API surface assumed; verify at implementation time. If the affordance is not present in v1.37.0, fall back to a custom `BedrockModel` subclass that overrides `invoke()` to pass `guardrailIdentifier` to `bedrock-runtime`. Tracked in §Open questions.
 
 **Invariants preserved:**
 - DEC-034 HMAC audit trail: scope unchanged (covers `content_hmac` field).

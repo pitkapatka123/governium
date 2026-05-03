@@ -106,7 +106,12 @@ A new script `scripts/check-strands-pin.sh` (created at M1 commit time alongside
 #!/usr/bin/env bash
 # scripts/check-strands-pin.sh — fail if strands-agents pin is anything other than ==X.Y.Z
 set -euo pipefail
-LINE=$(grep '^strands-agents' claude_architect_lab/requirements.txt || true)
+# Anchor the grep to 'strands-agents==' (with ==) to avoid two-line $LINE
+# matching strands-agents-tools (which begins with 'strands-agents'). The SDK
+# pin and the tools pin are checked separately; this script handles the SDK
+# pin only. The bash regex below assumes $LINE is a single line; matching two
+# concatenated lines would fail $-anchor evaluation in bash regex semantics.
+LINE=$(grep '^strands-agents==' claude_architect_lab/requirements.txt || true)
 if [[ -z "$LINE" ]]; then
     echo "ERROR: strands-agents not found in requirements.txt" >&2
     exit 1
@@ -118,6 +123,8 @@ if [[ ! "$LINE" =~ ^strands-agents==[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
 fi
 echo "OK: strands-agents pinned at $LINE"
 ```
+
+**Discipline note (Pass-3 fix on F01 test-quality):** the `grep` is anchored to `strands-agents==` (with `==`) to avoid false-positives from sibling packages whose names begin with the same prefix (`strands-agents-tools`, future `strands-agents-*` add-ons). Without the `==` anchor, a `requirements.txt` containing both `strands-agents==1.37.0` and `strands-agents-tools==0.5.1` would match BOTH lines, producing a two-line `$LINE` value; the subsequent regex `^strands-agents==[0-9]+\.[0-9]+\.[0-9]+$` would fail because the `$` end-of-string anchor never matches mid-string in bash regex. The SDK pin and tools pin are checked separately — see the `strands-agents-tools` follow-up in §Open questions for whether a sibling check script is added in M1 or deferred.
 
 The script integrates into the build via TWO surfaces:
 
@@ -202,6 +209,8 @@ Why rejected: bypasses PyPI's package signing + AWS Lambda image-build cache. Th
 4. **`mcp` default-dep treatment.** The spike noted `mcp` is transitively imported but inactive on the Bedrock path. If a `mcp` CVE fires, our response under sub-decision D step 2 is "exploitability is zero in our deployment, monitor for upstream patch." This is correct AS LONG AS we do not start using MCP-protocol tools in the future. If we do, the assessment changes. Documented.
 
 5. **`strands-agents-tools` package.** This is independently versioned from the SDK. We may not use it (the agent loop's tools are our own). If we do not import from `strands_agents_tools`, the dependency can be omitted from `requirements.txt` entirely. Tracked for design-006: confirm at implementation time whether the migrated `agent.py` imports anything from `strands_agents_tools`.
+
+6. **Sibling pin-check script for `strands-agents-tools`.** `scripts/check-strands-pin.sh` is anchored to `strands-agents==` and validates the SDK pin only. If the migrated `agent.py` does import from `strands_agents_tools` (per Open Question 5), a parallel check is needed: either (a) extend `scripts/check-strands-pin.sh` to also `grep '^strands-agents-tools==' ... ` and apply the same `^strands-agents-tools==[0-9]+\.[0-9]+\.[0-9]+$` regex to that line, OR (b) create a sibling script `scripts/check-strands-tools-pin.sh` mirroring the SDK script's structure. Decision deferred to M1 implementation; if the tools package is dropped per Open Question 5, this question resolves automatically.
 
 ## Test plan
 

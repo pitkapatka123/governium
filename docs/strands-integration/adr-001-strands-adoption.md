@@ -16,7 +16,7 @@ This is hand-rolled infrastructure. The Strands Agents SDK ships the same primit
 1. **Killswitch flips become a one-line provider swap** — `BedrockModel(...)` ↔ `AnthropicModel(...)` instead of the current branching in `llm_client.invoke()`.
 2. **Plugin architecture absorbs cross-cutting concerns** — tool-call audit logging, OTel span emission, retry policy, Bedrock Guardrails wiring become first-class plugins instead of inline branches in `agent.py`.
 3. **The agent loop's blast radius shrinks** — the 1301-LOC `agent.py` collapses toward a few hundred lines of business logic (gate predicates, message-history walking, search-cap accounting) wrapped around the SDK's loop.
-4. **Bedrock Guardrails Phase 1** (S18 WU-17 decision A) integrates via the `BedrockModel(guardrail_id=...)` constructor argument — a standard SDK affordance, not a custom integration.
+4. **Bedrock Guardrails Phase 1** (S18 WU-17 decision A) integrates via per-request `guardrailConfig` on `Agent.invoke(...)` — design-005 sub-decision C locks call-time semantics (not a constructor argument).
 
 The Strands de-risking spike at `claude_architect_lab/docs/spikes/strands-derisking-2026-04-29.md` (commits `4a38c01` + `c119483` on `feature/strands-spike`) ran the SDK at v1.37.0 against the Governium model IDs in eu-central-1 and verified four claims:
 
@@ -69,7 +69,7 @@ The staged-migration alternative (run new Strands path in shadow mode for N week
 **Positive:**
 - The agent-loop blast radius shrinks. The migrated `agent.py` carries business logic (gate predicates, message-history walking, search-cap accounting) wrapped around an SDK loop instead of carrying the loop itself. Future SDK improvements (new providers, new tool primitives, new observability hooks) flow in via dependency updates.
 - The killswitch becomes simpler. A constructor swap is dramatically easier to reason about than the current `llm_client.invoke()` branching that builds two near-identical request bodies. Audit surface narrows.
-- Bedrock Guardrails (S18 WU-17 decision A) integrates as a first-class SDK affordance via `BedrockModel(guardrail_id=...)` instead of as a custom Bedrock client wrapper.
+- Bedrock Guardrails (S18 WU-17 decision A) integrates as a per-request `guardrailConfig` injection at the agent-construction site, not as a constructor argument (per design-005 sub-decision C), instead of as a custom Bedrock client wrapper.
 - Plugin architecture absorbs DEC-039 (per-provider model resolution), DEC-022 (search cap accounting), DEC-050 (trust-boundary wrapping enforcement at tool-result-emit time) into clean cross-cutting hooks. Inline branches in `agent.py` collapse.
 - OpenTelemetry span emission is built-in. With the PII scrubber in front, observability becomes available at minimal incremental cost.
 

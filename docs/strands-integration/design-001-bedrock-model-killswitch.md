@@ -38,7 +38,7 @@ def build_strands_model() -> Model:
         return BedrockModel(
             model_id=config.MAIN_MODEL,        # "eu.anthropic.claude-opus-4-6-v1" (DEC-037)
             region_name="eu-central-1",         # literal — design-002 caveat
-            # guardrail_id=...                  # design-005 wires this
+            # call-time guardrailConfig per design-005 sub-decision C
             # other constructor args per design-006
         )
     elif config.LLM_PROVIDER == "anthropic":
@@ -161,12 +161,14 @@ Why rejected: DEC-038 "DO NOT CHANGE." The dormant fallback is the load-bearing 
 ### 1. Unit test category
 
 - **`tests/test_strands_factory.py`** (NEW, M1 commit) — exercises factory branching across `LLM_PROVIDER` values:
-  - `LLM_PROVIDER=bedrock` → returns `BedrockModel` instance with `model_id == config.MAIN_MODEL` and `region_name == "eu-central-1"` (literal).
-  - `LLM_PROVIDER=anthropic` → returns `AnthropicModel` instance with `model == config.MAIN_MODEL_ANTHROPIC` and `api_key` resolved from `config.get_api_key()` (mock the Secrets Manager fetch).
-  - `LLM_PROVIDER=` (empty) → raises `ValueError` (sub-decision B fail-closed posture upgrade).
-  - `LLM_PROVIDER=banana` (or any unrecognized non-empty value) → raises `ValueError`.
-  - Lower bound: ≥ 6 tests (per design-006 sub-decision F table).
-- **`tests/test_resolve_main_model.py`** (existing, may need updates) — `resolve_main_model()` returns `config.MAIN_MODEL` under bedrock mode and `config.MAIN_MODEL_ANTHROPIC` under anthropic mode. Sub-decision D invariant.
+  - **Test 1 — bedrock branch:** `LLM_PROVIDER=bedrock` → returns `BedrockModel` instance with `model_id == config.MAIN_MODEL` and `region_name == "eu-central-1"` (literal).
+  - **Test 2 — anthropic branch:** `LLM_PROVIDER=anthropic` → returns `AnthropicModel` instance with `model == config.MAIN_MODEL_ANTHROPIC` and `api_key` resolved from `config.get_api_key()` (mock the Secrets Manager fetch).
+  - **Test 3 — empty fail-closed:** `LLM_PROVIDER=` (empty) → raises `ValueError` (sub-decision B fail-closed posture upgrade).
+  - **Test 4 — unrecognized fail-closed:** `LLM_PROVIDER=banana` (or any unrecognized non-empty value) → raises `ValueError`.
+  - **Test 5 — region-pinning literal at construction:** under `LLM_PROVIDER=bedrock`, assert the `BedrockModel`'s constructor was called with the literal string `"eu-central-1"` for `region_name` (NOT a variable, NOT an env-var-resolved value). Locks design-002 caveat 1 at the factory boundary.
+  - **Test 6 — guardrail env-var presence semantics at factory boundary:** under `LLM_PROVIDER=bedrock` + `BEDROCK_GUARDRAIL_ID` and `BEDROCK_GUARDRAIL_VERSION` set in the env, assert the factory still returns a `BedrockModel` constructed WITHOUT any `guardrail_*` constructor kwargs (per design-005 sub-decision C — call-time guardrailConfig, not constructor-bound). Under both env vars empty, assert the same: factory output identical regardless of env-var state. Locks the factory's "guardrails are not a factory concern" invariant.
+  - Lower bound: ≥ 6 tests (per design-006 sub-decision F table) — the six tests above match the lower bound exactly. Additional negative-branch / parameterized tests may be added (e.g., a parameterized list of unrecognized provider strings — see "Regression test" category below).
+- **`tests/test_resolve_main_model.py`** (forward-pointer per design-006's Sub-decision G test-naming convention — may be created at M4 implementation time as a new file OR added to an existing `tests/test_llm_client.py::TestResolveMainModel` class) — `resolve_main_model()` returns `config.MAIN_MODEL` under bedrock mode and `config.MAIN_MODEL_ANTHROPIC` under anthropic mode. Sub-decision D invariant.
 
 ### 2. Integration test category
 
@@ -204,6 +206,6 @@ Why rejected: DEC-038 "DO NOT CHANGE." The dormant fallback is the load-bearing 
 - **DEC-043** (`state/DECISIONS_APPEND.md`): 3-level killswitch hierarchy for external search. Orthogonal.
 - **ADR-001** (`adr-001-strands-adoption.md`): the parent ADR locking DEC-036 amendment.
 - **`design-002-region-pinning.md`**: caveat 1 implementation, threaded into the factory's `BedrockModel` construction.
-- **`design-005-bedrock-guardrails-integration.md`**: Guardrails policy ID threading into the factory's `BedrockModel(guardrail_id=...)`.
+- **`design-005-bedrock-guardrails-integration.md`**: Guardrails per-request `guardrailConfig` injection at the agent-construction site.
 - **`design-006-agent-py-migration.md`**: lift-and-shift mechanics, including the killswitch smoke plan.
 - **Strands de-risking spike** (`claude_architect_lab/docs/spikes/strands-derisking-2026-04-29.md`): empirical foundation.
