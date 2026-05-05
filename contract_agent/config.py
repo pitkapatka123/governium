@@ -97,6 +97,30 @@ CLASSIFIER_MODEL = "eu.anthropic.claude-sonnet-4-6"
 MAIN_MODEL_ANTHROPIC = "claude-opus-4-6"
 CLASSIFIER_MODEL_ANTHROPIC = "claude-sonnet-4-6"
 
+# ---- Bedrock Guardrails (Sprint 2 W1 — design-005 sub-decision B) ----
+# Phase 1 DENY-only policy applied by AWS Bedrock Guardrails on every
+# converse_stream invocation. The Lambda env vars carry the bare guardrail
+# ID (NOT the full ARN) and the version string.
+#
+# Empty default → fail-OPEN on guardrail wiring (design-005 sub-decision C).
+# Rationale: a Lambda that refuses to start because the env var is missing
+# would block the user-facing query path entirely; that is worse than
+# running without guardrails for the duration of an incident. Guardrails
+# are defense-in-depth, NOT primary defense — DEC-019 + DEC-031 + DEC-050
+# carry the primary load.
+#
+# Audit-record stamping: an absent / empty value here renders as
+# guardrail_status: "not_wired" (design-005 sub-decision D 3-state schema).
+# This preserves the regulator-facing distinction between "guardrails ran
+# and approved the content" vs "guardrails were not wired at all."
+#
+# Killswitch interaction (DEC-038): under LLM_PROVIDER=anthropic, the
+# AnthropicModel has no equivalent affordance — guardrails do not apply
+# regardless of these env vars. Audit record stamps "not_wired" under
+# anthropic mode (design-005 sub-decision F).
+BEDROCK_GUARDRAIL_ID = os.environ.get("BEDROCK_GUARDRAIL_ID", "")
+BEDROCK_GUARDRAIL_VERSION = os.environ.get("BEDROCK_GUARDRAIL_VERSION", "")
+
 # ---- Audit HMAC key version (compliance #8, #83) ----
 # The active version of the audit-trail HMAC key. Bumping this constant
 # AND writing a new versioned secret to Secrets Manager

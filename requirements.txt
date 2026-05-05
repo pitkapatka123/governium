@@ -10,6 +10,14 @@
 # --- LLM Client ---
 anthropic==0.86.0
 
+# --- Strands Agents SDK (Sprint 2 W1 — ADR-001 + design-001..006) ---
+# Pinned exact (==X.Y.Z) per design-004 sub-decision A — no `~=`, no `>=`,
+# no comma-extras. v1.37.0 is the spike-tested baseline (commits 4a38c01 +
+# c119483 on feature/strands-spike). CVE / version-bump procedure lives in
+# design-004 sub-decision D. Pin format enforced by
+# scripts/check-strands-pin.sh + tests/test_strands_pin_format.py.
+strands-agents==1.37.0
+
 # --- Vector Database ---
 # DEC-002: ChromaDB on EFS with SQS-serialized writes
 chromadb==1.5.5

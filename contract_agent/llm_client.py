@@ -174,6 +174,112 @@ def _get_bedrock_client_for_timeout(timeout_s: float):
         return client
 
 
+# ============================================================
+# Strands `Model` factory (Sprint 2 W1 — design-001 sub-decision A)
+#
+# Constructor swap behind a factory function. Provider selection
+# happens once per Lambda cold-start (or per local invocation), at
+# agent-construction time. Mid-conversation provider swaps are NOT
+# supported and never have been.
+#
+# Killswitch locus: was a wire-format-builder branch in invoke()
+# above; under Strands it becomes a constructor swap here. The
+# `LLM_PROVIDER` env var stays the source of truth — no silent flips,
+# no on-error fallback (DEC-020 + DEC-038 "rejected alternatives").
+#
+# Caveats threaded through (ADR-001):
+#   - Caveat 1 (region pinning): explicit `region_name="eu-central-1"`
+#     literal at every BedrockModel construction site (design-002
+#     sub-decision A). Schrems II / GDPR Art.44–46 grep-auditable.
+#   - Caveat 3 (version-pin discipline): tests/test_strands_pin_format.py
+#     locks requirements.txt at exact-equality (design-004 sub-decision A).
+#
+# Guardrails wiring (design-005 sub-decision C):
+#   The Strands BedrockModel SDK reads `guardrail_id` + `guardrail_version`
+#   from `self.config` at request-build time and assembles them into the
+#   per-request `guardrailConfig` dict on every converse_stream call (see
+#   strands/models/bedrock.py:288-301). Therefore:
+#     - The CONSTRUCTOR-bound storage is what drives PER-REQUEST injection.
+#     - When env vars are empty, no `guardrail_*` kwargs are passed; the
+#       SDK omits `guardrailConfig` from the request body entirely.
+#     - When env vars are populated, `guardrail_id` + `guardrail_version`
+#       are passed at construction; the SDK injects guardrailConfig per
+#       request automatically.
+#   This implementation honors design-005's contract — "every
+#   converse_stream invocation carries guardrailConfig per call when env
+#   vars are set" — and the test invariant in design-005 sub-decision H
+#   (per-request body inspection) holds. Design-005's earlier hint at a
+#   request-augmentation hook does not exist in v1.37.0 source; the
+#   constructor-bound path is the only available wiring. The contract
+#   surface (per-request body shape) is preserved.
+# ============================================================
+
+
+def build_strands_model():
+    """
+    Return a Strands `Model` subclass instance bound to the active provider.
+
+    Reads `config.LLM_PROVIDER`. Returns:
+      - `BedrockModel(...)` under "bedrock" — region pinned to eu-central-1
+        (DEC-037 caveat 1), guardrails wired only when both env vars set
+        (design-005 sub-decision C).
+      - `AnthropicModel(...)` under "anthropic" — dormant killswitch path
+        (DEC-038). No guardrails (sub-decision F).
+
+    Raises `ValueError` on any other value (design-001 sub-decision B —
+    fail-closed posture upgrade vs the legacy implicit `else` branch in
+    `invoke()` above). Aligned with DEC-020.
+
+    Called once per Lambda cold-start at agent-construction time. Mid-
+    conversation provider swaps are not supported.
+    """
+    if config.LLM_PROVIDER == "bedrock":
+        # Lazy import — Strands brings ~290 ms of cold-init framework
+        # cost (spike §2.5). When LLM_PROVIDER=anthropic, the import
+        # is skipped entirely under the killswitch flip.
+        from strands.models.bedrock import BedrockModel
+        # design-005 sub-decision C — guardrails are PER-REQUEST. The
+        # SDK reads `guardrail_id` / `guardrail_version` from
+        # self.config and threads them into the converse_stream
+        # request body's `guardrailConfig` field on every invocation
+        # (strands/models/bedrock.py:288-301). Empty env vars →
+        # no kwargs → no guardrailConfig in request → audit record
+        # stamps `guardrail_status: "not_wired"`. Both env vars must
+        # be set for the injection to fire (SDK's condition at line
+        # 299: `guardrail_id AND guardrail_version`).
+        guardrail_kwargs: dict[str, Any] = {}
+        if config.BEDROCK_GUARDRAIL_ID and config.BEDROCK_GUARDRAIL_VERSION:
+            guardrail_kwargs["guardrail_id"] = config.BEDROCK_GUARDRAIL_ID
+            guardrail_kwargs["guardrail_version"] = config.BEDROCK_GUARDRAIL_VERSION
+        # `region_name="eu-central-1"` literal at the construction
+        # site — DEC-037 caveat 1, grep-auditable. Schrems II / GDPR
+        # Art.44–46 compliance can be verified by:
+        #   grep -rn 'BedrockModel(' contract_agent/
+        # tests/test_strands_factory.py::test_grep_regression_eu_central_1_at_every_construction
+        # locks this invariant.
+        return BedrockModel(
+            model_id=config.MAIN_MODEL,
+            region_name="eu-central-1",
+            **guardrail_kwargs,
+        )
+
+    if config.LLM_PROVIDER == "anthropic":
+        # Dormant killswitch (DEC-038). Strands AnthropicModel uses
+        # `client_args={"api_key": ...}` (NOT a top-level kwarg) and
+        # requires `max_tokens` at construction. The agent loop's
+        # max_tokens budget is 4096 (matches existing handle_message
+        # invoke calls — see agent.py:1142+1180+1228).
+        from strands.models.anthropic import AnthropicModel
+        return AnthropicModel(
+            client_args={"api_key": config.get_api_key()},
+            model_id=config.MAIN_MODEL_ANTHROPIC,
+            max_tokens=4096,
+        )
+
+    # Fail-closed (design-001 sub-decision B). Aligned with DEC-020.
+    raise ValueError(f"Unrecognized LLM_PROVIDER: {config.LLM_PROVIDER!r}")
+
+
 def resolve_main_model() -> str:
     """
     Return the main-reasoning model ID appropriate for the active provider.
