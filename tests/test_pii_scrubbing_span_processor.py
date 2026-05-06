@@ -452,6 +452,210 @@ class TestPropertySafeKeyPreservation:
 # ============================================================
 
 
+class TestRealOtelRuntimeEventScrubbing:
+    """F02 lock-in (Pass-2): scrub events on a REAL OTel `Span` whose
+    event attributes are real `BoundedAttributes(immutable=True)`.
+
+    Pass-1 finding F02: the original `_redact` / `_fail_closed`
+    implementations used `event_attrs[key] = ...` to mutate event
+    attributes in place. The fixture-based tests above all use
+    `_FakeBoundedAttributes(dict)` which permits __setitem__ — so they
+    pass. In real OTel runtime, `add_event(...)` builds the event's
+    attribute mapping with `BoundedAttributes(immutable=True)` (default
+    constructor arg per `opentelemetry/attributes/__init__.py:258`),
+    and `BoundedAttributes.__setitem__` raises `TypeError` when
+    `_immutable=True`. Production crash; tests greenlight.
+
+    These tests exercise the scrubber against a real `TracerProvider`
+    + `Span` end-to-end — locking against the test-fixture drift that
+    let F02 ship.
+    """
+
+    def test_real_otel_event_attributes_are_redacted(self):
+        """Boot a real TracerProvider, install the scrubber, start a
+        span, add an event with a scrubbed event-name carrying PII,
+        end the span. Assert the event's attributes were redacted —
+        proving the F02 fix's BoundedAttributes-rebuild path works
+        on real (immutable) event attributes."""
+        from contract_agent.telemetry import (
+            PiiScrubbingSpanProcessor,
+            install_telemetry,
+        )
+        from opentelemetry.sdk.trace import TracerProvider, SpanProcessor
+
+        captured_spans: list = []
+
+        class _CapturingExporter(SpanProcessor):
+            def on_end(self, span):
+                captured_spans.append(span)
+
+        provider = TracerProvider()
+        install_telemetry(
+            tracer_provider=provider, exporter_processor=_CapturingExporter(),
+        )
+
+        tracer = provider.get_tracer("f02-test")
+        with tracer.start_as_current_span("test-span") as span:
+            # `add_event` inside the SDK constructs a BoundedAttributes
+            # with immutable=True (default). This is the exact shape
+            # that broke the original _redact in production.
+            span.add_event(
+                "gen_ai.user.message",
+                attributes={"content": "User: my EGN is 1234567890"},
+            )
+            span.add_event(
+                "gen_ai.assistant.message",
+                attributes={"content": "Bot: I see EGN 1234567890"},
+            )
+
+        # The scrubber MUST have run successfully — no exception
+        # propagated, span ended cleanly, exporter captured the span.
+        assert len(captured_spans) == 1, (
+            f"Expected exactly 1 captured span; got {len(captured_spans)}. "
+            f"Scrubber may have raised or pipeline broken."
+        )
+        captured = captured_spans[0]
+        # Walk the captured events; every scrubbed event's
+        # attributes must be redacted (no PII content survives).
+        scrubbed_event_names = {
+            "gen_ai.user.message",
+            "gen_ai.assistant.message",
+        }
+        for event in captured.events:
+            if event.name not in scrubbed_event_names:
+                continue
+            for key, value in dict(event.attributes).items():
+                assert value == "<redacted>", (
+                    f"Real-OTel event {event.name!r} attribute "
+                    f"{key!r} was NOT redacted: {value!r}. F02 "
+                    f"regression — the scrubber failed to handle "
+                    f"immutable BoundedAttributes."
+                )
+                # Defense-in-depth: assert no PII string survives.
+                assert "1234567890" not in str(value)
+
+    def test_real_otel_fail_closed_path_does_not_propagate(self):
+        """F03 lock-in: with a deliberately broken `_redact`, the
+        scrubber's `_fail_closed` runs and emerges cleanly on a real
+        OTel Span — `_fail_closed`'s F02 fix means it does NOT raise
+        on immutable event attributes either, so on_end exits without
+        propagation.
+
+        Pass-1 finding F03: previously `_fail_closed` was unprotected
+        in the on_end except handler. Combined with F02 (`_fail_closed`
+        also tried in-place mutation on immutable event attrs), this
+        meant the supposedly-fail-closed path WAS the production crash
+        path. Both fixes together: `_fail_closed` no longer crashes
+        AND if it ever does, the outer try/except in on_end catches
+        and logs."""
+        from contract_agent.telemetry import (
+            PiiScrubbingSpanProcessor,
+            install_telemetry,
+        )
+        from opentelemetry.sdk.trace import TracerProvider, SpanProcessor
+
+        captured_spans: list = []
+
+        class _CapturingExporter(SpanProcessor):
+            def on_end(self, span):
+                captured_spans.append(span)
+
+        provider = TracerProvider()
+        install_telemetry(
+            tracer_provider=provider, exporter_processor=_CapturingExporter(),
+        )
+
+        # Find the scrubber and break its _redact.
+        composite = getattr(provider, "_active_span_processor", None)
+        proc_list = list(getattr(composite, "_span_processors", ()))
+        scrubber = next(
+            p for p in proc_list if isinstance(p, PiiScrubbingSpanProcessor)
+        )
+
+        def _broken_redact(_span):
+            raise RuntimeError("Simulated _redact crash")
+
+        scrubber._redact = _broken_redact
+
+        tracer = provider.get_tracer("f03-test")
+        # MUST NOT raise — even with broken _redact, the scrubber's
+        # except handler runs _fail_closed on real immutable event
+        # attributes, and (per F02 fix) _fail_closed succeeds.
+        with tracer.start_as_current_span("fail-closed-span") as span:
+            span.add_event(
+                "gen_ai.user.message",
+                attributes={"content": "PII content here"},
+            )
+
+        # Span ended cleanly, exporter captured it.
+        assert len(captured_spans) == 1
+        captured = captured_spans[0]
+        # Marker present — fail_closed ran.
+        attrs = dict(captured.attributes) if captured.attributes else {}
+        assert attrs.get("gen_ai.scrubber_failed") is True
+        # All events scrubbed by fail_closed (regardless of name —
+        # fail_closed clears every event attribute).
+        for event in captured.events:
+            for key, value in dict(event.attributes).items():
+                assert value == "<redacted>"
+                assert "PII content" not in str(value)
+
+    def test_real_otel_fail_closed_of_fail_closed_does_not_propagate(self):
+        """F03 outer-protection lock-in: even if `_fail_closed` ITSELF
+        raises (impossible after F02 fix, but the outer try/except
+        protects against future regressions), no exception escapes
+        on_end.
+
+        We monkey-patch BOTH `_redact` and `_fail_closed` to raise.
+        Per F03 fix, the outer except handler catches the
+        `_fail_closed` exception, logs via `logger.exception`, and
+        on_end exits cleanly. The span still flows down the pipeline
+        (without our redaction — this is the only path where
+        unredacted content can reach the exporter, but it requires
+        BOTH the primary AND the fallback path to be broken).
+        """
+        from contract_agent.telemetry import (
+            PiiScrubbingSpanProcessor,
+            install_telemetry,
+        )
+        from opentelemetry.sdk.trace import TracerProvider, SpanProcessor
+
+        captured_spans: list = []
+
+        class _CapturingExporter(SpanProcessor):
+            def on_end(self, span):
+                captured_spans.append(span)
+
+        provider = TracerProvider()
+        install_telemetry(
+            tracer_provider=provider, exporter_processor=_CapturingExporter(),
+        )
+
+        composite = getattr(provider, "_active_span_processor", None)
+        proc_list = list(getattr(composite, "_span_processors", ()))
+        scrubber = next(
+            p for p in proc_list if isinstance(p, PiiScrubbingSpanProcessor)
+        )
+
+        def _boom(_span):
+            raise RuntimeError("Both layers broken")
+
+        # Break BOTH paths.
+        scrubber._redact = _boom
+        scrubber._fail_closed = _boom
+
+        tracer = provider.get_tracer("f03-double-broken")
+        # MUST NOT raise — outer try/except in on_end catches the
+        # _fail_closed exception and logs.
+        with tracer.start_as_current_span("double-broken-span") as span:
+            span.add_event(
+                "gen_ai.user.message",
+                attributes={"content": "X"},
+            )
+        # Pipeline still ran — exporter received the span.
+        assert len(captured_spans) == 1
+
+
 class TestBootstrapInstallTelemetry:
     """install_telemetry accepts an explicit TracerProvider + exporter;
     wires both in correct order.

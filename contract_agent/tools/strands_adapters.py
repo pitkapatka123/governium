@@ -44,6 +44,8 @@ from typing import Callable
 
 from strands import tool
 
+from contract_agent._banned_tokens import has_banned_token
+
 logger = logging.getLogger(__name__)
 
 
@@ -52,34 +54,44 @@ logger = logging.getLogger(__name__)
 # ============================================================
 # This is the model-fabricated-tool-input guard. The user-message
 # guard (site (a)) lives in agent.py::_KEYWORDS_EN /_KEYWORDS_BG
-# and runs at handle_message entry. The model can still emit a
-# tool_use block whose `query` parameter contains a banned-token
-# at any point during the loop; site (b) catches that.
+# and runs at handle_message entry — site (a)'s job is the
+# greeting/legal-question disambiguator, NOT the brand-leak
+# rejector.
 #
-# We import the keyword frozensets from agent.py rather than
-# duplicating them, so DEC-031 + DEC-056's allowlist (which
-# already lists agent.py for the keyword presence) covers a
-# single source of truth.
+# Site (b) MUST use the DEC-031 + DEC-056 banned-token vocabulary,
+# NOT the greeting-detection vocabulary from agent.py. Earlier
+# spike code imported `_KEYWORDS_EN`/`_KEYWORDS_BG` here — that is
+# the GREETING-DETECTION set (claim, notice, clause, deadline, ...
+# extension-of-time, force-majeure, ...) which is dramatically
+# broader than the banned-token tuple. Using it as the site (b)
+# guard would reject every legitimate contract-question query
+# (e.g., "force majeure clause", "претенция за удължаване срок")
+# with a "zero-search" message even though the user is asking
+# exactly the kind of legal question the system is designed to
+# answer. That mismatch was Pass-1 finding F01; the fix routes
+# through `contract_agent._banned_tokens.has_banned_token`, which
+# scans for the DEC-031 + DEC-056 banned-token set ONLY.
+#
+# Single source of truth — `contract_agent._banned_tokens` is the
+# canonical home for the tuple. The brand-regression wall test
+# (under `tests/`) imports the same tuple, keeping wall + runtime
+# guard in lockstep.
 
 
 def _has_zero_search_keyword(query: str) -> bool:
-    """Return True if the query string contains any banned-token
-    keyword that triggers the DEC-019 zero-search hard block.
+    """Return True if the query string contains any DEC-031 / DEC-056
+    banned-token substring that triggers the DEC-019 zero-search hard
+    block at site (b).
 
-    Imports `_KEYWORDS_EN` / `_KEYWORDS_BG` from agent.py at call
-    time (NOT module top — avoids a circular import surface during
-    the M3 commit boundary; agent.py imports from this module are
-    not added until M4).
+    The vocabulary is the canonical banned-token tuple in
+    `contract_agent._banned_tokens` — NOT the greeting-detection
+    keyword sets in `agent.py` (a confusion that Pass-1 finding F01
+    closed). The legal vocabulary used by contract-management
+    queries ("clause", "deadline", "force majeure", "претенция",
+    "срок", ...) is specifically expected to PASS this guard so the
+    search actually fires.
     """
-    from contract_agent.agent import _KEYWORDS_EN, _KEYWORDS_BG
-    lower = query.lower()
-    for kw in _KEYWORDS_EN:
-        if kw in lower:
-            return True
-    for kw in _KEYWORDS_BG:
-        if kw in lower:
-            return True
-    return False
+    return has_banned_token(query)
 
 
 # ============================================================

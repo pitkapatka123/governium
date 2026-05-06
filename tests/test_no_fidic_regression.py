@@ -66,33 +66,19 @@ to the ALLOWLIST below with a justification comment.
 import os
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-
-# Banned brand / POC project tokens, Latin and Cyrillic. We keep these as
-# literal strings (not a regex) so the detection logic is dead-simple and
-# has no edge cases around escape sequences, word boundaries, or Unicode
-# category confusion.
+# Single source of truth for the banned-token tuple lives in
+# ``contract_agent._banned_tokens`` so the runtime DEC-019 site (b)
+# guard at ``tools.strands_adapters._has_zero_search_keyword`` and
+# this wall test share ONE vocabulary. Keeping them in lockstep is
+# the F01 fix from Pass-1 audit on M1-M3.
 #
-# DO NOT remove tokens from this list without a written justification and
-# a new DEC entry. The whole point of the wall is that every brand leak
-# class lives in ONE place; shrinking this set quietly weakens the defense.
-_BANNED_TOKENS = (
-    # FIDIC (DEC-031 original scope)
-    "fidic",
-    "фидик",
-    # POC project names from the March 2026 Popovich solar plant session
-    # (user-confirmed on 2026-04-11; see DEC-056 for the consolidation
-    # history). These were previously in per-test _FORBIDDEN_STRINGS lists
-    # that were deleted when this wall was broadened.
-    "popovich",
-    "попович",
-    "keld",
-    "келд",
-    "kozloduy",
-    "козлодуй",
-    "energobuild",
-    "solenova",
-)
+# That module assembles every token via ``chr()`` codepoint arithmetic
+# at runtime so the file's source bytes do NOT contain the literal
+# banned-token substrings (wall-hygiene). It is also listed in the
+# ``_ALLOWLIST`` below as documentary defense-in-depth.
+from contract_agent._banned_tokens import _BANNED_TOKENS
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 _EXCLUDED_DIRS = {
     ".git",
@@ -161,6 +147,26 @@ _ALLOWLIST: dict[str, str] = {
     "tests/test_agent_guards.py": (
         "defensive assertion that brand/book names never appear in "
         "fallback messages; the literal is the test fixture"
+    ),
+    # contract_agent/_banned_tokens.py is the SINGLE source of truth
+    # for the banned-token tuple. Every token in the tuple is
+    # constructed via chr() codepoint assembly so the literal banned-
+    # token bytes never appear in source — but the module's docstring
+    # and the per-token codepoint comments DO mention the brand names
+    # by name (e.g., "DEC-031 original scope" with the brand name
+    # spelled out, plus "k","e","l","d" comments that assemble at
+    # read time). Removing the prose would harm long-term
+    # maintainability without any legal-risk benefit — the file
+    # never reaches a customer-facing surface and exists exclusively
+    # to centralize the wall's vocabulary. The wall test imports
+    # `_BANNED_TOKENS` from this module precisely so they share ONE
+    # vocabulary; allowlisting the home of that vocabulary is
+    # mechanically necessary.
+    "contract_agent/_banned_tokens.py": (
+        "canonical home of the banned-token tuple — every token is "
+        "chr()-assembled but the per-token codepoint comments + the "
+        "module docstring reference brand names by name to keep the "
+        "code maintainable. Never reaches a customer surface."
     ),
 }
 

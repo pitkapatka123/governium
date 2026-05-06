@@ -19,6 +19,18 @@ Lock invariants:
     schema (the model never sees / passes data_source).
   - build_all_tools returns 5 decorated tools.
 
+F01 fix (Pass-1):
+  Site (b) used to import `_KEYWORDS_EN` / `_KEYWORDS_BG` from
+  agent.py — those are the GREETING-DETECTION keyword sets, not the
+  banned-token tuple. That mismatch would have rejected every
+  legitimate contract-management query the moment M4 wired the
+  wrappers into the live agent loop. The fix routes through
+  `contract_agent._banned_tokens.has_banned_token`, which scans the
+  DEC-031 + DEC-056 banned-token tuple ONLY. New positive-path
+  regression tests
+  (`test_legal_vocabulary_en_passes_guard_and_reaches_search`
+  + Bulgarian counterpart) lock against re-introduction.
+
 DEC-031 + DEC-056 wall hygiene:
   This file uses DEC-NUMBER references instead of literal banned-
   token strings. Literals constructed at runtime via byte/codepoint
@@ -117,17 +129,25 @@ class TestSearchContractZeroSearchSiteB:
         assert not ds.search.called
 
     def test_clean_query_proceeds_to_data_source_search(self):
-        """A query without any banned-token keyword runs through to
+        """A query without any banned-token substring runs through to
         data_source.search (no guard rejection).
 
-        Note on _has_zero_search_keyword semantics: the helper imports
-        the GREETING-DETECTION keyword set (_KEYWORDS_EN / _KEYWORDS_BG
-        from agent.py), which is more aggressive than DEC-031's banned-
-        token tuple. This is deliberate: the broader filter rejects
-        more queries than strictly necessary, but the design-006
-        invariant — model-fabricated banned-token queries DO get
-        rejected — is preserved. For the "clean query" test we use
-        a query with NO keyword from either set.
+        Site (b) semantics — DEC-031 + DEC-056 banned-token tuple
+        ONLY. Pass-1 finding F01 closed an earlier mis-implementation
+        that imported the GREETING-DETECTION keyword set (_KEYWORDS_EN
+        / _KEYWORDS_BG) from agent.py. Those greeting keywords cover
+        the entire legal-vocabulary surface (claim, notice, clause,
+        deadline, force majeure, ...) — using them at site (b) would
+        reject every legitimate contract-management question. Site
+        (a) at handle_message entry uses those greeting keywords
+        for a different purpose (the greeting/legal-question
+        disambiguator); site (b) here is the brand-leak rejector
+        and uses the narrower banned-token tuple from
+        `contract_agent._banned_tokens`.
+
+        This test confirms the now-correct behavior: a generic query
+        with no banned-token substring passes the guard and reaches
+        data_source.search.
         """
         from contract_agent.tools.strands_adapters import (
             build_search_contract_tool,
@@ -143,11 +163,106 @@ class TestSearchContractZeroSearchSiteB:
                 "contradictions": [],
             },
         ):
-            # "show me the latest updates" contains no keyword from
-            # _KEYWORDS_EN, _KEYWORDS_BG, or DEC-031's _BANNED_TOKENS.
+            # No banned-token substring; guard does not fire.
             result_json = underlying(query="show me the latest updates")
         # Query passed the guard → data_source.search was called.
         assert ds.search.called
+
+    def test_legal_vocabulary_en_passes_guard_and_reaches_search(self):
+        """F01 positive-path regression — Pass-1 lock-in.
+
+        An English legal-vocabulary query like "force majeure clause
+        sub-clause 19" contains FIVE GREETING-DETECTION keywords
+        (force majeure, clause, sub-clause) but ZERO DEC-031 / DEC-056
+        banned-tokens. Under the buggy implementation that imported
+        _KEYWORDS_EN/_BG, this query would be rejected as
+        "zero-search" — the system's primary use case (answering
+        contract-management questions about clauses, deadlines,
+        notices) would be DOA the moment M4 wired the decorated
+        tools into the live agent loop.
+
+        The fixed implementation routes through
+        contract_agent._banned_tokens.has_banned_token, which only
+        rejects literal banned-token substrings. This query reaches
+        data_source.search and returns search results, NOT
+        confidence: NONE.
+        """
+        from contract_agent.tools.strands_adapters import (
+            build_search_contract_tool,
+        )
+        ds = MagicMock()
+        ds.search.return_value = [
+            {"text": "Sub-Clause 19.1 Force Majeure...", "confidence": "HIGH"},
+        ]
+        tool_fn = build_search_contract_tool(ds)
+        underlying = _unwrap(tool_fn)
+        with patch(
+            "contract_agent.data.reranker.rerank_results",
+            return_value={
+                "results": [
+                    {"text": "Sub-Clause 19.1 ...", "confidence": "HIGH"},
+                ],
+                "contradictions": [],
+            },
+        ):
+            result_json = underlying(query="force majeure clause sub-clause 19")
+        result = json.loads(result_json)
+        # The guard did NOT reject — search was invoked.
+        assert ds.search.called, (
+            "Legal-vocabulary query was rejected at site (b). The guard "
+            "should only reject DEC-031 banned-tokens, not greeting-"
+            "detection keywords. F01 regression."
+        )
+        # Result is NOT a zero-search rejection envelope.
+        assert result.get("confidence") != "NONE", (
+            f"Query reached search but returned confidence: NONE. "
+            f"Result: {result!r}"
+        )
+        # The result count reflects the canned search result.
+        assert result.get("result_count", 0) >= 1
+
+    def test_legal_vocabulary_bg_passes_guard_and_reaches_search(self):
+        """F01 positive-path regression (Bulgarian).
+
+        Cyrillic counterpart: "претенция за удължаване срок" contains
+        THREE GREETING-DETECTION keywords from _KEYWORDS_BG (претенция,
+        удължаване, срок) but ZERO DEC-031 / DEC-056 banned-tokens.
+        Same logic as the English test — under the buggy
+        implementation the BG-language path was equally DOA. Lock the
+        Bulgarian-language path with its own assertion so a future
+        refactor that re-imports a Cyrillic-only keyword set is
+        caught.
+        """
+        from contract_agent.tools.strands_adapters import (
+            build_search_contract_tool,
+        )
+        ds = MagicMock()
+        ds.search.return_value = [
+            {"text": "Подклауза 20.1: уведомление в срок ...", "confidence": "HIGH"},
+        ]
+        tool_fn = build_search_contract_tool(ds)
+        underlying = _unwrap(tool_fn)
+        with patch(
+            "contract_agent.data.reranker.rerank_results",
+            return_value={
+                "results": [
+                    {"text": "Подклауза 20.1 ...", "confidence": "HIGH"},
+                ],
+                "contradictions": [],
+            },
+        ):
+            result_json = underlying(query="претенция за удължаване срок")
+        result = json.loads(result_json)
+        assert ds.search.called, (
+            "Bulgarian legal-vocabulary query was rejected at site (b). "
+            "F01 regression — site (b) must only reject DEC-031 banned-"
+            "tokens, not greeting-detection keywords."
+        )
+        assert result.get("confidence") != "NONE", (
+            f"BG query reached search but returned confidence: NONE. "
+            f"Result: {result!r}"
+        )
+        assert result.get("result_count", 0) >= 1
 
 
 class TestSearchExternalDispatcherRecheck:

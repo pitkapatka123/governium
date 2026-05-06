@@ -34,6 +34,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
 
 logger = logging.getLogger(__name__)
@@ -182,6 +183,17 @@ class PiiScrubbingSpanProcessor(SpanProcessor):
         `_attributes` BoundedAttributes mapping. Mutation here is the
         standard pattern for in-process redaction processors (see
         opentelemetry-instrumentation projects in the wild).
+
+        Pass-1 finding F03: the previous implementation only wrapped
+        `_redact` in try/except. If `_fail_closed` itself raised
+        (which F02 demonstrated is the production case under real
+        immutable BoundedAttributes), the exception escaped on_end,
+        propagated through the processor pipeline, and broke
+        `Span.end()`. The fix wraps BOTH `_redact` and `_fail_closed`
+        — if even `_fail_closed` is broken, we log and proceed
+        without raising. This preserves the design-003 sub-decision D
+        invariant: "any exception in on_end results in a span with
+        only the scrubber_failed marker; no exception propagates".
         """
         try:
             self._redact(span)
@@ -196,12 +208,55 @@ class PiiScrubbingSpanProcessor(SpanProcessor):
                 getattr(span, "name", "<unknown>"),
                 exc,
             )
-            self._fail_closed(span)
+            try:
+                self._fail_closed(span)
+            except Exception as exc2:  # pylint: disable=broad-except
+                # F03: even the fail-closed path raised. We cannot
+                # do better than log — the span continues down the
+                # pipeline AS-IS (without our redaction). This is the
+                # only path where unredacted content can reach the
+                # exporter; the F02 fix to _fail_closed should make
+                # this path practically unreachable, but we never
+                # want a buggy scrubber to crash the Lambda. Log
+                # loud so an operator notices the breakage.
+                logger.exception(
+                    "PiiScrubbingSpanProcessor _fail_closed itself "
+                    "raised on span %r: %s. Span continues down the "
+                    "pipeline without redaction — operator must "
+                    "investigate.",
+                    getattr(span, "name", "<unknown>"),
+                    exc2,
+                )
 
     def _redact(self, span: ReadableSpan) -> None:
-        """Walk span attributes + events; redact non-whitelisted keys."""
+        """Walk span attributes + events; redact non-whitelisted keys.
+
+        Span attributes (`span._attributes`) are constructed in the
+        OTel SDK with `immutable=False` (see
+        `opentelemetry/sdk/trace/__init__.py:845-850`), so we mutate
+        their values in place via `__setitem__`.
+
+        Event attributes are DIFFERENT — `add_event(...)` calls
+        `BoundedAttributes(...)` with the default `immutable=True`
+        (see `opentelemetry/sdk/trace/__init__.py:915-919` ->
+        `opentelemetry/attributes/__init__.py:258`). The
+        `BoundedAttributes.__setitem__` short-circuits on
+        `_immutable` and raises `TypeError`. Pass-1 finding F02:
+        the original implementation here did `event_attrs[key] = ...`
+        which crashes in real OTel runtime (tests passed because
+        the test fixture used a plain mutable `dict`-subclass, not
+        a real `BoundedAttributes`).
+
+        Fix: rebuild the event's attributes as a FRESH
+        `BoundedAttributes` with redacted values and rebind it via
+        `event._attributes = ...`. The `Event._attributes` slot is a
+        regular instance attribute (no `__slots__`, no setter
+        protection — `Event.attributes` is a `@property` getter only)
+        — this is the same pattern the SDK itself uses at line 854
+        of `sdk/trace/__init__.py`.
+        """
         # 1. Attributes — mutate every non-allowed key's value to the
-        #    redacted literal.
+        #    redacted literal. Span `_attributes` are immutable=False.
         attrs = getattr(span, "_attributes", None)
         if attrs is not None:
             for key in list(attrs.keys()):
@@ -209,10 +264,9 @@ class PiiScrubbingSpanProcessor(SpanProcessor):
                     attrs[key] = self._redacted_literal
 
         # 2. Events — for events whose name is in the scrubbed set,
-        #    redact every attribute on that event. The OTel SDK stores
-        #    events as a list of Event named-tuples on `_events`; each
-        #    Event has a `.attributes` field that is a BoundedAttributes
-        #    mapping (mutable) or None.
+        #    rebuild the event's attributes as a fresh BoundedAttributes
+        #    with every value redacted. Per F02 above, in-place mutation
+        #    raises TypeError on real (immutable) event attribute maps.
         events = getattr(span, "_events", None)
         if events is not None:
             for event in events:
@@ -221,13 +275,127 @@ class PiiScrubbingSpanProcessor(SpanProcessor):
                 event_attrs = getattr(event, "attributes", None)
                 if event_attrs is None:
                     continue
-                for key in list(event_attrs.keys()):
-                    event_attrs[key] = self._redacted_literal
+                self._replace_event_attrs(
+                    event,
+                    event_attrs,
+                    {k: self._redacted_literal for k in event_attrs},
+                )
+
+    def _replace_event_attrs(
+        self,
+        event: Any,
+        original: Any,
+        new_values: dict,
+    ) -> None:
+        """Replace an event's attribute mapping with redacted values.
+
+        Real OTel `Event` (production path):
+          `Event.attributes` is a `@property` getter (read-only) backed
+          by `Event._attributes` (a plain instance attribute that
+          stores a `BoundedAttributes`). The SDK constructs that
+          BoundedAttributes with `immutable=True` (see
+          `add_event(...)` at `sdk/trace/__init__.py:915-919` ->
+          `BoundedAttributes.__init__` default at
+          `attributes/__init__.py:258`). Mutation via `__setitem__`
+          raises `TypeError`. F02 fix: rebuild the storage as a new
+          `BoundedAttributes(immutable=True)` and rebind via
+          `event._attributes = ...`. The SDK itself uses the same
+          pattern at `sdk/trace/__init__.py:854`.
+
+        Test-fixture path (`_FakeEvent`):
+          `attributes` is a regular instance attribute (no property,
+          no underscore-prefixed storage). For these we set
+          `event.attributes = ...` directly. We detect this case by
+          checking whether `event._attributes` exists; if not, the
+          fixture stores attrs at `attributes`.
+
+        The replacement is `immutable=True` to match the SDK's
+        `add_event(...)` default — exporters downstream rely on the
+        event being immutable from on-end onward.
+        """
+        if isinstance(original, BoundedAttributes):
+            maxlen = original.maxlen
+            max_value_len = original.max_value_len
+        else:
+            # Test-fixture path — pick safe defaults that never drop
+            # attributes regardless of caller's intent.
+            maxlen = max(len(new_values), 1)
+            max_value_len = None
+        new_attrs = BoundedAttributes(
+            maxlen=maxlen,
+            attributes=new_values,
+            immutable=True,
+            max_value_len=max_value_len,
+        )
+        # Detect storage shape:
+        #   - Real OTel Event: has `_attributes` (storage) AND
+        #     `attributes` (property). Rebind `_attributes`.
+        #   - Test fixture (_FakeEvent): only has `attributes`. The
+        #     `_attributes` attribute does not exist on the instance.
+        #     Set `attributes` directly. Note: built-in `hasattr` is
+        #     unreliable when a property's getter raises, but for
+        #     real OTel Event the storage attribute always exists
+        #     after construction.
+        if "_attributes" in getattr(event, "__dict__", {}):
+            # Real OTel SDK path — rebind the storage attribute. The
+            # `attributes` property reads from `_attributes`, so the
+            # rebinding propagates.
+            event._attributes = new_attrs
+        else:
+            # Fixture path — `attributes` is a plain instance attr.
+            # We try setting it directly. If that fails (frozen
+            # fixture), fall back to in-place mutation of `original`.
+            try:
+                event.attributes = new_attrs
+            except (AttributeError, TypeError):
+                # Frozen object — try to mutate `original` in place
+                # as a last resort. If it's also immutable, re-raise
+                # so the on_end except handler triggers _fail_closed.
+                for key, value in new_values.items():
+                    original[key] = value
 
     def _fail_closed(self, span: ReadableSpan) -> None:
         """Strip every attribute + every event, leave only the
         scrubber_failed marker. Any leak path is closed.
+
+        Pass-1 finding F03 — order reversal: events are cleared
+        FIRST, then attributes. Events are the higher-PII-density
+        surface (per design-003 §"Context", events typically carry
+        full prompt content while attributes carry metadata + token
+        counts). If we crash partway through this method, having
+        events scrubbed is more important than having attributes
+        scrubbed. Same fail-closed prioritization rationale as the
+        on_end ordering.
+
+        Pass-1 finding F02: events use immutable BoundedAttributes
+        in real OTel runtime (the SDK's `add_event(...)` builds them
+        with the default `immutable=True`). The previous
+        implementation tried `event_attrs[key] = ...` which raises
+        TypeError. Fix: rebuild as a fresh BoundedAttributes via
+        `_replace_event_attrs`, the same way `_redact` does.
         """
+        # 1. Events FIRST — higher-PII-density. Rebuild each event's
+        #    attribute map as a fresh redacted-only BoundedAttributes.
+        #    Note: in fail-closed mode we redact ALL events regardless
+        #    of name (vs. _redact which only touches scrubbed names) —
+        #    if our scrubber is broken we cannot trust any event-name
+        #    classification.
+        events = getattr(span, "_events", None)
+        if events is not None:
+            for event in events:
+                event_attrs = getattr(event, "attributes", None)
+                if event_attrs is None:
+                    continue
+                self._replace_event_attrs(
+                    event,
+                    event_attrs,
+                    {k: self._redacted_literal for k in event_attrs},
+                )
+
+        # 2. Attributes SECOND — span attributes are immutable=False
+        #    so in-place __setitem__ works. Add marker last so an
+        #    exporter can distinguish a "scrubber_failed" span from
+        #    a normally-redacted one.
         attrs = getattr(span, "_attributes", None)
         if attrs is not None:
             keys_to_clear = list(attrs.keys())
@@ -237,14 +405,6 @@ class PiiScrubbingSpanProcessor(SpanProcessor):
                 # literal for every key, then add marker.
                 attrs[key] = self._redacted_literal
             attrs[_SCRUBBER_FAILED_KEY] = True
-        events = getattr(span, "_events", None)
-        if events is not None:
-            for event in events:
-                event_attrs = getattr(event, "attributes", None)
-                if event_attrs is None:
-                    continue
-                for key in list(event_attrs.keys()):
-                    event_attrs[key] = self._redacted_literal
 
     def shutdown(self) -> None:
         """No resources to release."""

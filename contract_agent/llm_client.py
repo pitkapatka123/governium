@@ -257,6 +257,17 @@ def build_strands_model():
         #   grep -rn 'BedrockModel(' contract_agent/
         # tests/test_strands_factory.py::test_grep_regression_eu_central_1_at_every_construction
         # locks this invariant.
+        #
+        # DO NOT add `endpoint_url=` or `boto_session=` kwargs without
+        # a DEC amendment — both can silently subvert the EU-residency
+        # pin in DEC-037. `endpoint_url` overrides the SDK's
+        # region-derived endpoint resolution, and a pre-built
+        # `boto_session` can carry a different region/endpoint that
+        # supersedes the `region_name` constructor argument. The AST
+        # walker test in test_strands_factory.py
+        # (test_grep_regression_eu_central_1_at_every_construction)
+        # asserts both are absent at every BedrockModel(...) call
+        # site under contract_agent/. F04 lock-in.
         return BedrockModel(
             model_id=config.MAIN_MODEL,
             region_name="eu-central-1",
