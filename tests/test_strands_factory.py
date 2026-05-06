@@ -18,13 +18,89 @@ Lock invariants:
     BEDROCK_GUARDRAIL_ID and BEDROCK_GUARDRAIL_VERSION are populated
     (design-005 §C).
 
-Lower bound per design-006 §F table: ≥ 6 tests. This file delivers 8.
+Lower bound per design-006 §F table: ≥ 6 tests. This file delivers 8 +
+3 Pass-3 negative tests for the AST walker (T01 closure).
 """
+import ast
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from contract_agent import config
+
+
+# ----------------------------------------------------------------------
+# AST walker helper — shared by the positive grep regression test and
+# the Pass-3 negative tests (T01 closure).
+#
+# A construction-site record is a tuple:
+#   (relative_path: str, lineno: int,
+#    has_literal_eu_central_1: bool,
+#    forbidden_kwargs_present: list[str])
+# ----------------------------------------------------------------------
+def _walk_for_bedrock_construction_sites(
+    tree: ast.AST, relative_path: str
+) -> list[tuple[str, int, bool, list[str]]]:
+    """Walk an AST and return BedrockModel(...) construction-site records.
+
+    For every `BedrockModel(...)` ast.Call node (matched either as an
+    ast.Name or as an ast.Attribute with attr "BedrockModel"), inspect
+    its keyword arguments and produce a 4-tuple:
+
+      (relative_path, lineno, has_literal_eu_central_1,
+       forbidden_kwargs_present)
+
+    where `has_literal_eu_central_1` is True iff a kwarg
+    `region_name="eu-central-1"` (literal-string ast.Constant) is
+    present, and `forbidden_kwargs_present` lists any of
+    {"endpoint_url", "boto_session"} kwargs encountered.
+
+    This helper is the SHARED logic invoked by both the positive
+    grep-regression test (which scans real production code under
+    contract_agent/ and asserts zero offenders) and the Pass-3
+    negative tests (which synthesize an AST with offender kwargs and
+    assert the helper detects them). The factoring is the T01 fix
+    locking the walker against silent neutering — if a future refactor
+    typoes the kwarg-name comparison or short-circuits the loop, the
+    parameterized negative tests fail loud, while the positive test
+    alone would silently keep passing on green production code.
+    """
+    sites: list[tuple[str, int, bool, list[str]]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        # Match either `BedrockModel(...)` or
+        # `<module>.BedrockModel(...)` — both call shapes are
+        # legitimate. The AST `func` is either ast.Name with
+        # id "BedrockModel" or ast.Attribute with attr
+        # "BedrockModel".
+        target_name: str | None = None
+        if isinstance(node.func, ast.Name):
+            target_name = node.func.id
+        elif isinstance(node.func, ast.Attribute):
+            target_name = node.func.attr
+        if target_name != "BedrockModel":
+            continue
+        # Inspect kwargs at this construction site.
+        has_literal_eu_central_1 = False
+        forbidden_kwargs_present: list[str] = []
+        for kw in node.keywords:
+            if kw.arg == "region_name":
+                if isinstance(kw.value, ast.Constant) and kw.value.value == "eu-central-1":
+                    has_literal_eu_central_1 = True
+            elif kw.arg in ("endpoint_url", "boto_session"):
+                # F04 — these kwargs are forbidden at every
+                # construction site because either could
+                # silently bypass the region_name pin.
+                forbidden_kwargs_present.append(kw.arg)
+        sites.append((
+            relative_path,
+            node.lineno,
+            has_literal_eu_central_1,
+            forbidden_kwargs_present,
+        ))
+    return sites
 
 
 class TestStrandsFactoryBranching:
@@ -241,10 +317,8 @@ class TestRegionConstructionGrepRegression:
         construction site; the only sanctioned construction is the
         single factory in `llm_client.build_strands_model`.
         """
-        import ast
-        from pathlib import Path
         contract_agent_root = Path(__file__).resolve().parent.parent / "contract_agent"
-        construction_sites = []
+        construction_sites: list[tuple[str, int, bool, list[str]]] = []
         for py_path in contract_agent_root.rglob("*.py"):
             with py_path.open("r", encoding="utf-8") as f:
                 source = f.read()
@@ -252,39 +326,14 @@ class TestRegionConstructionGrepRegression:
                 tree = ast.parse(source)
             except SyntaxError:
                 continue
-            for node in ast.walk(tree):
-                if not isinstance(node, ast.Call):
-                    continue
-                # Match either `BedrockModel(...)` or
-                # `<module>.BedrockModel(...)` — both call shapes are
-                # legitimate. The AST `func` is either ast.Name with
-                # id "BedrockModel" or ast.Attribute with attr
-                # "BedrockModel".
-                target_name: str | None = None
-                if isinstance(node.func, ast.Name):
-                    target_name = node.func.id
-                elif isinstance(node.func, ast.Attribute):
-                    target_name = node.func.attr
-                if target_name != "BedrockModel":
-                    continue
-                # Inspect kwargs at this construction site.
-                has_literal_eu_central_1 = False
-                forbidden_kwargs_present: list[str] = []
-                for kw in node.keywords:
-                    if kw.arg == "region_name":
-                        if isinstance(kw.value, ast.Constant) and kw.value.value == "eu-central-1":
-                            has_literal_eu_central_1 = True
-                    elif kw.arg in ("endpoint_url", "boto_session"):
-                        # F04 — these kwargs are forbidden at every
-                        # construction site because either could
-                        # silently bypass the region_name pin.
-                        forbidden_kwargs_present.append(kw.arg)
-                construction_sites.append((
-                    py_path.relative_to(contract_agent_root.parent).as_posix(),
-                    node.lineno,
-                    has_literal_eu_central_1,
-                    forbidden_kwargs_present,
-                ))
+            relative_path = py_path.relative_to(contract_agent_root.parent).as_posix()
+            # Delegate the per-tree walk to the shared helper. The
+            # helper is the same code path the Pass-3 negative tests
+            # below exercise on synthesized ASTs — locking the walker
+            # against silent neutering (T01).
+            construction_sites.extend(
+                _walk_for_bedrock_construction_sites(tree, relative_path)
+            )
 
         # design-001's factory is the single anticipated construction
         # site. Test fails fast if zero matches (the factory was
@@ -325,4 +374,138 @@ class TestRegionConstructionGrepRegression:
             f"violating DEC-037 caveat 1 / Schrems II / GDPR "
             f"Art.44–46. Adding either requires a DEC amendment.\n"
             f"Offenders:\n{chr(10).join(forbidden_offenders)}"
+        )
+
+
+class TestRegionConstructionASTWalkerNegative:
+    """Pass-3 T01 closure — negative tests proving the AST walker shared
+    by `test_grep_regression_eu_central_1_at_every_construction` actually
+    flags forbidden kwargs.
+
+    The positive grep-regression test passes today because production
+    code is clean (the single factory in `llm_client.build_strands_model`
+    uses the literal `region_name="eu-central-1"` kwarg and no forbidden
+    `endpoint_url=` or `boto_session=` kwargs). But that test alone
+    proves nothing about the walker's correctness — a typo collapsing
+    the forbidden-kwargs tuple to `("endpoint_url",)` only, an
+    accidental `if False:` slipped into the inner loop, or a `pass`
+    swapped for the offender-append, would silently neuter the walker.
+    Production could then add `endpoint_url=...` and the F04 lock would
+    be vacuous.
+
+    These negative tests synthesize in-memory ASTs containing
+    `BedrockModel(...)` calls with the forbidden kwargs and assert the
+    SAME walker reports them as offenders. If a future refactor breaks
+    the walker, the parameterized negative tests fail loud while the
+    positive test continues to silently pass.
+
+    The bonus `region_name="us-east-1"` test also locks the
+    region-pin half of the walker against silent neutering (the
+    `has_literal_eu_central_1` branch).
+    """
+
+    @pytest.mark.parametrize("forbidden_kwarg", ["endpoint_url", "boto_session"])
+    def test_walker_flags_forbidden_kwarg(self, forbidden_kwarg: str) -> None:
+        """Walker MUST flag a synthesized BedrockModel(...) call carrying
+        endpoint_url= or boto_session= as an offender — proving the
+        walker isn't a no-op on these kwargs.
+
+        Parameterised over both forbidden kwargs so a future regression
+        that handles only one but not the other is also caught (e.g.
+        a typo that collapses the tuple `("endpoint_url", "boto_session")`
+        to `("endpoint_url",)` would still pass for endpoint_url but
+        fail for boto_session — the parameterization surfaces that).
+        """
+        src = (
+            "from strands.models.bedrock import BedrockModel\n"
+            f"m = BedrockModel(model_id='eu.anthropic.claude-opus-4-6-v1', "
+            f"region_name='eu-central-1', {forbidden_kwarg}='value')\n"
+        )
+        tree = ast.parse(src)
+        sites = _walk_for_bedrock_construction_sites(tree, "<synthesized>")
+        # Walker must produce exactly one site for the synthesized
+        # BedrockModel(...) call.
+        assert len(sites) == 1, (
+            f"AST walker failed to flag the synthesized BedrockModel "
+            f"construction site at all — walker may have been "
+            f"neutered (Call-node detection broken). Synthesized "
+            f"source:\n{src}"
+        )
+        _path, _lineno, has_literal_eu, forbidden_kwargs_present = sites[0]
+        # Region pin is present and correct in the synthesized source —
+        # the walker must read the literal kwarg correctly.
+        assert has_literal_eu is True, (
+            f"AST walker failed to recognise the literal kwarg "
+            f"`region_name=\"eu-central-1\"` in the synthesized "
+            f"source — walker's region-pin detection may be neutered. "
+            f"Synthesized source:\n{src}"
+        )
+        # CRITICAL — the forbidden kwarg MUST be flagged. This is the
+        # T01 lock against silent neutering of the F04 forbidden-kwargs
+        # check.
+        assert forbidden_kwarg in forbidden_kwargs_present, (
+            f"AST walker failed to flag `{forbidden_kwarg}=` as an "
+            f"offender. Walker may have been neutered — a typo in the "
+            f"forbidden-kwargs tuple, an accidental short-circuit, or "
+            f"a swapped `pass` for the offender-append would all cause "
+            f"this. The F04 lock against silent EU-residency bypass "
+            f"(DEC-037 caveat 1, Schrems II / GDPR Art.44–46) depends "
+            f"on this walker being correct. forbidden_kwargs_present="
+            f"{forbidden_kwargs_present!r}, synthesized source:\n{src}"
+        )
+
+    def test_walker_clean_when_no_forbidden_kwargs(self) -> None:
+        """Sanity check: a synthesized BedrockModel(...) call with the
+        correct literal `region_name="eu-central-1"` kwarg and NO
+        forbidden kwargs produces a site record with `has_literal_eu`
+        True and empty `forbidden_kwargs_present`.
+
+        Pairs with the parameterized negative test above to prove the
+        walker discriminates: forbidden kwargs flagged, clean
+        construction not flagged. A bug that always returns the same
+        offenders list (e.g. a hard-coded `["endpoint_url"]` for
+        debugging that escaped) would fail this clean-case test.
+        """
+        src = (
+            "from strands.models.bedrock import BedrockModel\n"
+            "m = BedrockModel(model_id='eu.anthropic.claude-opus-4-6-v1', "
+            "region_name='eu-central-1')\n"
+        )
+        tree = ast.parse(src)
+        sites = _walk_for_bedrock_construction_sites(tree, "<synthesized>")
+        assert len(sites) == 1
+        _, _, has_literal_eu, forbidden_kwargs_present = sites[0]
+        assert has_literal_eu is True
+        assert forbidden_kwargs_present == [], (
+            f"Walker flagged forbidden kwargs on a clean BedrockModel "
+            f"construction. Synthesized source:\n{src}\n"
+            f"forbidden_kwargs_present={forbidden_kwargs_present!r}"
+        )
+
+    def test_walker_flags_wrong_region_literal(self) -> None:
+        """Bonus negative test: a synthesized BedrockModel(...) call
+        with the WRONG region literal (`region_name="us-east-1"`) MUST
+        produce a site record with `has_literal_eu_central_1=False`,
+        proving the region-pin half of the walker isn't neutered.
+
+        If a future refactor accidentally short-circuits the literal
+        comparison (e.g. `if kw.arg == "region_name": has_literal_eu_central_1 = True`
+        without checking the value), the positive grep-regression test
+        on green production code would silently pass while the wall
+        was vacuous. This test fails loud in that scenario.
+        """
+        src = (
+            "from strands.models.bedrock import BedrockModel\n"
+            "m = BedrockModel(model_id='eu.anthropic.claude-opus-4-6-v1', "
+            "region_name='us-east-1')\n"
+        )
+        tree = ast.parse(src)
+        sites = _walk_for_bedrock_construction_sites(tree, "<synthesized>")
+        assert len(sites) == 1
+        _, _, has_literal_eu, _ = sites[0]
+        assert has_literal_eu is False, (
+            f"AST walker incorrectly recognised `region_name=\"us-east-1\"` "
+            f"as the EU-central-1 literal — walker's value-equality check "
+            f"may be neutered. The DEC-037 caveat 1 lock depends on "
+            f"this comparison being exact. Synthesized source:\n{src}"
         )
