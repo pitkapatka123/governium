@@ -97,13 +97,45 @@ def _make_token(claims=None, private_key=None, headers=None):
     )
 
 
-def _make_event(token=None, method_arn=None):
-    """Build a Lambda Authorizer event."""
+def _make_event(token=None, method_arn=None, expected_tenant_id="tenant_abc",
+                header_name="Authorization", include_stage_vars=True,
+                stage_vars_override=None):
+    """
+    Build a Lambda Authorizer REQUEST-type event.
+
+    REQUEST authorizer shape per AWS docs:
+        {
+            "type": "REQUEST",
+            "methodArn": "...",
+            "headers": {"Authorization": "Bearer ...", ...},
+            "stageVariables": {"expected_tenant_id": "...", ...},
+            "requestContext": {...}, "path": "...", "httpMethod": "..."
+        }
+
+    Args:
+        token: JWT string (no "Bearer " prefix). If None, header is omitted.
+        method_arn: API Gateway method ARN.
+        expected_tenant_id: Value for stageVariables.expected_tenant_id.
+            Defaults to "tenant_abc" (the default JWT custom:tenant_id), so
+            the positive path matches without callers having to set it.
+        header_name: Name of the Authorization header (used for case-insensitive
+            tests — "authorization", "AUTHORIZATION", etc.).
+        include_stage_vars: If False, omit stageVariables entirely.
+        stage_vars_override: If provided, replaces the entire stageVariables dict.
+    """
     if method_arn is None:
         method_arn = "arn:aws:execute-api:eu-central-1:538661800137:abc123/prod/GET/chat"
-    event = {"methodArn": method_arn}
+    event = {
+        "type": "REQUEST",
+        "methodArn": method_arn,
+        "headers": {},
+    }
     if token is not None:
-        event["authorizationToken"] = f"Bearer {token}"
+        event["headers"][header_name] = f"Bearer {token}"
+    if stage_vars_override is not None:
+        event["stageVariables"] = stage_vars_override
+    elif include_stage_vars:
+        event["stageVariables"] = {"expected_tenant_id": expected_tenant_id}
     return event
 
 
@@ -202,15 +234,25 @@ class TestMissingToken:
         """Token without 'Bearer ' prefix is rejected."""
         from contract_agent.auth import handler
 
-        event = {"authorizationToken": "eyJhbGciOiJSUzI1NiJ9...", "methodArn": "arn:aws:execute-api:eu-central-1:123:abc/prod/GET/chat"}
+        event = {
+            "type": "REQUEST",
+            "methodArn": "arn:aws:execute-api:eu-central-1:123:abc/prod/GET/chat",
+            "headers": {"Authorization": "eyJhbGciOiJSUzI1NiJ9..."},
+            "stageVariables": {"expected_tenant_id": "tenant_abc"},
+        }
         result = handler(event, None)
         assert result == "Unauthorized"
 
     def test_missing_token_returns_unauthorized(self, mock_jwks):
-        """No authorizationToken key returns Unauthorized."""
+        """No Authorization header returns Unauthorized."""
         from contract_agent.auth import handler
 
-        event = {"methodArn": "arn:aws:execute-api:eu-central-1:123:abc/prod/GET/chat"}
+        event = {
+            "type": "REQUEST",
+            "methodArn": "arn:aws:execute-api:eu-central-1:123:abc/prod/GET/chat",
+            "headers": {},
+            "stageVariables": {"expected_tenant_id": "tenant_abc"},
+        }
         result = handler(event, None)
         assert result == "Unauthorized"
 
@@ -401,3 +443,299 @@ class TestBuildPolicy:
         assert policy["context"]["count"] == 42  # numbers pass through
         assert policy["context"]["active"] is True  # bools pass through
         assert policy["context"]["name"] == "test"
+
+
+# =============================================================
+# REQUEST authorizer — cross-tenant spoof gate (S01 Sprint 1 phase-boundary)
+# =============================================================
+
+
+class TestCrossTenantSpoofGate:
+    """
+    S01 closure (path A) — cross-tenant spoof must be rejected at the authorizer
+    BEFORE Lambda invocation. JWT custom:tenant_id MUST match
+    stageVariables.expected_tenant_id (configured per API Gateway stage).
+
+    Closes design `docs/upload-lock-design.md` §7.2 cross-tenant negative test
+    (partial — the data-layer IAM scoping test remains a separate Sprint 1 W3 task).
+    """
+
+    def test_authorizer_denies_cross_tenant_spoof(self, mock_jwks):
+        """
+        Cross-tenant attack: user authenticates as tenant-synth-alpha, then
+        targets the tenant-synth-beta stage. JWT signature is valid, but
+        tenant_id != expected_tenant_id → Deny.
+        """
+        from contract_agent.auth import handler
+
+        token = _make_token({"custom:tenant_id": "tenant-synth-alpha"})
+        event = _make_event(token=token, expected_tenant_id="tenant-synth-beta")
+        result = handler(event, None)
+        assert result == "Unauthorized", \
+            "cross-tenant JWT must be rejected when stage var mismatches"
+
+    def test_matching_tenant_id_allowed(self, mock_jwks):
+        """Sanity: when JWT tenant matches stage var, Allow policy returned."""
+        from contract_agent.auth import handler
+
+        token = _make_token({"custom:tenant_id": "tenant-synth-alpha"})
+        event = _make_event(token=token, expected_tenant_id="tenant-synth-alpha")
+        result = handler(event, None)
+        assert isinstance(result, dict)
+        assert result["policyDocument"]["Statement"][0]["Effect"] == "Allow"
+        assert result["context"]["tenant_id"] == "tenant-synth-alpha"
+
+    def test_case_sensitive_tenant_comparison(self, mock_jwks):
+        """
+        Comparison is strict literal — no normalization, no case-fold.
+        tenant-synth-Alpha != tenant-synth-alpha.
+        """
+        from contract_agent.auth import handler
+
+        token = _make_token({"custom:tenant_id": "tenant-synth-alpha"})
+        # Stage var with capital letter — must NOT match.
+        # Note: the JWT tenant_id passes _SAFE_TENANT_RE; the stage-var doesn't
+        # need to match the regex (it's an external configuration value).
+        event = _make_event(token=token, expected_tenant_id="tenant-synth-Alpha")
+        result = handler(event, None)
+        assert result == "Unauthorized"
+
+    def test_jwt_tenant_substring_of_stage_tenant_denied(self, mock_jwks):
+        """
+        Defense-in-depth: substring match must NOT pass.
+        JWT tenant_id "tenant_a" against stage "tenant_abc" → Deny.
+        """
+        from contract_agent.auth import handler
+
+        token = _make_token({"custom:tenant_id": "tenant_a"})
+        event = _make_event(token=token, expected_tenant_id="tenant_abc")
+        result = handler(event, None)
+        assert result == "Unauthorized"
+
+
+class TestMissingAuthorizationHeader:
+    """REQUEST authorizer must Deny when Authorization header is absent or malformed."""
+
+    def test_missing_header_dict_denied(self, mock_jwks):
+        """No headers key in event → Deny."""
+        from contract_agent.auth import handler
+
+        event = {
+            "type": "REQUEST",
+            "methodArn": "arn:aws:execute-api:eu-central-1:123:abc/prod/GET/chat",
+            "stageVariables": {"expected_tenant_id": "tenant_abc"},
+        }
+        result = handler(event, None)
+        assert result == "Unauthorized"
+
+    def test_empty_headers_denied(self, mock_jwks):
+        """headers={} → Deny."""
+        from contract_agent.auth import handler
+
+        event = {
+            "type": "REQUEST",
+            "methodArn": "arn:aws:execute-api:eu-central-1:123:abc/prod/GET/chat",
+            "headers": {},
+            "stageVariables": {"expected_tenant_id": "tenant_abc"},
+        }
+        result = handler(event, None)
+        assert result == "Unauthorized"
+
+    def test_authorization_header_lowercase_accepted(self, mock_jwks):
+        """Case-insensitive lookup: lowercase 'authorization' must match."""
+        from contract_agent.auth import handler
+
+        token = _make_token()
+        event = _make_event(token=token, header_name="authorization")
+        result = handler(event, None)
+        assert isinstance(result, dict)
+        assert result["policyDocument"]["Statement"][0]["Effect"] == "Allow"
+
+    def test_authorization_header_mixed_case_accepted(self, mock_jwks):
+        """Case-insensitive lookup: 'AUTHORIZATION' must match."""
+        from contract_agent.auth import handler
+
+        token = _make_token()
+        event = _make_event(token=token, header_name="AUTHORIZATION")
+        result = handler(event, None)
+        assert isinstance(result, dict)
+        assert result["policyDocument"]["Statement"][0]["Effect"] == "Allow"
+
+    def test_headers_not_dict_denied(self, mock_jwks):
+        """headers as string instead of dict → Deny (defensive)."""
+        from contract_agent.auth import handler
+
+        event = {
+            "type": "REQUEST",
+            "methodArn": "arn:aws:execute-api:eu-central-1:123:abc/prod/GET/chat",
+            "headers": "not-a-dict",
+            "stageVariables": {"expected_tenant_id": "tenant_abc"},
+        }
+        result = handler(event, None)
+        assert result == "Unauthorized"
+
+
+class TestMissingStageVariables:
+    """REQUEST authorizer must Deny when expected_tenant_id stage var is absent."""
+
+    def test_missing_stage_variables_key_denied(self, mock_jwks):
+        """No stageVariables key in event → Deny."""
+        from contract_agent.auth import handler
+
+        token = _make_token()
+        event = _make_event(token=token, include_stage_vars=False)
+        # _make_event with include_stage_vars=False omits the key entirely.
+        assert "stageVariables" not in event
+        result = handler(event, None)
+        assert result == "Unauthorized"
+
+    def test_empty_stage_variables_dict_denied(self, mock_jwks):
+        """stageVariables={} (no expected_tenant_id) → Deny."""
+        from contract_agent.auth import handler
+
+        token = _make_token()
+        event = _make_event(token=token, stage_vars_override={})
+        result = handler(event, None)
+        assert result == "Unauthorized"
+
+    def test_empty_string_expected_tenant_id_denied(self, mock_jwks):
+        """expected_tenant_id="" → Deny (treated as missing)."""
+        from contract_agent.auth import handler
+
+        token = _make_token()
+        event = _make_event(token=token,
+                            stage_vars_override={"expected_tenant_id": ""})
+        result = handler(event, None)
+        assert result == "Unauthorized"
+
+    def test_none_expected_tenant_id_denied(self, mock_jwks):
+        """expected_tenant_id=None → Deny."""
+        from contract_agent.auth import handler
+
+        token = _make_token()
+        event = _make_event(token=token,
+                            stage_vars_override={"expected_tenant_id": None})
+        result = handler(event, None)
+        assert result == "Unauthorized"
+
+    def test_stage_variables_not_dict_denied(self, mock_jwks):
+        """stageVariables as string instead of dict → Deny (defensive)."""
+        from contract_agent.auth import handler
+
+        token = _make_token()
+        event = _make_event(token=token, stage_vars_override="not-a-dict")
+        result = handler(event, None)
+        assert result == "Unauthorized"
+
+
+# =============================================================
+# Helper-function unit tests (REQUEST authorizer additions)
+# =============================================================
+
+
+class TestGetHeaderCaseInsensitive:
+    """Unit tests for _get_header_case_insensitive."""
+
+    def test_exact_case_match(self):
+        from contract_agent.auth import _get_header_case_insensitive
+        assert _get_header_case_insensitive(
+            {"Authorization": "Bearer x"}, "Authorization") == "Bearer x"
+
+    def test_lower_case_match(self):
+        from contract_agent.auth import _get_header_case_insensitive
+        assert _get_header_case_insensitive(
+            {"authorization": "Bearer x"}, "Authorization") == "Bearer x"
+
+    def test_upper_case_match(self):
+        from contract_agent.auth import _get_header_case_insensitive
+        assert _get_header_case_insensitive(
+            {"AUTHORIZATION": "Bearer x"}, "Authorization") == "Bearer x"
+
+    def test_mixed_case_match(self):
+        from contract_agent.auth import _get_header_case_insensitive
+        assert _get_header_case_insensitive(
+            {"AuThOrIzAtIoN": "Bearer x"}, "Authorization") == "Bearer x"
+
+    def test_missing_header_returns_none(self):
+        from contract_agent.auth import _get_header_case_insensitive
+        assert _get_header_case_insensitive({"X-Other": "foo"}, "Authorization") is None
+
+    def test_none_headers_returns_none(self):
+        from contract_agent.auth import _get_header_case_insensitive
+        assert _get_header_case_insensitive(None, "Authorization") is None
+
+    def test_non_dict_headers_returns_none(self):
+        from contract_agent.auth import _get_header_case_insensitive
+        assert _get_header_case_insensitive("not-a-dict", "Authorization") is None
+        assert _get_header_case_insensitive(["list"], "Authorization") is None
+
+
+class TestMaskTenantId:
+    """Unit tests for _mask_tenant_id — operational privacy."""
+
+    def test_full_tenant_id_masked(self):
+        from contract_agent.auth import _mask_tenant_id
+        assert _mask_tenant_id("tenant-synth-alpha") == "tena*** (18)"
+
+    def test_short_tenant_id(self):
+        from contract_agent.auth import _mask_tenant_id
+        # Even short IDs only show first 4 chars max
+        assert _mask_tenant_id("ab") == "ab*** (2)"
+
+    def test_empty_string(self):
+        from contract_agent.auth import _mask_tenant_id
+        assert _mask_tenant_id("") == "<empty> (0)"
+
+    def test_none(self):
+        from contract_agent.auth import _mask_tenant_id
+        assert _mask_tenant_id(None) == "<none>"
+
+    def test_non_string(self):
+        from contract_agent.auth import _mask_tenant_id
+        assert _mask_tenant_id(123).startswith("<non-str:")
+        assert _mask_tenant_id(["list"]).startswith("<non-str:")
+
+    def test_full_tenant_id_not_in_output(self):
+        """Mask must NEVER leak full tenant_id — operational privacy."""
+        from contract_agent.auth import _mask_tenant_id
+        full = "tenant-synth-alpha"
+        masked = _mask_tenant_id(full)
+        assert full not in masked
+        # Only the first 4-char prefix is allowed
+        assert "synth" not in masked
+        assert "alpha" not in masked
+
+
+class TestDec026StandaloneInvariant:
+    """
+    DEC-026: auth.py is a separate deployment unit; ZERO imports from
+    contract_agent.* are allowed. Any import would couple the standalone
+    authorizer's deployment to the main agent's Docker image.
+
+    AST-based check (not source-text) — substring matching against source
+    would false-positive on docstring mentions of the rule itself.
+    """
+
+    def test_auth_module_has_no_contract_agent_imports(self):
+        import ast
+        import inspect
+        import contract_agent.auth as auth_mod
+
+        source = inspect.getsource(auth_mod)
+        tree = ast.parse(source)
+
+        violations = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                # `from X import Y` — check module path
+                module = node.module or ""
+                if module == "contract_agent" or module.startswith("contract_agent."):
+                    violations.append(f"from {module} import ...")
+            elif isinstance(node, ast.Import):
+                # `import X` — check each name
+                for alias in node.names:
+                    if alias.name == "contract_agent" or alias.name.startswith("contract_agent."):
+                        violations.append(f"import {alias.name}")
+
+        assert not violations, \
+            f"DEC-026 violation: auth.py has forbidden contract_agent imports: {violations}"
