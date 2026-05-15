@@ -267,6 +267,270 @@ class TestAcquire:
 
 
 # =============================================================
+# TestAcquireConditionalClauses — isolate each OR-clause of the
+# design § 4.2 three-clause conditional
+#
+# `attribute_not_exists(lock_held) OR lock_held = :false OR
+#  expires_at < :now`
+#
+# The existing TestAcquire tests verify the conditional AS A WHOLE
+# but they do not isolate WHICH clause is load-bearing for any given
+# pre-state. A future refactor that accidentally drops one OR-clause
+# (e.g., removing `lock_held = :false`) would still pass the existing
+# happy-path / stale-lock tests by collateral coverage. The tests in
+# this class set up pre-states such that ONLY ONE clause can match,
+# pinning each clause as independently load-bearing.
+# =============================================================
+
+
+class TestAcquireConditionalClauses:
+    """Each test isolates exactly one OR-clause of the design § 4.2
+    three-clause conditional. Drop any single clause and exactly one
+    test in this class breaks loudly — the conditional drift becomes
+    a CI failure rather than a latent regression."""
+
+    def test_acquire_succeeds_via_attribute_not_exists_clause(
+        self, lock, dynamodb
+    ):
+        """ONLY `attribute_not_exists(lock_held)` can match — the row
+        truly does not exist. Pre-condition assertion via `get_item`
+        proves the empty-slot setup, then acquire succeeds and writes
+        a fresh row."""
+        table = dynamodb.Table(TABLE_NAME)
+        # Pre-condition: no row whatsoever for this tenant.
+        pre = table.get_item(Key={"tenant_id": "tenant-synth-alpha"})
+        assert "Item" not in pre, (
+            "pre-condition failed: row should be absent for this test"
+        )
+
+        ok = lock.acquire(
+            tenant_id="tenant-synth-alpha",
+            request_id="req-attr-not-exists",
+            function_name="ingestion",
+        )
+        assert ok is True
+
+        # Post-condition: row written with this caller as holder.
+        item = table.get_item(
+            Key={"tenant_id": "tenant-synth-alpha"}
+        )["Item"]
+        assert item["held_by"] == "req-attr-not-exists"
+        assert item["lock_held"] is True
+
+    def test_acquire_succeeds_via_lock_held_false_clause(
+        self, lock, dynamodb
+    ):
+        """ONLY `lock_held = :false` can match: row has `lock_held=False`,
+        NO `expires_at` (so clause 3 evaluates undefined / false), and
+        `lock_held` attribute IS present (so clause 1 doesn't match).
+        Post-condition: `held_by` is the NEW request_id — proves the
+        conditional fired and the write proceeded under this clause."""
+        table = dynamodb.Table(TABLE_NAME)
+        # Pre-state: row exists with lock_held=False, NO expires_at,
+        # populated held_by. This matches the "released, never
+        # re-acquired" steady state from design § 4.3.
+        table.put_item(
+            Item={
+                "tenant_id": "tenant-synth-alpha",
+                "lock_held": False,
+                "held_by": "previous-holder",
+                "held_by_function": "ingestion",
+                "acquired_at": int(time.time()) - 1000,
+                # NO expires_at — explicit; the design's release
+                # path REMOVEs it.
+            }
+        )
+        # Pre-condition: row present, lock_held False, no expires_at.
+        pre = table.get_item(
+            Key={"tenant_id": "tenant-synth-alpha"}
+        )["Item"]
+        assert pre["lock_held"] is False
+        assert "expires_at" not in pre
+        assert pre["held_by"] == "previous-holder"
+
+        ok = lock.acquire(
+            tenant_id="tenant-synth-alpha",
+            request_id="req-lock-held-false",
+            function_name="ingestion",
+        )
+        assert ok is True
+
+        # Post-condition: the row's held_by is now THIS request_id —
+        # proves the conditional matched via the second clause and the
+        # write proceeded (the dropping of `lock_held = :false` would
+        # have made this acquire return False).
+        item = table.get_item(
+            Key={"tenant_id": "tenant-synth-alpha"}
+        )["Item"]
+        assert item["held_by"] == "req-lock-held-false"
+        assert item["lock_held"] is True
+
+    def test_acquire_succeeds_via_expires_at_in_past_clause(
+        self, lock, dynamodb
+    ):
+        """ONLY `expires_at < :now` can match: `lock_held=True` (clause
+        1 fails — attribute exists; clause 2 fails — value is True),
+        and `expires_at` is in the past (clause 3 matches). Post-
+        condition: held_by replaced with new request_id, proving the
+        stale-lock takeover happens through the third clause."""
+        table = dynamodb.Table(TABLE_NAME)
+        # Pre-state: lock_held=True, expires_at 10s in the past.
+        stale_expires_at = int(time.time()) - 10
+        table.put_item(
+            Item={
+                "tenant_id": "tenant-synth-alpha",
+                "lock_held": True,
+                "held_by": "stale-holder",
+                "held_by_function": "ingestion",
+                "acquired_at": stale_expires_at - 900,
+                "expires_at": stale_expires_at,
+            }
+        )
+        # Pre-condition: row truly has lock_held=True and a past
+        # expires_at — the only matching clause is the third.
+        pre = table.get_item(
+            Key={"tenant_id": "tenant-synth-alpha"}
+        )["Item"]
+        assert pre["lock_held"] is True
+        assert int(pre["expires_at"]) < int(time.time())
+        assert pre["held_by"] == "stale-holder"
+
+        ok = lock.acquire(
+            tenant_id="tenant-synth-alpha",
+            request_id="req-expired-takeover",
+            function_name="ingestion",
+        )
+        assert ok is True
+
+        item = table.get_item(
+            Key={"tenant_id": "tenant-synth-alpha"}
+        )["Item"]
+        assert item["held_by"] == "req-expired-takeover"
+        assert item["lock_held"] is True
+
+    def test_acquire_rejected_with_row_unchanged_when_all_clauses_fail(
+        self, lock, dynamodb
+    ):
+        """NONE of the three clauses can match: lock_held=True, future
+        expires_at, fully populated row. Acquire MUST return False AND
+        the row MUST be byte-for-byte unchanged (DynamoDB conditional-
+        update atomicity). This is the load-bearing atomicity assertion
+        — proves the conditional fired and the write did NOT proceed."""
+        table = dynamodb.Table(TABLE_NAME)
+        # Pre-state: a fully-live lock from another holder. Future
+        # expires_at means clause 3 fails; lock_held=True means clauses
+        # 1+2 fail.
+        future_expires_at = int(time.time()) + 600
+        original_acquired_at = int(time.time()) - 5
+        original_row = {
+            "tenant_id": "tenant-synth-alpha",
+            "lock_held": True,
+            "held_by": "original-rid",
+            "held_by_function": "ingestion",
+            "acquired_at": original_acquired_at,
+            "expires_at": future_expires_at,
+        }
+        table.put_item(Item=original_row)
+        # Pre-condition: the row exists exactly as written.
+        pre = table.get_item(
+            Key={"tenant_id": "tenant-synth-alpha"}
+        )["Item"]
+        assert pre["lock_held"] is True
+        assert int(pre["expires_at"]) > int(time.time())
+
+        # Attempt acquire from a DIFFERENT request_id — every clause
+        # must reject this.
+        ok = lock.acquire(
+            tenant_id="tenant-synth-alpha",
+            request_id="req-rejected",
+            function_name="ingestion",
+        )
+        assert ok is False
+
+        # Load-bearing assertion: the row was NOT mutated. Conditional
+        # update atomicity is what gives us per-tenant single-writer
+        # serializability — if we ever see a mutation here, the
+        # conditional silently degraded.
+        post = table.get_item(
+            Key={"tenant_id": "tenant-synth-alpha"}
+        )["Item"]
+        assert post["held_by"] == "original-rid"
+        assert post["lock_held"] is True
+        assert int(post["expires_at"]) == future_expires_at
+        assert int(post["acquired_at"]) == original_acquired_at
+        assert post["held_by_function"] == "ingestion"
+
+
+# =============================================================
+# TestAcquireInputValidation — F01: max_duration_s sanity check
+#
+# A misconfigured caller passing zero or a negative max_duration_s
+# would produce `expires_at = now + max_duration_s + LOCK_GRACE_S`
+# either in the past (negative input) or right at a near-now boundary
+# (zero input less than LOCK_GRACE_S). The third clause
+# `expires_at < :now` would then permit immediate steal of the lock
+# we just wrote — a vacuous lock. DEC-067's "Long-term reversion plan"
+# application-layer half breaks open silently.
+#
+# Defense: reject non-positive max_duration_s with ValueError BEFORE
+# touching DynamoDB. The Lambda fail-fast contract is preserved
+# (the caller's error budget triggers as if any other config error
+# fired) and we never write a vacuous lock row.
+# =============================================================
+
+
+class TestAcquireInputValidation:
+    """Tests for F01: acquire() rejects non-positive max_duration_s."""
+
+    def test_acquire_rejects_zero_max_duration(self, lock, monkeypatch):
+        """`max_duration_s=0` MUST raise ValueError BEFORE any
+        DynamoDB call. We record update_item calls via monkeypatch
+        and assert the recorder is empty post-raise."""
+        calls = []
+        original = lock.table.update_item
+
+        def recording(**kwargs):
+            calls.append(kwargs)
+            return original(**kwargs)
+
+        monkeypatch.setattr(lock.table, "update_item", recording)
+
+        with pytest.raises(ValueError, match="max_duration_s must be positive"):
+            lock.acquire(
+                tenant_id="tenant-synth-alpha",
+                request_id="req-1",
+                function_name="ingestion",
+                max_duration_s=0,
+            )
+        # No DynamoDB write happened — the validation fired before
+        # the update_item call site.
+        assert calls == []
+
+    def test_acquire_rejects_negative_max_duration(self, lock, monkeypatch):
+        """`max_duration_s=-100` MUST raise ValueError BEFORE any
+        DynamoDB call. Same contract as zero-input but a more extreme
+        misconfiguration — a negative value would write expires_at in
+        the past."""
+        calls = []
+        original = lock.table.update_item
+
+        def recording(**kwargs):
+            calls.append(kwargs)
+            return original(**kwargs)
+
+        monkeypatch.setattr(lock.table, "update_item", recording)
+
+        with pytest.raises(ValueError, match="max_duration_s must be positive"):
+            lock.acquire(
+                tenant_id="tenant-synth-alpha",
+                request_id="req-1",
+                function_name="ingestion",
+                max_duration_s=-100,
+            )
+        assert calls == []
+
+
+# =============================================================
 # TestRelease — design § 4.3 (the lock-release pattern)
 # =============================================================
 
@@ -381,7 +645,7 @@ class TestCheck:
         result = lock.check("tenant-synth-alpha")
         assert result is None
 
-    def test_check_uses_consistent_read(self, lock):
+    def test_check_uses_consistent_read(self, lock, monkeypatch):
         """check() MUST set ConsistentRead=True on its get_item call.
         Contract: design § 4.4 — eventually-consistent reads can be
         milliseconds behind a write; we need strict serializability
@@ -393,7 +657,11 @@ class TestCheck:
         explicitly. We verify via patching the table.get_item method
         rather than introspecting moto internals."""
 
-        # Replace the table object's get_item with a recorder.
+        # Replace the table object's get_item with a recorder via
+        # monkeypatch.setattr — pytest restores the original attribute
+        # on test teardown, so the recorder cannot leak into a sibling
+        # test even if the `lock` fixture is ever reorganized to a
+        # broader scope (same Bedrock F02 hygiene lesson).
         calls = []
         original_get_item = lock.table.get_item
 
@@ -401,7 +669,7 @@ class TestCheck:
             calls.append(kwargs)
             return original_get_item(**kwargs)
 
-        lock.table.get_item = recording_get_item
+        monkeypatch.setattr(lock.table, "get_item", recording_get_item)
         lock.check("tenant-synth-alpha")
         assert calls, "check() must call get_item"
         assert calls[0].get("ConsistentRead") is True
@@ -528,7 +796,7 @@ class TestKeyShapeContract:
     silent production failure.
     """
 
-    def test_acquire_uses_literal_tenant_id_key(self, lock):
+    def test_acquire_uses_literal_tenant_id_key(self, lock, monkeypatch):
         """acquire MUST call update_item with Key={"tenant_id": <id>}."""
         calls = []
         original = lock.table.update_item
@@ -537,7 +805,7 @@ class TestKeyShapeContract:
             calls.append(kwargs)
             return original(**kwargs)
 
-        lock.table.update_item = recording
+        monkeypatch.setattr(lock.table, "update_item", recording)
         lock.acquire("tenant-synth-alpha", "req-1", "ingestion")
         assert calls
         assert calls[0]["Key"] == {"tenant_id": "tenant-synth-alpha"}
@@ -549,7 +817,7 @@ class TestKeyShapeContract:
         assert calls[0]["Key"]["tenant_id"] == "tenant-synth-alpha"
         assert "TENANT#" not in calls[0]["Key"]["tenant_id"]
 
-    def test_release_uses_literal_tenant_id_key(self, lock):
+    def test_release_uses_literal_tenant_id_key(self, lock, monkeypatch):
         """release MUST use the same Key= shape."""
         lock.acquire("tenant-synth-alpha", "req-1", "ingestion")
 
@@ -560,14 +828,14 @@ class TestKeyShapeContract:
             calls.append(kwargs)
             return original(**kwargs)
 
-        lock.table.update_item = recording
+        monkeypatch.setattr(lock.table, "update_item", recording)
         lock.release("tenant-synth-alpha", "req-1")
         assert calls
         assert calls[0]["Key"] == {"tenant_id": "tenant-synth-alpha"}
         assert "PK" not in calls[0]["Key"]
         assert "SK" not in calls[0]["Key"]
 
-    def test_check_uses_literal_tenant_id_key(self, lock):
+    def test_check_uses_literal_tenant_id_key(self, lock, monkeypatch):
         """check MUST use the same Key= shape."""
         calls = []
         original = lock.table.get_item
@@ -576,7 +844,7 @@ class TestKeyShapeContract:
             calls.append(kwargs)
             return original(**kwargs)
 
-        lock.table.get_item = recording
+        monkeypatch.setattr(lock.table, "get_item", recording)
         lock.check("tenant-synth-alpha")
         assert calls
         assert calls[0]["Key"] == {"tenant_id": "tenant-synth-alpha"}
@@ -712,9 +980,11 @@ class TestSingleton:
         )
 
         # The conftest autouse fixture resets between tests, so we
-        # start clean. Construct manually:
+        # start clean. Construct manually. Read the table name back
+        # via the boto3 Table resource's `.name` attribute (P03 —
+        # sibling-pattern alignment with `dynamo_store.py:517`):
         instance1 = UploadLock(TABLE_NAME, dynamodb_resource=dynamodb)
-        assert instance1._table_name == TABLE_NAME
+        assert instance1.table.name == TABLE_NAME
         _reset_upload_lock_singleton()
 
     def test_second_call_returns_same_instance(self, aws_mock, dynamodb):
@@ -752,7 +1022,7 @@ class TestSingleton:
         )
 
         instance = get_upload_lock()
-        assert instance._table_name == DYNAMODB_TENANT_LOCKS_TABLE
+        assert instance.table.name == DYNAMODB_TENANT_LOCKS_TABLE
 
 
 # =============================================================

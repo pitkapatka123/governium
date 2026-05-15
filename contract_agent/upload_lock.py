@@ -180,7 +180,12 @@ class UploadLock:
             dynamodb_resource = boto3.resource(
                 "dynamodb", region_name=AWS_REGION
             )
-        self._table_name = table_name
+        # NOTE: we deliberately do NOT store table_name as a separate
+        # field — the boto3 Table resource already exposes `.name` as
+        # the plain table name (verified equivalent to the sibling
+        # `dynamo_store.py:517` form). Storing it twice invites
+        # divergence; sibling-pattern alignment with DynamoStore is
+        # the canonical convention in this codebase.
         self.table = dynamodb_resource.Table(table_name)
 
     # ---------------------------------------------------------
@@ -226,10 +231,23 @@ class UploadLock:
             ``expires_at`` has not yet passed.
 
         Raises:
+            ValueError: when ``max_duration_s`` is zero or negative.
+                A non-positive value would produce
+                ``expires_at = now + max_duration_s + LOCK_GRACE_S``
+                in the past (or exactly equal to a near-now boundary),
+                making the conditional backstop
+                ``expires_at < :now`` permit immediate steal. The
+                DEC-067 "Long-term reversion plan" application-layer
+                half would then break open silently. Validated at the
+                call site so we never write a vacuous lock row.
             botocore.exceptions.ClientError: for any DynamoDB error
                 OTHER than ``ConditionalCheckFailedException`` — we
                 deliberately do not mask infrastructure failures.
         """
+        if max_duration_s <= 0:
+            raise ValueError(
+                f"max_duration_s must be positive (got {max_duration_s})"
+            )
         now = int(time.time())
         expires_at = now + max_duration_s + LOCK_GRACE_S
         try:
@@ -451,10 +469,14 @@ def get_upload_lock(table_name: Optional[str] = None) -> UploadLock:
     global _upload_lock_singleton
     if _upload_lock_singleton is not None:
         if table_name is not None:
-            if _upload_lock_singleton._table_name != table_name:
+            # P03: read the table name from the boto3 Table resource's
+            # `.name` attribute (verified plain table-name string, not
+            # ARN). This mirrors `dynamo_store.py:517` exactly — single
+            # source of truth, no private `_table_name` field shadow.
+            if _upload_lock_singleton.table.name != table_name:
                 raise ValueError(
                     f"UploadLock singleton table mismatch: "
-                    f"existing={_upload_lock_singleton._table_name}, "
+                    f"existing={_upload_lock_singleton.table.name}, "
                     f"requested={table_name}"
                 )
         return _upload_lock_singleton
