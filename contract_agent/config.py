@@ -227,6 +227,28 @@ COGNITO_CLIENT_ID = os.environ.get("COGNITO_CLIENT_ID")  # Lambda env var only
 # Isolated from main tenant-data table for least-privilege access.
 PII_TABLE = os.environ.get("PII_TABLE", f"governium-{ENVIRONMENT}-pii-mappings")
 
+# ---- Upload-lock table (Sprint 2 W5, docs/upload-lock-design.md § 5.2) ----
+# Shared DynamoDB table backing the per-tenant upload-lock primitive
+# implemented in contract_agent/upload_lock.py. Single-attribute
+# partition key `tenant_id` (NOT the PK/SK composite used by
+# tenant-data and pii-mappings) so the IAM `dynamodb:LeadingKeys`
+# condition can scope row-level access per-tenant against literal
+# `tenant_id` partition-key values. Provisioned at infra commit
+# `1b187b7` (environments/dev/shared/dynamodb.tf); Lambda env var set
+# at modules/tenant-stack/lambda.tf.
+#
+# Cross-repo contract: the boto3 call shape in upload_lock.py
+# (Key={"tenant_id": tenant_id}) is what `dynamodb:LeadingKeys`
+# matches against. Changing this default name does NOT change the
+# contract — but a drift between this name and the Terraform-emitted
+# Lambda env var WOULD cause a production-only AccessDeniedException
+# at first lock-check. The DYNAMODB_TENANT_LOCKS_TABLE env var name is
+# the agreed bridge (see infra modules/tenant-stack/lambda.tf).
+DYNAMODB_TENANT_LOCKS_TABLE = os.environ.get(
+    "DYNAMODB_TENANT_LOCKS_TABLE",
+    f"governium-{ENVIRONMENT}-tenant-locks",
+)
+
 # ---- Default tenant ID for local development ----
 DEFAULT_TENANT_ID = "default"
 

@@ -27,8 +27,10 @@ def _reset_store_singletons():
     yield
     from contract_agent.state.dynamo_store import _reset_dynamo_store_singleton as reset_dynamo
     from contract_agent.data.pii import _reset_pii_store_singleton as reset_pii
+    from contract_agent.upload_lock import _reset_upload_lock_singleton as reset_lock
     reset_dynamo()
     reset_pii()
+    reset_lock()
 
 
 @pytest.fixture(autouse=True)
