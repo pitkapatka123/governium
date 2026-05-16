@@ -133,11 +133,27 @@ def _extract_tenant_id_from_authorizer(event) -> str:
     any authenticated user impersonate another tenant — a complete
     tenant-isolation bypass.
 
+    S01 (Pass-1 P2 security): the helper now also enforces the
+    ``_SAFE_ID_RE`` regex (``^[a-zA-Z0-9_\\-]{1,64}$``) — identical
+    pattern to ``auth.py:49 _SAFE_TENANT_RE`` — as belt-and-braces
+    against authorizer drift. The authorizer at auth.py is the primary
+    enforcement layer (it rejects malformed tenant_ids BEFORE Lambda
+    invocation per S20 `9e690fd`); this regex is the second line of
+    defense against a contract drift between auth.py and handler.py.
+    Without this, a compromised / buggy authorizer that emits a
+    tenant_id with whitespace / NULL bytes / path-traversal / >64-char
+    length would have its value reflected into the 503 response body
+    AND flow into ChromaDB collection-name construction. The
+    ``dynamodb:LeadingKeys`` IAM scoping mitigates the worst-case
+    cross-tenant data leak, but this regex closes the input-validation
+    gap independently.
+
     Raises:
-        KeyError: if the authorizer context is missing or malformed.
-            The caller must catch and return 403; downstream callers
-            (handle_message, ingest_file, erasure pipeline) MUST NEVER
-            see this exception — fail-closed at the handler boundary.
+        KeyError: if the authorizer context is missing, malformed, or
+            fails ``_SAFE_ID_RE`` validation. The caller must catch
+            and return 403; downstream callers (handle_message,
+            ingest_file, erasure pipeline) MUST NEVER see this
+            exception — fail-closed at the handler boundary.
     """
     # Deliberately uses dict-key access (not .get()) so a missing key
     # raises KeyError at the precise miss-point — easier to debug than
@@ -149,6 +165,18 @@ def _extract_tenant_id_from_authorizer(event) -> str:
         # validates _SAFE_TENANT_RE; this is the second line of defense
         # against a contract drift between the two modules.
         raise KeyError("tenant_id missing or non-string in authorizer context")
+    # S01: regex validation. _SAFE_ID_RE at line 58 carries the same
+    # pattern as auth.py:49 _SAFE_TENANT_RE — we reuse the existing
+    # constant (rather than duplicating) since session_id and tenant_id
+    # share the same constraint shape. Cross-ref: auth.py:49 (primary
+    # enforcement); DEC-026 (auth.py is a SEPARATE deployment unit,
+    # so we cannot import its constant — we maintain regex parity by
+    # comment + a sibling test pinning both modules to the same
+    # pattern).
+    if not _SAFE_ID_RE.match(tenant_id):
+        raise KeyError(
+            "tenant_id failed _SAFE_ID_RE validation in authorizer context"
+        )
     return tenant_id
 
 
@@ -965,6 +993,34 @@ def ingestion_handler(event, context):
         # the signal to the SQS event-source-mapping. The finally block
         # below still runs (lock_acquired is False, so release is
         # skipped; only tmp_path cleanup fires).
+        raise
+    except botocore.exceptions.ClientError:
+        # F01 (Pass-1 P0 correctness): SQS-Lambda event-source-mapping
+        # interprets a returned status code (even 500) as SUCCESSFUL
+        # invocation — the message is DELETED, never redelivered.
+        # Returning {"statusCode": 500} from a ClientError path would
+        # SILENTLY DROP the customer's upload on any transient
+        # DynamoDB / S3 outage (throttling, access-denied propagation,
+        # provisioned-throughput-exceeded, internal-server-error).
+        #
+        # Re-raising propagates the exception out of the Lambda runtime
+        # — SQS sees failure → message becomes visible again per
+        # visibility_timeout → redelivery. After redrive_policy's
+        # maxReceiveCount exhaustion → DLQ. SNS alerts on DLQ non-empty
+        # so the operator knows about genuinely stuck tenants.
+        #
+        # This catch covers every ClientError source downstream of the
+        # outer try: DynamoDB acquire/release inside _acquire_with_backoff,
+        # S3 download_file, S3 head_object, DynamoDB get_design_consent,
+        # the PII / dynamo_store calls, and the audit-record append.
+        # All transient AWS errors that should redeliver, NOT silently
+        # drop. Design § 4.8 explicit contract: "Ingestion → fail-fast
+        # (raise so SQS redelivers)".
+        logger.exception(
+            "Ingestion ClientError — re-raising for SQS redelivery; "
+            "tenant=%s key_hash=%s",
+            tenant_id, hash_filename(object_key) if object_key else "",
+        )
         raise
     except Exception as e:
         # H-05: log full details server-side, return generic error to client

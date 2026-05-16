@@ -490,6 +490,14 @@ class TestIngestionLockWireUp:
         assert call_kwargs["tenant_id"] == "tenant_abc"
         assert call_kwargs["request_id"] == "req-test-happy"
         assert call_kwargs["function_name"] == "ingestion"
+        # T04 (Pass-1 P1 test-quality): pin the TTL value. Erasure's
+        # happy-path test asserts ``MAX_DURATION_S_ERASURE``; Ingestion's
+        # equivalent must mirror it. A regression that swapped Ingestion's
+        # 900s for Erasure's 300s — or that hardcoded a literal — would
+        # produce subtle TTL misbehavior (premature stale-takeover) that
+        # other tests would miss. Design § 4.9 mandates Ingestion = 900s.
+        from contract_agent.upload_lock import MAX_DURATION_S_INGESTION
+        assert call_kwargs["max_duration_s"] == MAX_DURATION_S_INGESTION
         # Release was called on the success path
         stub_lock.release.assert_called_once_with(
             "tenant_abc", "req-test-happy"
@@ -811,13 +819,17 @@ class TestErasureLockWireUp:
         result = _handler_mod.erasure_handler(
             _make_erasure_event(), ctx,
         )
-        # ChromaDB step's per-step error handling absorbs the exception
-        # into the errors list. With NO chunks / PII / S3 / external
-        # deletions actually completing (all stores were empty + chroma
-        # failed), the handler returns 500. The load-bearing assertion
-        # for THIS test is that the lock was released regardless of
-        # exit-status — the finally block ran.
-        assert result["statusCode"] in (200, 500)
+        # T02 (Pass-1 P1 test-quality): tightened from
+        # ``in (200, 500)`` → ``== 500``. Under the simulated
+        # ``_get_chromadb_client`` raising, ALL stores are empty
+        # (pii / dynamo mocks return empty; chroma client failed). The
+        # 500-or-empty branch at handler.py:1178 is the deterministic
+        # outcome here — accepting 200 would mean a future regression
+        # that returned 200 on partial failure would not flip this test.
+        # The load-bearing assertion for THIS test remains that the
+        # lock was released regardless of exit-status — the finally
+        # block ran.
+        assert result["statusCode"] == 500
         stub_lock.release.assert_called_once_with(
             "tenant_abc", "req-erase-midfail"
         )
@@ -850,38 +862,104 @@ class TestTenantIdProvenanceAST:
     never from event["body"] / event["queryStringParameters"] /
     event["pathParameters"] / event["cookies"]."""
 
-    # Surfaces whose values are caller-controlled (NOT acceptable as
-    # tenant_id provenance for query / erasure handlers):
+    # Surfaces whose first-key values are caller-controlled (NOT
+    # acceptable as tenant_id provenance for query / erasure handlers):
+    # body, queryStringParameters, multiValueQueryStringParameters,
+    # pathParameters, cookies, multiValueHeaders, headers — REST API v1
+    # surfaces. rawPath / rawQueryString / stageVariables — HTTP API v2
+    # surfaces (S02 P2 security expansion; HTTP API v2's stageVariables
+    # is operator-set at deploy time so technically not caller-controlled,
+    # but flagging here as belt-and-braces because (a) we do not deploy
+    # HTTP API v2 today, (b) any future stage-var-based tenant_id would
+    # bypass the REQUEST authorizer's defense per S20 9e690fd).
     _CALLER_CONTROLLED_KEYS = frozenset({
         "body", "queryStringParameters", "multiValueQueryStringParameters",
         "pathParameters", "cookies", "multiValueHeaders", "headers",
+        # S02 — HTTP API v2 surfaces:
+        "rawPath", "rawQueryString", "stageVariables",
     })
 
-    def _walks_into_subscript_chain(self, node):
-        """Yield every Subscript node reached from `node` by walking
-        through nested .value attributes. Catches deep accesses like
-        event["a"]["b"]["c"]."""
-        yield node
-        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Subscript):
-            yield from self._walks_into_subscript_chain(node.value)
+    # S02 — caller-controlled SECOND-level keys nested inside
+    # event["requestContext"][...]. The Cognito REQUEST authorizer pattern
+    # is event["requestContext"]["authorizer"]["tenant_id"]; HTTP API v2
+    # native headers surface as event["requestContext"]["http"]["headers"]
+    # — same root, but the inner path is caller-controlled. The walker
+    # rejects "http" / "headers" sub-paths under requestContext while
+    # allowing "authorizer" through.
+    _CALLER_CONTROLLED_REQUEST_CONTEXT_SUBKEYS = frozenset({
+        "http", "headers",
+    })
 
     def _is_event_subscript(self, node):
-        """Return True if `node` is ``event[...]``."""
+        """Return True if `node` is ``event[...]`` (event is a Name)."""
         return (
             isinstance(node, ast.Subscript)
             and isinstance(node.value, ast.Name)
             and node.value.id == "event"
         )
 
-    def _subscript_first_key(self, node):
-        """For ``event["X"]...``, return the literal "X" or None if
-        the key is a non-constant expression."""
-        if not self._is_event_subscript(node):
-            return None
-        slc = node.slice
-        if isinstance(slc, ast.Constant) and isinstance(slc.value, str):
-            return slc.value
-        return None
+    def _is_subscript_chain_rooted_at(self, node, root_name: str):
+        """Return True if a Subscript chain bottoms out at a Name node
+        whose id equals `root_name`. Walks through nested .value
+        Subscripts. Used to detect aliased forms like
+        ``e["body"]["tenant_id"]`` where `e` is bound earlier in scope."""
+        cur = node
+        while isinstance(cur, ast.Subscript):
+            cur = cur.value
+        return isinstance(cur, ast.Name) and cur.id == root_name
+
+    def _subscript_key_chain(self, node) -> tuple:
+        """For a chained subscript like ``event["A"]["B"]["C"]``, return
+        the tuple of literal string keys in order: ``("A", "B", "C")``.
+        Non-constant keys are returned as None. The bottom Name is
+        returned as the FIRST element of the chain (so caller can
+        distinguish ``event[...]`` from ``other_var[...]``).
+
+        S02 — replaces the old _subscript_first_key + nested walk that
+        only saw the outermost subscript and missed deep chains like
+        event["requestContext"]["http"]["headers"]["x-tenant"]."""
+        keys = []
+        cur = node
+        while isinstance(cur, ast.Subscript):
+            slc = cur.slice
+            if isinstance(slc, ast.Constant) and isinstance(slc.value, str):
+                keys.append(slc.value)
+            else:
+                keys.append(None)
+            cur = cur.value
+        # cur is now the root (Name or Call or whatever).
+        keys.reverse()  # outermost-first → innermost-last
+        # Reverse again: we want innermost (root-key) FIRST, outermost LAST.
+        # Wait — walking via .value goes outer-to-inner, then keys.reverse
+        # flips to inner-to-outer. Result: ("A", "B", "C") means
+        # event["A"]["B"]["C"]. That's what callers want.
+        if isinstance(cur, ast.Name):
+            return tuple(keys)
+        # Unknown root (Call, Attribute, etc.) — return empty.
+        return tuple()
+
+    def _is_caller_controlled_chain(self, keys: tuple) -> tuple:
+        """Given a key chain tuple from _subscript_key_chain, return
+        a (is_unsafe: bool, reason: str) pair.
+
+        Unsafe conditions:
+          - First key in _CALLER_CONTROLLED_KEYS (REST v1 + HTTP v2).
+          - First key == "requestContext" AND second key in
+            _CALLER_CONTROLLED_REQUEST_CONTEXT_SUBKEYS (HTTP API v2
+            native headers / requestContext.http.headers).
+        """
+        if not keys:
+            return False, ""
+        if keys[0] in self._CALLER_CONTROLLED_KEYS:
+            return True, f"event[{keys[0]!r}]"
+        if (keys[0] == "requestContext"
+                and len(keys) > 1
+                and keys[1] in self._CALLER_CONTROLLED_REQUEST_CONTEXT_SUBKEYS):
+            return (
+                True,
+                f"event['requestContext'][{keys[1]!r}] (HTTP API v2 surface)",
+            )
+        return False, ""
 
     def _function_source(self, func_name: str) -> str:
         """Extract the source text of a top-level function in handler.py."""
@@ -892,50 +970,301 @@ class TestTenantIdProvenanceAST:
                 return ast.get_source_segment(source, node)
         raise AssertionError(f"function {func_name!r} not found in handler.py")
 
+    def _build_event_alias_map(self, tree):
+        """Pass-1 data-flow: build a map of local-var-name → originating
+        event subscript-key chain. Captures the bypass patterns the
+        Pass-1 audit traced:
+          (a) intermediate var hop: ``body = event["body"]``
+          (b) aliased event: ``e = event``
+          (c) .get() form: ``b = event.get("body", {})``
+          (d) walrus: ``(b := event["body"])`` — handled in Pass 2
+
+        Return: ``dict[str, tuple]`` where the tuple is the chain of
+        string keys from event[...] (or an alias's chain extended by
+        further subscripts). Empty tuple means "alias for bare event".
+        Non-trackable assignments (non-Name target, dynamic key, etc.)
+        are not added — the walker stays conservative."""
+        alias_map = {}
+
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+                continue
+            # Collect single-target Name assignments only (Pass-1 keeps
+            # the data-flow simple; tuple unpacking is handled separately
+            # below as best-effort).
+            targets = []
+            if isinstance(node, ast.Assign):
+                # Skip multi-target / star / tuple-unpack assigns here —
+                # handle in pass 2 as conservative-flag.
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        targets.append(tgt.id)
+            else:  # AnnAssign
+                if isinstance(node.target, ast.Name):
+                    targets.append(node.target.id)
+
+            if not targets or node.value is None:
+                continue
+
+            rhs = node.value
+
+            # Case (b): aliased event — ``e = event``.
+            if isinstance(rhs, ast.Name) and rhs.id == "event":
+                for t in targets:
+                    alias_map[t] = ()  # bare event alias
+                continue
+
+            # Case (a): direct subscript chain from event — ``body = event["body"]``.
+            if isinstance(rhs, ast.Subscript):
+                keys = self._subscript_key_chain(rhs)
+                if keys:
+                    for t in targets:
+                        alias_map[t] = keys
+                    continue
+                # Subscript chain rooted at an alias?
+                # e.g. ``body = e["body"]`` where e was aliased to event.
+                cur = rhs
+                inner_keys = []
+                while isinstance(cur, ast.Subscript):
+                    slc = cur.slice
+                    if isinstance(slc, ast.Constant) and isinstance(slc.value, str):
+                        inner_keys.append(slc.value)
+                    else:
+                        inner_keys.append(None)
+                    cur = cur.value
+                if isinstance(cur, ast.Name) and cur.id in alias_map:
+                    inner_keys.reverse()
+                    # The alias's chain is the prefix; this subscript chain extends it.
+                    combined = alias_map[cur.id] + tuple(inner_keys)
+                    for t in targets:
+                        alias_map[t] = combined
+                    continue
+
+            # Case (c): ``b = event.get("body", ...)`` — model as if it were event["body"].
+            if (isinstance(rhs, ast.Call)
+                    and isinstance(rhs.func, ast.Attribute)
+                    and rhs.func.attr == "get"
+                    and isinstance(rhs.func.value, ast.Name)
+                    and rhs.func.value.id == "event"
+                    and rhs.args
+                    and isinstance(rhs.args[0], ast.Constant)
+                    and isinstance(rhs.args[0].value, str)):
+                for t in targets:
+                    alias_map[t] = (rhs.args[0].value,)
+                continue
+
+            # Case (c'): chained .get() — ``event.get("body", {}).get("tenant_id")``.
+            # Walk the Attribute chain.
+            if (isinstance(rhs, ast.Call)
+                    and isinstance(rhs.func, ast.Attribute)
+                    and rhs.func.attr == "get"
+                    and rhs.args
+                    and isinstance(rhs.args[0], ast.Constant)
+                    and isinstance(rhs.args[0].value, str)):
+                # Walk inner: rhs.func.value should be another Call to .get() OR an event alias
+                cur = rhs.func.value
+                inner_keys = [rhs.args[0].value]
+                while (isinstance(cur, ast.Call)
+                       and isinstance(cur.func, ast.Attribute)
+                       and cur.func.attr == "get"
+                       and cur.args
+                       and isinstance(cur.args[0], ast.Constant)
+                       and isinstance(cur.args[0].value, str)):
+                    inner_keys.append(cur.args[0].value)
+                    cur = cur.func.value
+                # cur should now be the root: Name (event or alias).
+                if isinstance(cur, ast.Name):
+                    inner_keys.reverse()
+                    if cur.id == "event":
+                        for t in targets:
+                            alias_map[t] = tuple(inner_keys)
+                    elif cur.id in alias_map:
+                        for t in targets:
+                            alias_map[t] = alias_map[cur.id] + tuple(inner_keys)
+                    continue
+
+        return alias_map
+
+    def _resolve_rhs_to_event_chain(self, rhs, alias_map):
+        """Pass-2 resolver: given an RHS expression and the alias_map,
+        try to derive the originating event subscript-key chain. Returns
+        a tuple of keys (or empty tuple if not derivable / not from
+        event). Handles Subscript chains rooted at event or any alias.
+        Handles .get() rooted at event or any alias."""
+        # Direct Subscript chain on event or an alias.
+        if isinstance(rhs, ast.Subscript):
+            keys = []
+            cur = rhs
+            while isinstance(cur, ast.Subscript):
+                slc = cur.slice
+                if isinstance(slc, ast.Constant) and isinstance(slc.value, str):
+                    keys.append(slc.value)
+                else:
+                    keys.append(None)
+                cur = cur.value
+            keys.reverse()
+            if isinstance(cur, ast.Name):
+                if cur.id == "event":
+                    return tuple(keys)
+                if cur.id in alias_map:
+                    return alias_map[cur.id] + tuple(keys)
+
+        # .get() chain rooted at event or an alias.
+        if (isinstance(rhs, ast.Call)
+                and isinstance(rhs.func, ast.Attribute)
+                and rhs.func.attr == "get"
+                and rhs.args
+                and isinstance(rhs.args[0], ast.Constant)
+                and isinstance(rhs.args[0].value, str)):
+            cur = rhs.func.value
+            inner_keys = [rhs.args[0].value]
+            while (isinstance(cur, ast.Call)
+                   and isinstance(cur.func, ast.Attribute)
+                   and cur.func.attr == "get"
+                   and cur.args
+                   and isinstance(cur.args[0], ast.Constant)
+                   and isinstance(cur.args[0].value, str)):
+                inner_keys.append(cur.args[0].value)
+                cur = cur.func.value
+            inner_keys.reverse()
+            if isinstance(cur, ast.Name):
+                if cur.id == "event":
+                    return tuple(inner_keys)
+                if cur.id in alias_map:
+                    return alias_map[cur.id] + tuple(inner_keys)
+
+        # Bare Name reference to an alias-tracked variable.
+        if isinstance(rhs, ast.Name) and rhs.id in alias_map:
+            return alias_map[rhs.id]
+
+        return ()
+
     def _scan_for_unsafe_tenant_id_sources(self, func_source: str):
-        """Walk the function AST. Look for assignments to a name
-        containing 'tenant_id' (target name match) whose right-hand
-        side comes from a caller-controlled event surface.
-        Return list of (line_no, code_text) violations."""
+        """Walk the function AST. Look for assignments / walrus
+        expressions / tuple unpacks that bind a name containing
+        'tenant_id' (or an Attribute target like ``self.tenant_id``)
+        whose right-hand side ORIGINATES from a caller-controlled
+        event surface — including via intermediate-var alias hops,
+        bare ``event`` aliases, ``.get()`` forms, and HTTP API v2
+        sub-paths like ``event["requestContext"]["http"]["headers"]``.
+
+        S02 (Pass-1 P2 security) — strengthened from the original
+        walker that only caught direct ``event["body"]["tenant_id"]``-
+        style subscripts. Now catches the eight documented bypass
+        patterns enumerated in the Pass-1 audit:
+
+          (a) intermediate var hop: ``body = event["body"]; tenant_id = body["tenant_id"]``
+          (b) aliased event: ``e = event; tenant_id = e["body"]["tenant_id"]``
+          (c) .get() form: ``event.get("body", {}).get("tenant_id")``
+          (d) walrus: ``if (tenant_id := event["body"]["tenant_id"]): ...``
+          (e) Attribute targets: ``self.tenant_id = event["body"]["tenant_id"]``
+          (f) HTTP API v2 surfaces: rawPath, rawQueryString, stageVariables
+          (g) requestContext.http.headers (HTTP API v2 native headers)
+          (h) tuple unpacking: ``tenant_id, _ = event["body"]["tenant_id"], None``
+
+        Returns a list of human-readable violation strings — empty
+        if the function is clean.
+        """
         tree = ast.parse(func_source)
         violations = []
 
-        for node in ast.walk(tree):
-            # Look at any Subscript accessing `event[...]` and check
-            # whether its first-key is a caller-controlled surface,
-            # AND whether this subscript is being assigned to a name
-            # containing "tenant_id".
-            if not isinstance(node, (ast.Assign, ast.AnnAssign)):
-                continue
+        # Pass 1: data-flow for alias / intermediate-var tracking.
+        alias_map = self._build_event_alias_map(tree)
 
-            # Target name(s)
-            target_names = []
-            if isinstance(node, ast.Assign):
-                for tgt in node.targets:
-                    if isinstance(tgt, ast.Name):
-                        target_names.append(tgt.id)
-            else:  # AnnAssign
-                if isinstance(node.target, ast.Name):
-                    target_names.append(node.target.id)
+        def _target_contains_tenant_id(tgt):
+            """Return True if the target node is a Name or Attribute
+            whose final-segment name contains 'tenant_id'. Handles
+            ``tenant_id`` (Name), ``self.tenant_id`` (Attribute), and
+            unpacks via Tuple/List recursion."""
+            if isinstance(tgt, ast.Name):
+                return "tenant_id" in tgt.id
+            if isinstance(tgt, ast.Attribute):
+                return "tenant_id" in tgt.attr
+            if isinstance(tgt, (ast.Tuple, ast.List)):
+                return any(_target_contains_tenant_id(elt) for elt in tgt.elts)
+            return False
 
-            if not any("tenant_id" in n for n in target_names):
-                continue
-
-            # The right-hand side: walk down any subscript chain to
-            # find the originating event[...] access.
-            rhs = node.value
+        def _check_assignment(node_lineno, target, rhs):
+            """Common check for an assignment-like binding. If the
+            target name contains 'tenant_id' and the RHS resolves to a
+            caller-controlled event chain, emit a violation."""
+            if not _target_contains_tenant_id(target):
+                return
             if rhs is None:
-                continue
-            # Find all event[...] subscript chains in the RHS
+                return
+            # First try direct subscript walk for the simple case
+            # (preserves the original walker's behavior for the safe
+            # path event["requestContext"]["authorizer"]["tenant_id"]).
+            chain = self._resolve_rhs_to_event_chain(rhs, alias_map)
+            if chain:
+                unsafe, reason = self._is_caller_controlled_chain(chain)
+                if unsafe:
+                    violations.append(
+                        f"line {node_lineno}: tenant_id assigned from "
+                        f"{reason} — caller-controlled surface"
+                    )
+                    return
+            # Tuple-RHS form: ``tenant_id, _ = (event["body"]["tenant_id"], None)``
+            # The target is a Tuple/List; the RHS may be a Tuple. Best-
+            # effort match by position.
+            if (isinstance(target, (ast.Tuple, ast.List))
+                    and isinstance(rhs, (ast.Tuple, ast.List))):
+                for tgt_elt, val_elt in zip(target.elts, rhs.elts):
+                    if _target_contains_tenant_id(tgt_elt):
+                        sub_chain = self._resolve_rhs_to_event_chain(
+                            val_elt, alias_map
+                        )
+                        if sub_chain:
+                            unsafe, reason = self._is_caller_controlled_chain(
+                                sub_chain
+                            )
+                            if unsafe:
+                                violations.append(
+                                    f"line {node_lineno}: tenant_id "
+                                    f"tuple-unpack from {reason} — "
+                                    f"caller-controlled surface"
+                                )
+            # Conservative fallback: ANY subscript inside the RHS that
+            # references a caller-controlled surface is flagged. Catches
+            # patterns like ``tenant_id = transform(event["body"]["x"])``
+            # that the chain-resolver alone won't catch.
             for sub in ast.walk(rhs):
                 if not self._is_event_subscript(sub):
                     continue
-                key = self._subscript_first_key(sub)
-                if key in self._CALLER_CONTROLLED_KEYS:
+                # Walk this subscript to get its full chain.
+                full_keys = []
+                cur = sub
+                while isinstance(cur, ast.Subscript):
+                    slc = cur.slice
+                    if isinstance(slc, ast.Constant) and isinstance(slc.value, str):
+                        full_keys.append(slc.value)
+                    else:
+                        full_keys.append(None)
+                    cur = cur.value
+                full_keys.reverse()
+                unsafe, reason = self._is_caller_controlled_chain(tuple(full_keys))
+                if unsafe:
                     violations.append(
-                        f"line {node.lineno}: tenant_id assigned from "
-                        f"event[{key!r}] — caller-controlled surface"
+                        f"line {node_lineno}: tenant_id RHS references "
+                        f"{reason} — caller-controlled surface"
                     )
+
+        # Pass 2: walk for tenant_id assignments / walrus / unpacks.
+        for node in ast.walk(tree):
+            # Assign — ``tenant_id = ...``, ``self.tenant_id = ...``,
+            # ``tenant_id, x = (...)``.
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    _check_assignment(node.lineno, tgt, node.value)
+                continue
+            # AnnAssign — ``tenant_id: str = ...``.
+            if isinstance(node, ast.AnnAssign):
+                _check_assignment(node.lineno, node.target, node.value)
+                continue
+            # Walrus (NamedExpr) — ``(tenant_id := event["body"]["tenant_id"])``.
+            if isinstance(node, ast.NamedExpr):
+                _check_assignment(node.lineno, node.target, node.value)
+                continue
         return violations
 
     def test_lambda_handler_has_no_caller_controlled_tenant_id(self):
@@ -968,9 +1297,10 @@ class TestTenantIdProvenanceAST:
         for sub in ast.walk(tree):
             if not self._is_event_subscript(sub):
                 continue
-            key = self._subscript_first_key(sub)
-            assert key == "requestContext", (
-                f"_extract_tenant_id_from_authorizer reads event[{key!r}] "
+            keys = self._subscript_key_chain(sub)
+            first = keys[0] if keys else None
+            assert first == "requestContext", (
+                f"_extract_tenant_id_from_authorizer reads event[{first!r}] "
                 f"— only event['requestContext'] is permitted"
             )
 
@@ -1003,15 +1333,600 @@ class TestTenantIdProvenanceAST:
         result = _handler_mod.lambda_handler(evt, None)
         assert result["statusCode"] == 200
 
+        # T03 (Pass-1 P1 test-quality): pin the call_count BEFORE the
+        # loop so a regression that short-circuits BEFORE PHASE 1 or
+        # PHASE 3 (e.g. an exception path that returns 503 early) does
+        # not silently make the loop vacuous (an empty iterator passes
+        # any per-element assertion). PHASE 1 + PHASE 3 = 2 check calls
+        # on the happy path.
+        assert stub_lock.check.call_count == 2, (
+            f"PHASE 1 + PHASE 3 should have invoked check() twice; got "
+            f"call_count={stub_lock.check.call_count}"
+        )
+
         # PHASE 1 check should have been called with "real-alpha" only
         # (and PHASE 3 also). Never "evil-tenant".
         for call in stub_lock.check.call_args_list:
-            args = call.args or call.kwargs
-            # Both positional and kw forms acceptable
+            # T03: drop the dead local `args = call.args or call.kwargs`
+            # — the variable was never used. Both positional and kw
+            # forms are acceptable in the assertion.
             if call.args:
                 assert call.args[0] == "real-alpha"
             else:
                 assert call.kwargs.get("tenant_id") == "real-alpha"
+
+    # =============================================================
+    # T01 (Pass-1 P0 test-quality) — planted-offender negative tests
+    # =============================================================
+    #
+    # The original walker only tested positive cases against the
+    # CURRENT clean handler code. If a future regression weakens the
+    # walker (catches none of the bypass patterns), no test catches
+    # the silent failure. These negative tests pin both directions:
+    #   - planted offender (synthetic unsafe source) → walker MUST flag
+    #   - safe pattern (current handler form) → walker MUST NOT flag
+    # Each of the eight bypass patterns documented in the Pass-1 audit
+    # gets a parametrized positive + negative case here.
+
+    # Format: (label, unsafe_source, expected_at_least_n_violations)
+    # The walker may flag more than one violation per source (e.g. via
+    # the conservative-fallback walk on top of the chain-resolver) —
+    # so we assert "at least N" rather than exact equality.
+    _PLANTED_OFFENDERS = [
+        (
+            "direct subscript on body",
+            """
+def planted_a():
+    tenant_id = event["body"]["tenant_id"]
+    return tenant_id
+""",
+            1,
+        ),
+        (
+            "intermediate var hop on body",
+            """
+def planted_b():
+    body = event["body"]
+    tenant_id = body["tenant_id"]
+    return tenant_id
+""",
+            1,
+        ),
+        (
+            "aliased event then subscript",
+            """
+def planted_c():
+    e = event
+    tenant_id = e["body"]["tenant_id"]
+    return tenant_id
+""",
+            1,
+        ),
+        (
+            "dot-get form rooted at event",
+            """
+def planted_d():
+    tenant_id = event.get("body", {}).get("tenant_id")
+    return tenant_id
+""",
+            1,
+        ),
+        (
+            "walrus operator binding",
+            """
+def planted_e():
+    if (tenant_id := event["body"]["tenant_id"]):
+        return tenant_id
+    return None
+""",
+            1,
+        ),
+        (
+            "attribute target self.tenant_id",
+            """
+class Planted:
+    def f(self, event):
+        self.tenant_id = event["body"]["tenant_id"]
+        return self.tenant_id
+""",
+            1,
+        ),
+        (
+            "tuple unpack",
+            """
+def planted_g():
+    tenant_id, other = event["body"]["tenant_id"], None
+    return tenant_id
+""",
+            1,
+        ),
+        (
+            "HTTP API v2 native headers via requestContext.http.headers",
+            """
+def planted_h():
+    tenant_id = event["requestContext"]["http"]["headers"]["x-tenant"]
+    return tenant_id
+""",
+            1,
+        ),
+        (
+            "HTTP API v2 stageVariables",
+            """
+def planted_i():
+    tenant_id = event["stageVariables"]["tenant_id"]
+    return tenant_id
+""",
+            1,
+        ),
+        (
+            "rawPath surface",
+            """
+def planted_j():
+    tenant_id = event["rawPath"].split("/")[1]
+    return tenant_id
+""",
+            1,
+        ),
+        (
+            "pathParameters",
+            """
+def planted_k():
+    tenant_id = event["pathParameters"]["tenant_id"]
+    return tenant_id
+""",
+            1,
+        ),
+        (
+            "queryStringParameters",
+            """
+def planted_l():
+    tenant_id = event["queryStringParameters"]["t"]
+    return tenant_id
+""",
+            1,
+        ),
+        (
+            "cookies",
+            """
+def planted_m():
+    tenant_id = event["cookies"]["tenant"]
+    return tenant_id
+""",
+            1,
+        ),
+        (
+            "headers",
+            """
+def planted_n():
+    tenant_id = event["headers"]["x-tenant"]
+    return tenant_id
+""",
+            1,
+        ),
+    ]
+
+    @pytest.mark.parametrize(
+        "label,unsafe_source,min_violations",
+        _PLANTED_OFFENDERS,
+        ids=[p[0] for p in _PLANTED_OFFENDERS],
+    )
+    def test_walker_flags_planted_offenders(
+        self, label, unsafe_source, min_violations,
+    ):
+        """Negative-coverage: feed each documented bypass pattern through
+        the walker and assert it flags AT LEAST one violation. A
+        regression that silently neuters the walker (returns empty for
+        unsafe code) would fail here. Mirrors the DEC-026 standalone-
+        invariant negative-test pattern.
+        """
+        violations = self._scan_for_unsafe_tenant_id_sources(unsafe_source)
+        assert len(violations) >= min_violations, (
+            f"Walker FAILED to flag planted offender [{label}]:\n"
+            f"  source: {unsafe_source.strip()}\n"
+            f"  violations returned: {violations}"
+        )
+
+    # Format: (label, safe_source) — these patterns MUST NOT be flagged.
+    _SAFE_PATTERNS = [
+        (
+            "direct authorizer extraction",
+            """
+def safe_a():
+    authorizer = event["requestContext"]["authorizer"]
+    tenant_id = authorizer["tenant_id"]
+    return tenant_id
+""",
+        ),
+        (
+            "deep subscript through requestContext->authorizer",
+            """
+def safe_b():
+    tenant_id = event["requestContext"]["authorizer"]["tenant_id"]
+    return tenant_id
+""",
+        ),
+        (
+            "helper-call result (not from event directly)",
+            """
+def safe_c():
+    tenant_id = _extract_tenant_id_from_authorizer(event)
+    return tenant_id
+""",
+        ),
+        (
+            "no tenant_id assignment in function",
+            """
+def safe_d():
+    body = event["body"]
+    message = body["message"]
+    return message
+""",
+        ),
+        (
+            "authorizer subscript via intermediate var",
+            """
+def safe_e():
+    authorizer = event["requestContext"]["authorizer"]
+    tenant_id = authorizer["tenant_id"]
+    role = authorizer["role"]
+    return tenant_id, role
+""",
+        ),
+    ]
+
+    @pytest.mark.parametrize(
+        "label,safe_source",
+        _SAFE_PATTERNS,
+        ids=[p[0] for p in _SAFE_PATTERNS],
+    )
+    def test_walker_does_not_flag_safe_patterns(self, label, safe_source):
+        """Positive-control: the walker must NOT false-positive on safe
+        patterns currently used (or that could be used) in handler.py.
+        If this test fails, the walker has a false-positive bug — fix
+        the walker, do NOT weaken the safe pattern.
+        """
+        violations = self._scan_for_unsafe_tenant_id_sources(safe_source)
+        assert not violations, (
+            f"Walker FALSE-POSITIVED on safe pattern [{label}]:\n"
+            f"  source: {safe_source.strip()}\n"
+            f"  violations returned: {violations}"
+        )
+
+
+# =============================================================
+# T05 (Pass-1 P1) — pin _INGESTION_LOCK_RETRY_SLEEPS_S schedule values
+# =============================================================
+
+
+class TestIngestionRetrySchedule:
+    """The (5, 15, 45) backoff schedule is design-§ 4.6 explicit. Tests
+    elsewhere pin the LOOP ITERATIONS (4 attempts) by monkeypatching
+    the tuple to (0, 0, 0). Without an independent assertion on the
+    actual tuple values, a regression to (1, 1, 1) — same length, but
+    65× faster contention turnaround than the design intends — would
+    pass every other test in the suite.
+    """
+
+    def test_retry_schedule_matches_design(self):
+        """The module-level retry-sleep tuple MUST be (5, 15, 45) per
+        design § 4.6. Three elements (because 4 attempts → 3 sleeps
+        between them); values geometric base-3 (5s, 15s, 45s) = 65s
+        total wait."""
+        from contract_agent.handler import _INGESTION_LOCK_RETRY_SLEEPS_S
+        assert _INGESTION_LOCK_RETRY_SLEEPS_S == (5, 15, 45), (
+            f"design § 4.6 mandates (5, 15, 45); got "
+            f"{_INGESTION_LOCK_RETRY_SLEEPS_S!r}"
+        )
+
+
+# =============================================================
+# F01 (Pass-1 P0 correctness) — Ingestion ClientError propagation
+# =============================================================
+
+
+# ClientError taxonomy that should propagate out of the handler so SQS
+# event-source-mapping redelivers. This subsumes T08's parametrize
+# request — same six codes the security/test-quality lenses called out.
+_INGESTION_CLIENT_ERROR_CODES = [
+    "ThrottlingException",
+    "AccessDeniedException",
+    "ProvisionedThroughputExceededException",
+    "ResourceNotFoundException",
+    "ValidationException",
+    "InternalServerError",
+]
+
+
+class TestIngestionClientErrorPropagation:
+    """F01 (Pass-1 P0 correctness): a DynamoDB ClientError raised by
+    upload_lock.acquire() inside _acquire_with_backoff MUST propagate
+    out of ingestion_handler — NOT be swallowed by the outer
+    ``except Exception`` and returned as ``{"statusCode": 500}``.
+
+    SQS-Lambda event-source-mapping interprets ANY returned status
+    code (including 500) as SUCCESSFUL invocation — the message is
+    DELETED, never redelivered. A transient DynamoDB outage during
+    acquire would SILENTLY DROP the customer's upload. The fix is
+    to add an ``except botocore.exceptions.ClientError: raise``
+    before the generic ``except Exception``. SQS sees the raised
+    exception → message becomes visible again per visibility_timeout
+    → redelivery → next time DynamoDB is healthy, success.
+
+    Subsumes T08: parametrized over six ClientError codes (Throttling,
+    AccessDenied, ProvisionedThroughputExceeded, ResourceNotFound,
+    Validation, InternalServerError) — the same taxonomy the security
+    + test-quality lenses asked for.
+    """
+
+    @pytest.mark.parametrize("error_code", _INGESTION_CLIENT_ERROR_CODES)
+    @patch("contract_agent.handler._s3_client")
+    def test_client_error_during_acquire_propagates_for_sqs_redelivery(
+        self, mock_s3, error_code, monkeypatch,
+    ):
+        """``acquire()`` raises ClientError → exception propagates out
+        of ``ingestion_handler``. Asserts via ``pytest.raises``. The
+        finally block must NOT call release() — we never acquired.
+        """
+        # Make backoff sleeps instant so test runtime stays low — the
+        # error is raised on the first acquire call.
+        monkeypatch.setattr(
+            "contract_agent.handler._INGESTION_LOCK_RETRY_SLEEPS_S",
+            (0, 0, 0),
+        )
+
+        stub_lock = MagicMock()
+        stub_lock.acquire.side_effect = _client_error(error_code)
+        monkeypatch.setattr(
+            "contract_agent.handler.get_upload_lock", lambda: stub_lock
+        )
+
+        ctx = _FakeContext(request_id=f"req-ce-{error_code}")
+        with pytest.raises(botocore.exceptions.ClientError) as exc_info:
+            _handler_mod.ingestion_handler(_make_sqs_event(), ctx)
+        assert exc_info.value.response["Error"]["Code"] == error_code
+        # Lock was NEVER acquired (the first acquire() raised). The
+        # finally block sees lock_acquired=False and skips release.
+        stub_lock.release.assert_not_called()
+
+
+# =============================================================
+# T06 (Pass-1 P1 test-quality) — release-failure does not shadow primary
+# =============================================================
+
+
+class TestReleaseFailureDoesNotShadowPrimary:
+    """The handler's finally block wraps release() in try/except. If a
+    refactor removes that wrapper, a release-time ClientError would
+    SHADOW whatever raised inside the try (the customer would see a
+    DynamoDB error instead of the actual processing failure / response).
+
+    These tests pin the contract: whether the primary outcome is an
+    exception (Ingestion) or a 500 (Erasure mid-flight), a release
+    failure during cleanup must be logged but never raised / never
+    rewrite the response.
+    """
+
+    @patch("contract_agent.handler.scan_for_malware", return_value=_MockScanOK)
+    @patch("contract_agent.handler.validate_upload", return_value=_MockValidationOK)
+    @patch("contract_agent.handler.get_pii_store")
+    @patch("contract_agent.handler.get_dynamo_store")
+    @patch("contract_agent.handler.ingest_file",
+           side_effect=RuntimeError("primary processing failure"))
+    @patch("contract_agent.handler._s3_client")
+    def test_ingestion_release_failure_does_not_shadow_primary(
+        self, mock_s3, mock_ingest, mock_get_dynamo_store,
+        mock_pii_cls, mock_validate, mock_scan, monkeypatch,
+    ):
+        """Ingestion: ingest_file raises RuntimeError → outer ``except
+        Exception`` returns 500 → finally release() raises ClientError →
+        the ClientError is LOGGED but does NOT propagate out (response
+        stays as the 500 from the primary). Without the try/except
+        around release(), the release ClientError would override the
+        finally-block exit and propagate out (which SQS would interpret
+        as failure and redeliver — wrong for a non-transient processing
+        error)."""
+        mock_s3.head_object.return_value = _mock_s3_head_metadata()
+
+        stub_lock = MagicMock()
+        stub_lock.acquire.return_value = True
+        stub_lock.release.side_effect = _client_error("ThrottlingException")
+        monkeypatch.setattr(
+            "contract_agent.handler.get_upload_lock", lambda: stub_lock
+        )
+
+        ctx = _FakeContext(request_id="req-shadow-ingest")
+        # The primary outcome: 500 from the generic Exception handler.
+        # The release failure must NOT rewrite that to a raised exception.
+        result = _handler_mod.ingestion_handler(_make_sqs_event(), ctx)
+        assert result["statusCode"] == 500
+        # Release WAS attempted (proving the finally ran).
+        stub_lock.release.assert_called_once_with(
+            "tenant_abc", "req-shadow-ingest"
+        )
+
+    @patch("contract_agent.handler._get_chromadb_client")
+    @patch("contract_agent.handler.get_pii_store")
+    @patch("contract_agent.handler.get_dynamo_store")
+    @patch("contract_agent.handler._s3_client")
+    def test_erasure_release_failure_does_not_shadow_primary(
+        self, mock_s3, mock_get_dynamo_store, mock_pii_cls,
+        mock_chroma, monkeypatch,
+    ):
+        """Erasure: deletion pipeline succeeds (200) → finally release()
+        raises ClientError → the ClientError is LOGGED but does NOT
+        propagate out (response stays as 200 from the success path).
+        Without the try/except around release(), the release error
+        would override the 200 with an unhandled exception."""
+        mock_pii = MagicMock()
+        mock_pii.table.query.return_value = {"Items": []}
+        mock_pii.delete_by_subject_ids.return_value = 0
+        mock_pii_cls.return_value = mock_pii
+        mock_dynamo = MagicMock()
+        mock_dynamo.table.query.return_value = {
+            "Items": [], "LastEvaluatedKey": None,
+        }
+        mock_get_dynamo_store.return_value = mock_dynamo
+        mock_chroma.return_value = MagicMock()
+
+        stub_lock = MagicMock()
+        stub_lock.acquire.return_value = True
+        stub_lock.release.side_effect = _client_error("ThrottlingException")
+        monkeypatch.setattr(
+            "contract_agent.handler.get_upload_lock", lambda: stub_lock
+        )
+
+        ctx = _FakeContext(request_id="req-shadow-erase")
+        # Primary outcome: 200 success. Release error must not shadow.
+        result = _handler_mod.erasure_handler(_make_erasure_event(), ctx)
+        assert result["statusCode"] == 200
+        stub_lock.release.assert_called_once_with(
+            "tenant_abc", "req-shadow-erase"
+        )
+
+
+# =============================================================
+# T07 (Pass-1 P1 test-quality) — pin PHASE 1 → PHASE 3 ordering
+# =============================================================
+
+
+class TestQueryPhaseOrderingPin:
+    """T07 (Pass-1 P1 test-quality): the existing happy-path test asserts
+    ``check.call_count == 2`` but does NOT pin WHICH check came first.
+    A regression that flipped PHASE 1 / PHASE 3 ordering — or that
+    inserted PHASE 3 before PHASE 2's ContractSource construction —
+    would not be caught.
+
+    This test uses a per-stage tracker list to pin the explicit order:
+    PHASE-1 check → ContractSource construction → PHASE-3 check →
+    handle_message.
+    """
+
+    @patch("contract_agent.handler.handle_message")
+    @patch("contract_agent.handler.ContractSource")
+    @patch("contract_agent.handler.get_store")
+    @patch("contract_agent.handler.RUNTIME", "lambda")
+    def test_phase1_contract_source_phase3_handle_message_order(
+        self, mock_store_factory, mock_cs, mock_handle, monkeypatch,
+    ):
+        """Pin the design § 4.5 sequencing: PHASE 1 check fires first,
+        then PHASE 2 (ContractSource construction opens the SQLite read
+        transaction), then PHASE 3 check fires (TOCTOU re-check from
+        inside the held shared OS lock), then handle_message runs
+        against the data_source. A regression that swaps PHASE 1 /
+        PHASE 3 or pushes PHASE 3 before PHASE 2 would change the
+        sequence the trackers record.
+        """
+        seq = []
+
+        mock_store = MagicMock()
+        mock_store.load_session.return_value = []
+        mock_store.get_tenant_config.return_value = None
+        mock_store_factory.return_value = mock_store
+
+        stub_lock = MagicMock()
+        stub_lock.check = MagicMock(
+            side_effect=lambda *a, **kw: seq.append("check") or None
+        )
+        monkeypatch.setattr(
+            "contract_agent.handler.get_upload_lock", lambda: stub_lock
+        )
+
+        sentinel_cs = MagicMock()
+        mock_cs.side_effect = (
+            lambda *a, **kw: seq.append("contract_source") or sentinel_cs
+        )
+        mock_handle.side_effect = (
+            lambda *a, **kw: (seq.append("handle_message")
+                              or ("response", [], _DEFAULT_METADATA))
+        )
+
+        result = _handler_mod.lambda_handler(_make_event(), None)
+        assert result["statusCode"] == 200
+        # Exactly the design § 4.5 ordering:
+        #   PHASE 1 lock check → PHASE 2 ContractSource construction →
+        #   PHASE 3 lock check → handle_message
+        assert seq == [
+            "check",            # PHASE 1
+            "contract_source",  # PHASE 2
+            "check",            # PHASE 3
+            "handle_message",   # PHASE 4
+        ], f"unexpected phase ordering: {seq}"
+
+
+# =============================================================
+# S01 (Pass-1 P2 security) — _SAFE_ID_RE validation in extractor
+# =============================================================
+
+
+# Inputs the helper MUST reject as a malformed authorizer tenant_id.
+# Each is a string that fails _SAFE_ID_RE: whitespace, NULL bytes,
+# path-traversal sequences, length > 64, or characters outside
+# [a-zA-Z0-9_\-].
+_INVALID_TENANT_ID_INPUTS = [
+    # label,                        value
+    ("leading whitespace",          " alpha"),
+    ("trailing whitespace",         "alpha "),
+    ("embedded space",              "alpha beta"),
+    ("embedded newline",            "alpha\nbeta"),
+    ("embedded tab",                "alpha\tbeta"),
+    ("NULL byte injection",         "alpha\x00"),
+    ("path-traversal dotdot",       "../alpha"),
+    ("forward slash",               "alpha/beta"),
+    ("backslash",                   "alpha\\beta"),
+    ("length 65 (1 over cap)",      "a" * 65),
+    ("length 100",                  "a" * 100),
+    ("dot character",               "alpha.beta"),
+    ("colon character",             "alpha:beta"),
+    ("percent encoding",            "alpha%20"),
+    ("unicode character",           "alphabетa"),  # mixed Latin+Cyrillic
+    ("html injection",              "<script>"),
+    ("dollar sign",                 "alpha$beta"),
+]
+
+
+class TestExtractTenantIdRegexValidation:
+    """S01 (Pass-1 P2 security): _extract_tenant_id_from_authorizer
+    enforces _SAFE_ID_RE (parity with auth.py:49 _SAFE_TENANT_RE) as
+    belt-and-braces against authorizer drift. Without this regex,
+    a malformed tenant_id from a compromised / buggy authorizer would
+    be reflected into the 503 response body AND flow into ChromaDB
+    collection-name construction.
+    """
+
+    @pytest.mark.parametrize(
+        "label,bad_value",
+        _INVALID_TENANT_ID_INPUTS,
+        ids=[p[0] for p in _INVALID_TENANT_ID_INPUTS],
+    )
+    def test_extractor_rejects_invalid_tenant_id(self, label, bad_value):
+        """Each malformed input raises KeyError from the helper. The
+        regex check is the second layer of defense after the
+        isinstance + truthy check.
+        """
+        event = {
+            "requestContext": {
+                "authorizer": {"tenant_id": bad_value, "role": "viewer"},
+            },
+            "body": "{}",
+        }
+        with pytest.raises(KeyError):
+            _handler_mod._extract_tenant_id_from_authorizer(event)
+
+    def test_extractor_accepts_valid_tenant_id(self):
+        """Sanity: the regex does NOT false-positive on valid
+        tenant_ids matching ``^[a-zA-Z0-9_\\-]{1,64}$``.
+        """
+        for valid in (
+            "alpha", "alpha-beta", "alpha_beta", "alpha-beta-123",
+            "TENANT_ABC", "a", "a" * 64,
+        ):
+            event = {
+                "requestContext": {
+                    "authorizer": {"tenant_id": valid, "role": "viewer"},
+                },
+                "body": "{}",
+            }
+            assert _handler_mod._extract_tenant_id_from_authorizer(event) == valid
 
 
 # =============================================================
