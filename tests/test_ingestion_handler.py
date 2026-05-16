@@ -14,6 +14,29 @@ import pytest
 from unittest.mock import patch, MagicMock, ANY
 from collections import namedtuple
 
+
+# T135 — Ingestion now acquires the upload-lock before downloading from
+# S3. Existing tests pre-date T135 and don't mock the lock. Install a
+# default "acquire succeeds, release succeeds" stub at module scope so
+# the existing happy-path tests are unchanged. Tests that need
+# acquire-failure / backoff-exhaustion semantics overlay this via a
+# fresh patch inside the test body.
+@pytest.fixture(autouse=True)
+def _default_acquirable_upload_lock(monkeypatch):
+    stub_lock = MagicMock()
+    stub_lock.acquire.return_value = True  # always acquired
+    stub_lock.release.return_value = True  # always released
+    monkeypatch.setattr(
+        "contract_agent.handler.get_upload_lock", lambda: stub_lock
+    )
+    # Make in-Lambda backoff sleep instant for any test that exercises
+    # the retry loop without overriding _INGESTION_LOCK_RETRY_SLEEPS_S.
+    monkeypatch.setattr(
+        "contract_agent.handler._INGESTION_LOCK_RETRY_SLEEPS_S",
+        (0, 0, 0),
+    )
+    yield stub_lock
+
 # Mock upload validation results to avoid filesystem access in handler tests
 _MockValidationOK = namedtuple("ValidationResult", ["valid", "reason", "file_size", "detected_mime"])(
     True, "", 1000, ""  # C-05: detected_mime is empty string on success

@@ -32,6 +32,23 @@ def _install_test_hmac_key(monkeypatch):
     monkeypatch.setattr(_cfg, "_cached_audit_hmac_key", None)
 
 
+# T135 — Erasure now acquires the upload-lock before deletion work and
+# releases it in a finally block. Existing tests pre-date T135 and
+# don't mock the lock. Install a default "acquire succeeds, release
+# succeeds" stub at module scope so existing tests are unchanged. Tests
+# that need lock-held / acquire-failure semantics overlay this via a
+# fresh patch inside the test body.
+@pytest.fixture(autouse=True)
+def _default_acquirable_upload_lock(monkeypatch):
+    stub_lock = MagicMock()
+    stub_lock.acquire.return_value = True  # always acquired
+    stub_lock.release.return_value = True  # always released
+    monkeypatch.setattr(
+        "contract_agent.handler.get_upload_lock", lambda: stub_lock
+    )
+    yield stub_lock
+
+
 # ---- Helpers ----
 
 def _make_erasure_event(subject_id="subj-uuid-123", tenant_id="tenant_abc", role="admin"):

@@ -38,6 +38,30 @@ def _install_test_hmac_key(monkeypatch):
     monkeypatch.setattr(_cfg, "_cached_audit_hmac_key", None)
 
 
+# T135 — Query path now calls upload_lock.check() for PHASE 1 + PHASE 3.
+# All existing lambda-mode tests pre-date T135 and don't mock the lock.
+# Install a default-unlocked stub at module scope so existing tests pass
+# unchanged. Tests that need lock-held behavior overlay this stub via
+# `with patch(...)` inside the test body.
+@pytest.fixture(autouse=True)
+def _default_unlocked_upload_lock(monkeypatch):
+    """Default upload-lock stub: lock is FREE (check returns None).
+    Individual tests that need held / failure semantics overlay this
+    stub via patch.object or a fresh patch context inside the test."""
+    stub_lock = MagicMock()
+    stub_lock.check.return_value = None  # free
+    stub_lock.acquire.return_value = True  # acquired
+    stub_lock.release.return_value = True  # released cleanly
+    # Patch BOTH the module-level singleton accessor AND the symbol as
+    # imported into handler.py — handler does `from contract_agent.
+    # upload_lock import get_upload_lock` so the binding to patch is
+    # `contract_agent.handler.get_upload_lock`.
+    monkeypatch.setattr(
+        "contract_agent.handler.get_upload_lock", lambda: stub_lock
+    )
+    yield stub_lock
+
+
 _DEFAULT_METADATA = {"tier": "TIER 1", "tools_called": ["search_contract"], "prompt_version": "v1"}
 
 

@@ -1,16 +1,34 @@
 import os
 import re
+import time
 import json
 import logging
 import tempfile
 from datetime import date
+from typing import Optional
 
 import boto3
+import botocore.exceptions
 
 from contract_agent.config import (
     RUNTIME, DYNAMODB_TABLE, S3_BUCKET, S3_BUCKET_OWNER, PII_TABLE,
     CHROMADB_PATH, AWS_REGION, S3_CLIENT_CONFIG, today_iso,
     AUDIT_HMAC_KEY_VERSION,
+)
+# T135: upload_lock wire-up. Single-writer enforcement at the application
+# layer per DEC-067 § "Long-term reversion plan" + design § 4. Query path
+# (lambda_handler) does PHASE-1 + PHASE-3 check; Ingestion + Erasure do
+# acquire/try/finally release. Three distinct fail-modes per design § 4.8:
+# - Query → 503 with Retry-After (fail-closed: never serve a read under
+#   uncertainty when a writer might be mid-flight)
+# - Ingestion → in-Lambda backoff retry (design § 4.6, 4 attempts /
+#   5+15+45s sleeps) then UploadLockHeldException → SQS redelivers
+# - Erasure → 503 with Retry-After (synchronous API path; client retries)
+from contract_agent.upload_lock import (
+    UploadLockHeldException,
+    get_upload_lock,
+    MAX_DURATION_S_ERASURE,
+    MAX_DURATION_S_INGESTION,
 )
 # NOTE: This import creates a dependency chain: handler → upload_validator → ingest.
 # If ingest.py fails to import (e.g., missing chromadb/sentence-transformers),
@@ -85,6 +103,121 @@ def _validate_session_id(raw: str) -> str:
     return raw
 
 
+# ============================================================
+# T135 — upload-lock helpers (used by Query / Ingestion / Erasure paths)
+#
+# These helpers exist in handler.py (NOT auth.py) because:
+#   1. auth.py is the standalone-deployed Lambda Authorizer (DEC-026).
+#      It has ZERO `from contract_agent.*` imports, enforced by the
+#      AST-walker invariant test TestDec026StandaloneInvariant. The
+#      tenant-id extractor used by the application handlers must NOT
+#      live in auth.py — adding it there is fine for the authorizer's
+#      own use, but the application handlers cannot import auth.py
+#      without breaking the package-boundary discipline. Keeping the
+#      helper local to handler.py keeps both deployment units clean.
+#   2. The 503 builders are handler-specific concerns (Retry-After
+#      clamping, design § 4.5 / § 4.7 body shapes). They have no place
+#      in upload_lock.py — that module is the primitive, not the
+#      HTTP-response shape.
+# ============================================================
+
+
+def _extract_tenant_id_from_authorizer(event) -> str:
+    """Extract tenant_id from the Lambda authorizer context.
+
+    SECURITY INVARIANT: tenant_id MUST come from
+    ``event["requestContext"]["authorizer"]["tenant_id"]``, set by the
+    REQUEST-type Cognito authorizer at S20 `9e690fd`. It MUST NEVER
+    come from request body, query string, path parameter, or cookie.
+    Accepting tenant_id from any client-controllable surface would let
+    any authenticated user impersonate another tenant — a complete
+    tenant-isolation bypass.
+
+    Raises:
+        KeyError: if the authorizer context is missing or malformed.
+            The caller must catch and return 403; downstream callers
+            (handle_message, ingest_file, erasure pipeline) MUST NEVER
+            see this exception — fail-closed at the handler boundary.
+    """
+    # Deliberately uses dict-key access (not .get()) so a missing key
+    # raises KeyError at the precise miss-point — easier to debug than
+    # a None propagating into a downstream call.
+    authorizer = event["requestContext"]["authorizer"]
+    tenant_id = authorizer["tenant_id"]
+    if not tenant_id or not isinstance(tenant_id, str):
+        # Belt-and-braces: the authorizer at auth.py:268-271 already
+        # validates _SAFE_TENANT_RE; this is the second line of defense
+        # against a contract drift between the two modules.
+        raise KeyError("tenant_id missing or non-string in authorizer context")
+    return tenant_id
+
+
+def _build_lock_503_response(
+    error_code: str,
+    estimated_release_s: Optional[int] = None,
+    tenant_id: str = "",
+    holder: Optional[str] = None,
+) -> dict:
+    """Construct the API Gateway 503 response for a lock-held situation.
+
+    Per design § 4.5 / § 4.7:
+      - Retry-After header is clamped to [5, 60] inclusive. Never less
+        than 5s (avoids tight retry storms); never more than 60s (keeps
+        the frontend responsive — the client learns about release within
+        60s of it happening).
+      - Body carries the structured error code so the frontend can
+        distinguish "upload-in-progress" (informational, transient) from
+        "lock_check_failed" (infrastructure issue, escalate).
+      - tenant_id is OPTIONAL in the body — included on the
+        `upload_in_progress` / `upload_in_progress_after_handle_open`
+        paths so the frontend can label the message; omitted on
+        `lock_check_failed` paths because the frontend never needs it
+        when DynamoDB itself is the problem.
+
+    Args:
+        error_code: one of the design-named error strings:
+            ``"upload_in_progress"`` (PHASE-1 lock held),
+            ``"upload_in_progress_after_handle_open"`` (PHASE-3 TOCTOU
+            abort), ``"lock_check_failed"`` (PHASE-1 DynamoDB error),
+            ``"lock_check_failed_at_phase_3"`` (PHASE-3 DynamoDB error).
+            See design § 4.5 and § 4.8.
+        estimated_release_s: When known (lock-held paths), the seconds
+            until ``expires_at``. The Retry-After header is clamped from
+            this. When unknown (DynamoDB-error paths), pass None and the
+            header defaults to 30s.
+        tenant_id: optional, only included on lock-held paths.
+        holder: optional ``held_by_function`` diagnostic for the body.
+
+    Returns:
+        Lambda proxy-integration response dict with statusCode=503,
+        Content-Type/Retry-After headers, JSON body.
+    """
+    if estimated_release_s is not None:
+        retry_after_s = max(5, min(60, estimated_release_s))
+    else:
+        # DynamoDB-error path: 30s is the design § 4.5 fail-closed default
+        # (long enough for transient throttling, short enough that the
+        # frontend learns about resolution quickly).
+        retry_after_s = 30
+
+    body: dict = {"error": error_code}
+    if tenant_id:
+        body["tenant_id"] = tenant_id
+    if estimated_release_s is not None:
+        body["estimated_release_s"] = estimated_release_s
+    if holder is not None:
+        body["holder"] = holder
+
+    return {
+        "statusCode": 503,
+        "headers": {
+            "Content-Type": "application/json",
+            "Retry-After": str(retry_after_s),
+        },
+        "body": json.dumps(body, ensure_ascii=False),
+    }
+
+
 def _validate_book_type(raw) -> str:
     """Validate book_type filter. Returns None if not set."""
     if raw is None:
@@ -119,12 +252,41 @@ def lambda_handler(event, context):
     if RUNTIME == "lambda":
         # ---- Auth context extraction (C-02: guard against missing auth) ----
         # SECURITY INVARIANT: tenant_id NEVER comes from the request body.
+        # Uses _extract_tenant_id_from_authorizer (T135) so the load-bearing
+        # invariant has one canonical extractor — drift between Query /
+        # Erasure paths cannot silently form.
         try:
+            tenant_id = _extract_tenant_id_from_authorizer(event)
             authorizer = event["requestContext"]["authorizer"]
-            tenant_id = authorizer["tenant_id"]
         except (KeyError, TypeError):
             logger.error("Missing or malformed authorizer context in request")
             return {"statusCode": 403, "body": json.dumps({"error": "Unauthorized"})}
+
+        # ---- T135 PHASE 1 — upload-lock pre-check (design § 4.5) ----
+        # Before opening any SQLite read transaction, check whether an
+        # Ingestion or Erasure writer holds the per-tenant lock. If so,
+        # return 503 with Retry-After (clamped to [5, 60]) so the client
+        # backs off — DELETE-mode SQLite has no snapshot isolation for
+        # readers under a concurrent writer.
+        #
+        # Fail-closed posture (DEC-020, design § 4.8): if check() raises
+        # ANY botocore.exceptions.ClientError, we return 503 with
+        # error="lock_check_failed". We deliberately do NOT proceed to
+        # query under uncertainty — DELETE-mode SQLite + concurrent
+        # writer can return torn pages or SQLITE_BUSY mid-transaction.
+        try:
+            upload_lock = get_upload_lock()
+            lock_state = upload_lock.check(tenant_id)
+        except botocore.exceptions.ClientError:
+            logger.exception("phase_1_lock_check_failed")
+            return _build_lock_503_response("lock_check_failed")
+        if lock_state is not None:
+            return _build_lock_503_response(
+                "upload_in_progress",
+                estimated_release_s=lock_state["estimated_release_s"],
+                tenant_id=tenant_id,
+                holder=lock_state.get("held_by_function"),
+            )
 
         messages = store.load_session(tenant_id, session_id)
 
@@ -150,6 +312,35 @@ def lambda_handler(event, context):
             allowed_levels=allowed_levels,
             book_type_filter=book_type,
         )
+
+        # ---- T135 PHASE 3 — TOCTOU re-check (design § 4.5) ----
+        # ContractSource construction above opens the ChromaDB
+        # PersistentClient and calls get_collection() — which under
+        # SQLite DELETE-mode takes a SHARED OS file-lock on the .sqlite3
+        # file. A second check from inside the held read transaction
+        # closes the TOCTOU window where an Ingestion writer could have
+        # acquired between PHASE 1 (line ~278) and the get_collection()
+        # call site. If the writer landed during that window, abandon
+        # the read and return 503 — design § 4.5 explicit. Cost: one
+        # extra DynamoDB GetItem (~5-10ms warm under P01 retry budget).
+        #
+        # Distinct error string from PHASE 1's "upload_in_progress" so
+        # operator monitoring can distinguish the two paths — useful for
+        # diagnosing how often the TOCTOU window is actually hit in
+        # production (expected: very rare under DynamoDB's strongly-
+        # consistent read; the design names this as defense-in-depth).
+        try:
+            lock_state = upload_lock.check(tenant_id)
+        except botocore.exceptions.ClientError:
+            logger.exception("phase_3_lock_check_failed")
+            return _build_lock_503_response("lock_check_failed_at_phase_3")
+        if lock_state is not None:
+            return _build_lock_503_response(
+                "upload_in_progress_after_handle_open",
+                estimated_release_s=lock_state["estimated_release_s"],
+                tenant_id=tenant_id,
+                holder=lock_state.get("held_by_function"),
+            )
     else:
         messages = store.load_session(session_id)
         # Local dev mode has no fixture file. The legacy local_context.yaml
@@ -542,6 +733,47 @@ def _erasure_delete_external_artifacts(dynamo_store, tenant_id):
 # Ref: Whitepaper Section 4.1 ingestion flow, Phase 2 task list
 # ============================================================
 
+# T135 — Ingestion in-Lambda backoff retry schedule (design § 4.6).
+# 4 acquisition attempts total: t=0, t=5, t=20, t=65. Sleep deltas between
+# attempts are 5s, 15s, 45s (geometric base-3) = 65s total wait. Lambda
+# max is 900s so even with full backoff we have 835s remaining for the
+# actual ingestion work. The design's rationale: converts "lock acquired
+# by a different writer that finishes within 65s" into a same-invocation
+# acquire instead of an SQS round-trip. Long-running competing writers
+# beyond 65s of contention still flow to SQS retry as before — DLQ catches
+# genuinely stuck tenants. Sleeps live in a module-level tuple so tests
+# can monkeypatch with [0, 0, 0] to make the retry-exhaustion path
+# instant.
+_INGESTION_LOCK_RETRY_SLEEPS_S: tuple = (5, 15, 45)
+
+
+def _acquire_with_backoff(lock, tenant_id: str, request_id: str,
+                          function_name: str, max_duration_s: int) -> bool:
+    """Attempt lock acquisition with the design § 4.6 backoff schedule.
+
+    Returns True on success, False after exhausting the backoff. The
+    caller (Ingestion handler) raises UploadLockHeldException on False
+    so SQS redelivers.
+
+    Sleeps are taken between attempts (not before the first). This is
+    the design-explicit "4 attempts with 3 sleeps" pattern from § 4.6.
+    Test paths monkeypatch ``_INGESTION_LOCK_RETRY_SLEEPS_S`` to (0, 0, 0)
+    to make retry-exhaustion runs instant.
+    """
+    for attempt_index in range(len(_INGESTION_LOCK_RETRY_SLEEPS_S) + 1):
+        if lock.acquire(
+            tenant_id=tenant_id,
+            request_id=request_id,
+            function_name=function_name,
+            max_duration_s=max_duration_s,
+        ):
+            return True
+        # No sleep after the LAST attempt — we're done budget-wise; the
+        # caller raises immediately so SQS redelivers.
+        if attempt_index < len(_INGESTION_LOCK_RETRY_SLEEPS_S):
+            time.sleep(_INGESTION_LOCK_RETRY_SLEEPS_S[attempt_index])
+    return False
+
 
 def ingestion_handler(event, context):
     """
@@ -557,6 +789,13 @@ def ingestion_handler(event, context):
     tmp_path = None
     tenant_id = None
     object_key = None
+    # T135: track whether the upload-lock has been acquired by THIS
+    # invocation. Set to True after a successful acquire(); the finally
+    # block uses this flag to gate release() so we never invoke release
+    # for a lock we never acquired (which would log a spurious "release
+    # on lock held by another holder" warning).
+    lock_acquired = False
+    request_id = getattr(context, "aws_request_id", "") if context else ""
 
     # PF-07: Validate SQS event structure before processing
     if not event.get("Records"):
@@ -585,6 +824,16 @@ def ingestion_handler(event, context):
             raise ValueError("S3 bucket mismatch")
 
         # ---- Extract and validate tenant_id from S3 key prefix ----
+        # NOTE on tenant_id provenance for ingestion: unlike the Query
+        # path (which reads tenant_id from the JWT authorizer context),
+        # the SQS-triggered Ingestion path receives an S3 event and
+        # extracts tenant_id from the S3 key prefix. The prefix was
+        # written by the authenticated upload service at API-Gateway
+        # entry; once in S3 it is IAM-protected (the Ingestion Lambda
+        # has bucket-scoped read access, NOT cross-bucket). So
+        # tenant_id provenance for Ingestion = "S3 key prefix, written
+        # by an authenticated user, IAM-protected against tampering."
+        # This is the design-intended provenance for the Ingestion path.
         parts = object_key.split("/")
         if len(parts) < 2:
             raise ValueError("S3 key has no tenant prefix")
@@ -593,6 +842,39 @@ def ingestion_handler(event, context):
             raise ValueError("Invalid tenant_id in S3 key")
 
         filename = os.path.basename(object_key)
+
+        # ---- T135 upload-lock acquire (design § 4.6) ----
+        # Acquire the per-tenant writer lock BEFORE downloading from S3.
+        # Acquiring early (as the design pseudocode does) means the
+        # lock-failure path is fast — we don't waste the S3 download +
+        # validation work if another writer is in flight. The in-Lambda
+        # backoff retry (4 attempts, 65s total wait) per design § 4.6
+        # covers transient contention within the Lambda's 900s budget;
+        # exhaustion raises UploadLockHeldException so SQS redelivers.
+        #
+        # We pass MAX_DURATION_S_INGESTION (900s) so expires_at is set
+        # at now + 900 + 60s grace = 960s — covers full Lambda max plus
+        # the race-unreachability grace window from design § 2.3.
+        upload_lock = get_upload_lock()
+        if not _acquire_with_backoff(
+            upload_lock,
+            tenant_id=tenant_id,
+            request_id=request_id,
+            function_name="ingestion",
+            max_duration_s=MAX_DURATION_S_INGESTION,
+        ):
+            # Exhausted the in-Lambda retry budget. Raise so SQS
+            # event-source-mapping redelivers after visibility_timeout;
+            # the redrive policy eventually routes to DLQ if redeliveries
+            # also fail. SNS alerts on DLQ non-empty (Sprint 3 W10).
+            logger.warning(
+                "upload_lock_held for tenant after backoff exhaustion; "
+                "raising for SQS retry"
+            )
+            raise UploadLockHeldException(
+                "Tenant upload lock held by another writer"
+            )
+        lock_acquired = True
 
         # H-08: Use unique temp path to avoid collisions on concurrent invocations
         tmp_fd, tmp_path = tempfile.mkstemp(suffix=f"_{filename}")
@@ -677,6 +959,13 @@ def ingestion_handler(event, context):
 
         return {"statusCode": 200, "body": json.dumps(result, ensure_ascii=False)}
 
+    except UploadLockHeldException:
+        # Lock-held-after-backoff is a deliberate raise that SQS picks
+        # up to redeliver. Do NOT wrap in 500 — the exception type is
+        # the signal to the SQS event-source-mapping. The finally block
+        # below still runs (lock_acquired is False, so release is
+        # skipped; only tmp_path cleanup fires).
+        raise
     except Exception as e:
         # H-05: log full details server-side, return generic error to client
         logger.error("Ingestion failed for tenant %s key %s: %s",
@@ -686,6 +975,32 @@ def ingestion_handler(event, context):
             "body": json.dumps({"error": "Ingestion failed"}, ensure_ascii=False),
         }
     finally:
+        # ---- T135 upload-lock release (design § 4.6 + § 4.3) ----
+        # The release MUST happen even on mid-flight exceptions (the
+        # finally semantic). The conditional-release in upload_lock.py
+        # § 4.3 defends against double-release races (TTL-expired holder
+        # + new acquirer + late finally from us) — even if our request_id
+        # no longer matches the lock holder, release() returns False
+        # safely and we log the anomaly.
+        #
+        # We release ONLY if we successfully acquired (lock_acquired is
+        # True). A failed acquire path (validation error, bucket
+        # mismatch, malformed event) never set the flag, so we never
+        # invoke release for a lock we never held — that would log a
+        # spurious "held by another holder" warning.
+        if lock_acquired and tenant_id is not None and request_id:
+            try:
+                get_upload_lock().release(tenant_id, request_id)
+            except Exception as release_err:
+                # Release failure is logged but never re-raised. The
+                # primary error (if any) from the try-block already
+                # propagated; a release error in cleanup must not
+                # shadow it. The TTL grace (60s) sweeps the lock if
+                # release fails entirely.
+                logger.warning(
+                    "Upload-lock release failed during ingestion cleanup: %s",
+                    release_err,
+                )
         if tmp_path and os.path.exists(tmp_path):
             try:
                 os.remove(tmp_path)
@@ -755,93 +1070,156 @@ def erasure_handler(event, context):
         logger.warning("Erasure denied for role %s, tenant %s", role, tenant_id)
         return {"statusCode": 403, "body": json.dumps({"error": "Insufficient permissions for erasure"})}
 
-    # ---- Cross-store erasure ----
-    # H-04: Delete data FIRST (ChromaDB, S3), then mappings LAST.
-    # If data deletion fails, PII mappings still exist and erasure can be retried.
-    errors = []
-    dynamo_store = get_dynamo_store(DYNAMODB_TABLE)
-    pii_store = get_pii_store(PII_TABLE)
-
-    # Step A: Find affected source files from PII mappings
-    files_affected, step_a_errors = _erasure_find_affected_files(pii_store, tenant_id, subject_id)
-    errors.extend(step_a_errors)
-
-    # Step B: Delete ChromaDB chunks containing this subject
-    chunks_deleted, step_b_errors = _erasure_delete_chromadb_chunks(tenant_id, subject_id)
-    errors.extend(step_b_errors)
-
-    # Step C: Delete S3 source documents
-    s3_deleted, step_c_errors = _erasure_delete_s3_objects(tenant_id, files_affected)
-    errors.extend(step_c_errors)
-
-    # Step C2 (DEC-046): Delete external-search cache entries and
-    # monthly budget counters. Partial failure is NOT fatal — log and
-    # continue (matches Step C discipline).
-    external_deleted, step_c2_errors = _erasure_delete_external_artifacts(
-        dynamo_store, tenant_id
-    )
-    errors.extend(step_c2_errors)
-
-    # Step D: Delete PII mappings LAST (H-04: preserve lookup path until data is gone)
-    mappings_deleted = 0
+    # ---- T135 upload-lock acquire (design § 4.7) ----
+    # Erasure is the SECOND writer path (Ingestion is the first). The
+    # SQLite write semantic is the same — chunks DELETED instead of
+    # INSERTED — so the same lock primitive serializes Erasure against
+    # both Ingestion AND any in-flight Query reads. Per design § 4.7,
+    # there is NO in-Lambda backoff retry on the synchronous-API path:
+    # we fail fast with 503 + Retry-After and let the admin client retry
+    # with exponential backoff (Sprint 2 W7 frontend polish).
+    #
+    # MAX_DURATION_S_ERASURE = 300s (5 min) per design § 4.9. Erasure is
+    # faster than Ingestion (just DELETE chunks vs embedding new ones),
+    # so a shorter TTL means a crashed erasure unblocks queries faster.
+    #
+    # Fail-mode (design § 4.8): if acquire() raises ClientError (NOT the
+    # conditional-check-failed case which acquire() returns False for),
+    # we return 503 with error="lock_check_failed". The admin client
+    # retries; if DynamoDB itself is down, the retry will fail too and
+    # the admin escalates.
+    request_id = getattr(context, "aws_request_id", "") if context else ""
+    upload_lock = get_upload_lock()
     try:
-        mappings_deleted = pii_store.delete_by_subject_ids(tenant_id, [subject_id])
-    except Exception as e:
-        logger.error("Erasure step D (PII delete) failed: %s", e, exc_info=True)
-        errors.append(f"PII mapping deletion: {e}")
+        acquired = upload_lock.acquire(
+            tenant_id=tenant_id,
+            request_id=request_id,
+            function_name="erasure",
+            max_duration_s=MAX_DURATION_S_ERASURE,
+        )
+    except botocore.exceptions.ClientError:
+        logger.exception("erasure_lock_acquire_failed")
+        return _build_lock_503_response("lock_check_failed", tenant_id=tenant_id)
+    if not acquired:
+        # Lock is held by another writer (Ingestion or another Erasure
+        # for the same tenant). Synchronous-API path: 503 + Retry-After
+        # uniform with Query path (design § 8 O-13 — 503 in beta;
+        # revisit 409 in Sprint 3 if pilot CISO feedback prefers it).
+        return _build_lock_503_response(
+            "upload_in_progress",
+            estimated_release_s=MAX_DURATION_S_ERASURE,  # conservative bound
+            tenant_id=tenant_id,
+        )
 
-    # Step E: Audit the erasure (with HMAC tamper-evidence, matching
-    # the pattern in compliance.build_audit_record / build_external_search_audit_record)
     try:
-        # HMAC scope: deterministic JSON of the erasure's key identity fields.
-        # A verifier re-derives the HMAC from (subject_id, tenant_id, action)
-        # to confirm the record was written by the legitimate Lambda.
-        _erasure_hmac_content = json.dumps({
-            "subject_id": subject_id,
-            "tenant_id": tenant_id,
-            "action": "erasure",
-        })
-        dynamo_store.append_audit(tenant_id, "erasure", {
-            "action": "gdpr_erasure",
-            "subject_id": subject_id,
-            "files_affected": files_affected,
-            "mappings_deleted": mappings_deleted,
-            "chunks_deleted": chunks_deleted,
-            "s3_deleted": s3_deleted,
-            "external_deleted": external_deleted,
-            "errors": errors,
-            "content_hmac": _hmac_content(_erasure_hmac_content),
-            "hmac_key_version": AUDIT_HMAC_KEY_VERSION,
-        })
-    except Exception as e:
-        logger.error("Erasure step E (audit) failed: %s", e, exc_info=True)
-        errors.append(f"Audit record: {e}")
+        # ---- Cross-store erasure ----
+        # H-04: Delete data FIRST (ChromaDB, S3), then mappings LAST.
+        # If data deletion fails, PII mappings still exist and erasure can be retried.
+        errors = []
+        dynamo_store = get_dynamo_store(DYNAMODB_TABLE)
+        pii_store = get_pii_store(PII_TABLE)
 
-    # ---- Return result ----
-    if (errors and mappings_deleted == 0 and chunks_deleted == 0
-            and s3_deleted == 0 and external_deleted == 0):
-        return {
-            "statusCode": 500,
-            "body": json.dumps({
-                "erased": False,
+        # Step A: Find affected source files from PII mappings
+        files_affected, step_a_errors = _erasure_find_affected_files(pii_store, tenant_id, subject_id)
+        errors.extend(step_a_errors)
+
+        # Step B: Delete ChromaDB chunks containing this subject
+        chunks_deleted, step_b_errors = _erasure_delete_chromadb_chunks(tenant_id, subject_id)
+        errors.extend(step_b_errors)
+
+        # Step C: Delete S3 source documents
+        s3_deleted, step_c_errors = _erasure_delete_s3_objects(tenant_id, files_affected)
+        errors.extend(step_c_errors)
+
+        # Step C2 (DEC-046): Delete external-search cache entries and
+        # monthly budget counters. Partial failure is NOT fatal — log and
+        # continue (matches Step C discipline).
+        external_deleted, step_c2_errors = _erasure_delete_external_artifacts(
+            dynamo_store, tenant_id
+        )
+        errors.extend(step_c2_errors)
+
+        # Step D: Delete PII mappings LAST (H-04: preserve lookup path until data is gone)
+        mappings_deleted = 0
+        try:
+            mappings_deleted = pii_store.delete_by_subject_ids(tenant_id, [subject_id])
+        except Exception as e:
+            logger.error("Erasure step D (PII delete) failed: %s", e, exc_info=True)
+            errors.append(f"PII mapping deletion: {e}")
+
+        # Step E: Audit the erasure (with HMAC tamper-evidence, matching
+        # the pattern in compliance.build_audit_record / build_external_search_audit_record)
+        try:
+            # HMAC scope: deterministic JSON of the erasure's key identity fields.
+            # A verifier re-derives the HMAC from (subject_id, tenant_id, action)
+            # to confirm the record was written by the legitimate Lambda.
+            _erasure_hmac_content = json.dumps({
                 "subject_id": subject_id,
+                "tenant_id": tenant_id,
+                "action": "erasure",
+            })
+            dynamo_store.append_audit(tenant_id, "erasure", {
+                "action": "gdpr_erasure",
+                "subject_id": subject_id,
+                "files_affected": files_affected,
+                "mappings_deleted": mappings_deleted,
+                "chunks_deleted": chunks_deleted,
+                "s3_deleted": s3_deleted,
+                "external_deleted": external_deleted,
+                "errors": errors,
+                "content_hmac": _hmac_content(_erasure_hmac_content),
+                "hmac_key_version": AUDIT_HMAC_KEY_VERSION,
+            })
+        except Exception as e:
+            logger.error("Erasure step E (audit) failed: %s", e, exc_info=True)
+            errors.append(f"Audit record: {e}")
+
+        # ---- Return result ----
+        if (errors and mappings_deleted == 0 and chunks_deleted == 0
+                and s3_deleted == 0 and external_deleted == 0):
+            return {
+                "statusCode": 500,
+                "body": json.dumps({
+                    "erased": False,
+                    "subject_id": subject_id,
+                    "errors": errors,
+                }, ensure_ascii=False),
+            }
+
+        return {
+            "statusCode": 200,
+            "body": json.dumps({
+                "erased": True,
+                "subject_id": subject_id,
+                "mappings_deleted": mappings_deleted,
+                "chunks_deleted": chunks_deleted,
+                "files_affected": files_affected,
+                "s3_deleted": s3_deleted,
+                "external_deleted": external_deleted,
                 "errors": errors,
             }, ensure_ascii=False),
         }
-
-    return {
-        "statusCode": 200,
-        "body": json.dumps({
-            "erased": True,
-            "subject_id": subject_id,
-            "mappings_deleted": mappings_deleted,
-            "chunks_deleted": chunks_deleted,
-            "files_affected": files_affected,
-            "s3_deleted": s3_deleted,
-            "external_deleted": external_deleted,
-            "errors": errors,
-        }, ensure_ascii=False),
-    }
+    finally:
+        # ---- T135 upload-lock release (design § 4.7 + § 4.3) ----
+        # The release MUST happen even on mid-flight exceptions. The
+        # conditional-release in upload_lock.py defends against double-
+        # release races (TTL-expired holder + new acquirer + late finally
+        # from us). request_id is empty only when context is None (test
+        # paths); skip release in that case rather than logging spurious
+        # "no holder" warnings.
+        if request_id:
+            try:
+                upload_lock.release(tenant_id, request_id)
+            except Exception as release_err:
+                # Release failure is logged but never re-raised. The
+                # erasure result (success / partial / 500) already
+                # returned above; a release error in cleanup must not
+                # rewrite the response. TTL grace (60s) sweeps the lock
+                # if release fails entirely.
+                logger.warning(
+                    "Upload-lock release failed during erasure cleanup: %s",
+                    release_err,
+                )
 
 
 if __name__ == "__main__":

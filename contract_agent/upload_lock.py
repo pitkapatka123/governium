@@ -106,6 +106,7 @@ import time
 from typing import Optional
 
 import botocore.exceptions
+from botocore.config import Config as BotoConfig
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +124,36 @@ logger = logging.getLogger(__name__)
 LOCK_GRACE_S: int = 60
 MAX_DURATION_S_INGESTION: int = 900  # 15 min Lambda max
 MAX_DURATION_S_ERASURE: int = 300  # 5 min Erasure max (faster than ingest)
+
+
+# --------------------------------------------------------------
+# P01 (closure of T133 Pass-1 perf audit P01) — explicit retry budget
+#
+# WHY: boto3's SDK-default retry config (5 retries with backoff, no
+# explicit per-call connect/read timeout) can stack tens of seconds of
+# retries on a transient DynamoDB issue. On the Erasure path the
+# synchronous API Gateway integration has a HARD 30s timeout — the SDK
+# default retry budget can blow that cap and the caller would see a
+# generic 504 instead of our explicit 503 with Retry-After. On the
+# Query path (design § 4.5 PHASE 1 + PHASE 3) the same default would
+# inflate latency from the expected 5-10ms warm to >20s under partial
+# throttling, which is unacceptable.
+#
+# The fix: cap retries at 2 (1 + 1 retry); set connect / read timeouts
+# at 2s each. Total worst-case DynamoDB wall-clock per call is bounded
+# at ~4s + boto3-internal-backoff (sub-second), well inside the 30s
+# integration cap with room for the rest of the handler.
+#
+# Mirrors `config.S3_CLIENT_CONFIG` (config.py:280) and follows the
+# pattern AWS recommends for Lambda + synchronous-API-bound clients
+# (Sonar S7618).
+# --------------------------------------------------------------
+
+_UPLOAD_LOCK_CLIENT_CONFIG: BotoConfig = BotoConfig(
+    retries={"max_attempts": 2, "mode": "standard"},
+    connect_timeout=2,
+    read_timeout=2,
+)
 
 
 # --------------------------------------------------------------
@@ -177,8 +208,19 @@ class UploadLock:
 
             from .config import AWS_REGION
 
+            # P01: pass the bounded-retry / explicit-timeout config so the
+            # 5-retry SDK default cannot blow the API Gateway 30s
+            # synchronous-integration cap on the Erasure path. The Query
+            # path's 5-10ms warm expectation (design § 4.5) also relies on
+            # this — without it, partial-throttling latency could exceed
+            # the lock-check budget. Tests pass a mocked resource and
+            # therefore bypass this construct site; the unit test for the
+            # config attachment introspects the lazy-construction site
+            # directly via monkeypatch of boto3.resource.
             dynamodb_resource = boto3.resource(
-                "dynamodb", region_name=AWS_REGION
+                "dynamodb",
+                region_name=AWS_REGION,
+                config=_UPLOAD_LOCK_CLIENT_CONFIG,
             )
         # NOTE: we deliberately do NOT store table_name as a separate
         # field — the boto3 Table resource already exposes `.name` as
