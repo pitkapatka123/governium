@@ -63,6 +63,7 @@ If this test fails, the offending line is printed. Either remove the string
 or, if the reference is legitimately required (extremely rare), add the file
 to the ALLOWLIST below with a justification comment.
 """
+
 import os
 from pathlib import Path
 
@@ -99,11 +100,31 @@ _EXCLUDED_DIRS = {
 }
 
 _EXCLUDED_FILE_SUFFIXES = {
-    ".pyc", ".pyo", ".so", ".dll", ".exe", ".bin",
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".svg",
-    ".pdf", ".zip", ".tar", ".gz", ".tgz", ".7z",
-    ".woff", ".woff2", ".ttf", ".eot",
-    ".lock", ".lockb",
+    ".pyc",
+    ".pyo",
+    ".so",
+    ".dll",
+    ".exe",
+    ".bin",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".ico",
+    ".svg",
+    ".pdf",
+    ".zip",
+    ".tar",
+    ".gz",
+    ".tgz",
+    ".7z",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".eot",
+    ".lock",
+    ".lockb",
 }
 
 # Files that are allowed to mention a banned token for a DOCUMENTED reason.
@@ -128,9 +149,7 @@ _ALLOWLIST: dict[str, str] = {
     "tests/test_system_prompt.py": (
         "asserts absence of FIDIC in the runtime-assembled system prompt"
     ),
-    "tests/test_notice.py": (
-        "asserts absence of FIDIC default in generate_notice() output"
-    ),
+    "tests/test_notice.py": ("asserts absence of FIDIC default in generate_notice() output"),
     # contract_agent/agent.py contains "fidic" / "фидик" strings inside
     # _KEYWORDS_EN / _KEYWORDS_BG. These are INTERNAL detection keywords
     # used by the zero-search hard block (_is_greeting guard). Removing
@@ -167,6 +186,40 @@ _ALLOWLIST: dict[str, str] = {
         "chr()-assembled but the per-token codepoint comments + the "
         "module docstring reference brand names by name to keep the "
         "code maintainable. Never reaches a customer surface."
+    ),
+    # CI-side allowlist entries (Wave 1 + Wave 2 additions, 2026-05-17):
+    # the three files below live inside `claude_architect_lab/` (the wall's
+    # scope) but exist specifically to ENFORCE DEC-031 at CI time — the
+    # brand string is the rule's subject matter, not load-bearing source
+    # content. Each is path-based and STRICTLY scoped to the named file.
+    #
+    # DEC-031 wall complement: the semgrep custom-rule file MUST contain
+    # the brand-string regex pattern in order to detect it. The rule
+    # pre-empts violations at PR time before they reach this wall test;
+    # the rule itself cannot avoid the literal it is matching against.
+    ".github/semgrep-rules/governium.yaml": (
+        "DEC-031 wall complement: semgrep rule definition must contain "
+        "the brand-string regex pattern to detect it. The rule pre-empts "
+        "violations at PR time before they reach the wall test; the "
+        "rule itself cannot avoid the literal."
+    ),
+    # DEC-031 reference in a CI job header comment. The job named
+    # "🔬 Semgrep — Governium custom rules" documents what the semgrep
+    # rule scope is. The reference is documentary (explains what the
+    # CI job defends), not load-bearing source content.
+    ".github/workflows/pr.yml": (
+        "DEC-031 reference in CI job header comment (line 252). The job "
+        "named `🔬 Semgrep — Governium custom rules` documents what the "
+        "semgrep rule scope is; reference is documentary, not "
+        "load-bearing source content."
+    ),
+    # DEC-031 enumerated in the AI-lens system prompt as one of the
+    # AI-unique gaps the lens defends. The brand reference is the rule
+    # the lens cites when explaining what to flag in PR diffs.
+    "scripts/ci/ai-lens-prompt.md": (
+        "DEC-031 wall enumerated in the AI-lens system prompt as one "
+        "of 9 AI-unique gaps the lens defends. The brand reference is "
+        "the rule the lens cites when explaining what to flag."
     ),
 }
 
