@@ -1,1 +1,16 @@
-tests/test_auth.py
+# Gitleaks fingerprint-based allowlist.
+#
+# Each line is a fingerprint of the form:
+#   <commit-sha>:<file>:<rule-id>:<line>
+#
+# Path patterns are NOT supported by .gitleaksignore — see
+# github.com/gitleaks/gitleaks docs. To allowlist a known-synthetic
+# finding, add its exact fingerprint here.
+#
+# 82d12b9 (commit ce16a8a parent — original auth test landing):
+#   synthetic JWT constructed by _make_token() and passed via
+#   _make_event(token=...) — entropy 3.9 because the test signs a
+#   real JWT with python-jose for authenticity. ALL test data is
+#   synthetic (test_iss, test_kid, test_aud, hardcoded RSA keypair
+#   generated at module import).
+82d12b9068ba5449e9744dfed3af0f0e40a86871:tests/test_auth.py:generic-api-key:205
