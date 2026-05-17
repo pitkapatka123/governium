@@ -363,8 +363,11 @@ jobs:
           # because the legacy returntocorp/semgrep-action repo has
           # no SHA-pinned release > v1; pip pinning gives us a
           # versioned, deterministic install.
+          # setuptools is required because Python 3.12+ runners no
+          # longer ship it by default and semgrep's CLI imports
+          # pkg_resources (provided by setuptools) internally.
           pip install --upgrade pip
-          pip install "semgrep==1.107.0"
+          pip install setuptools "semgrep==1.107.0"
 
       - name: Run Governium custom ruleset
         run: |
