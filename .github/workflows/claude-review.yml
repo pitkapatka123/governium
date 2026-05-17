@@ -227,13 +227,28 @@ jobs:
           MONTH="$(date -u +%Y-%m)"
           echo "day=${DAY}" >> "$GITHUB_OUTPUT"
           echo "month=${MONTH}" >> "$GITHUB_OUTPUT"
-          # Cache key includes month so storage rolls naturally; the
-          # script keys its own data by day-of-month internally.
-          echo "key=ai-lens-cost-${MONTH}" >> "$GITHUB_OUTPUT"
+          # Pass-2 F0-B fix: cache key is day-scoped now so that
+          # save-always always writes a unique blob (actions/cache
+          # treats same-key as a cache hit and skips save). With a
+          # day-scoped key + month-scoped restore-keys fallback, the
+          # FIRST PR each day primes the day's cache from the most
+          # recent same-month entry (carrying the running spend
+          # forward) and every subsequent PR within the day writes
+          # back to that same key via save-always. Previously the key
+          # was month-scoped, so the first PR of the month wrote the
+          # cache and every subsequent PR found a hit and never
+          # save-back-ed → spend counter frozen → cap silently
+          # bypassed for the rest of the month.
+          echo "key=ai-lens-cost-${MONTH}-${DAY}" >> "$GITHUB_OUTPUT"
+          echo "restore_prefix=ai-lens-cost-${MONTH}-" >> "$GITHUB_OUTPUT"
 
       # pinned: v4.2.3 (sha published 2025-03-19) — actions/cache is
       # a transitive trust for cost telemetry only; cache poisoning would
       # at worst cause a spurious skip, never a finding-bypass.
+      #
+      # save-always: true (Pass-2 F0-B) — re-save the cache even when
+      # the day-scoped key matched on restore. This is the load-bearing
+      # parameter that keeps the daily-cap counter strictly monotonic.
       - name: Restore cost cache
         if: steps.gate.outputs.run == 'true'
         id: cache_restore
@@ -242,7 +257,9 @@ jobs:
           path: scripts/ci/ai-lens-cost-cache.json
           key: ${{ steps.cost_key.outputs.key }}
           restore-keys: |
+            ${{ steps.cost_key.outputs.restore_prefix }}
             ai-lens-cost-
+          save-always: true
 
       # ----------------------------------------------------------
       # Killswitch 5 — daily cost cap.

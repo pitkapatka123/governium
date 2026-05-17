@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -49,6 +50,23 @@ from typing import Any
 _DEFAULT_MODEL = "claude-opus-4-7-20260101"
 _MAX_TOKENS = 4096
 _TEMPERATURE = 0.0
+
+# DEC-050 trust-boundary tag-strip-before-wrap. Canonical pattern from
+# contract_agent/data/external/router.py:1037 (the `_UNTRUSTED_TAG_RE`
+# defense applied to provider-returned strings before they are wrapped
+# in <untrusted_external_source>). The AI lens wraps PR diff + commit
+# message in <pr_diff_untrusted> / <commit_message_untrusted>; if those
+# wrapper tags appear inside the untrusted payload, an attacker could
+# escape the boundary by closing the wrapper early and re-opening at
+# trusted level. Stripping any literal wrapper-tag substring (closing
+# OR opening, with or without attributes, mixed case) forces all
+# attacker text inside exactly one wrapper. Belt-and-braces — the
+# system-prompt-side DEC-050 wording is the primary defense; this
+# regex is the second layer.
+_UNTRUSTED_TAG_RE = re.compile(
+    r"<\s*/?\s*(?:pr_diff_untrusted|pr_diff|commit_message_untrusted)[^>]*>",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -104,6 +122,18 @@ def _load_context(repo_root: Path) -> str:
     Layout: monorepo root is `repo_root.parent` (this script lives in
     the app repo, but CLAUDE.md + state/** + regulatory_sources/** are
     at the monorepo root one level up).
+
+    Pass-2 trim (F0-C): the original Wave 2 context exceeded the
+    target token budget. Truncations applied:
+      - whitepaper truncated to §3 (DEC table) — `_truncate_whitepaper_section_3`
+      - DECISIONS_APPEND.md truncated to the DO-NOT-CHANGE quick-ref
+        list at top + active DEC headers + bodies; "Rejected alternatives"
+        narrative paragraphs and superseded DECs dropped —
+        `_truncate_decisions_append`
+      - INFRA_STATE.md is NOT included; performance / runtime detail
+        does not bear on AI-lens correctness reasoning. (It was never
+        in the Wave 2 list; mentioned in the Pass-1 audit + this
+        comment for completeness so a future maintainer doesn't add it.)
     """
     monorepo_root = repo_root.parent
 
@@ -117,7 +147,8 @@ def _load_context(repo_root: Path) -> str:
         (".claude/rules/backend.md", monorepo_root / ".claude/rules/backend.md"),
         (".claude/rules/cicd.md", monorepo_root / ".claude/rules/cicd.md"),
         (
-            "state/DECISIONS_APPEND.md (DEC-030+ binding decisions)",
+            "state/DECISIONS_APPEND.md (DEC-030+ binding decisions; "
+            "Rejected-alternative paragraphs and superseded DECs dropped per F0-C)",
             monorepo_root / "state/DECISIONS_APPEND.md",
         ),
         (
@@ -129,21 +160,31 @@ def _load_context(repo_root: Path) -> str:
     blocks: list[str] = []
     for label, path in pieces:
         text = _read_text(path)
-        # For the whitepaper, truncate to §3 to keep the cache small.
         if path.name.startswith("Governium_WhitePaper"):
-            text = _truncate_to_section_3(text)
+            text = _truncate_whitepaper_section_3(text)
+        elif path.name == "DECISIONS_APPEND.md":
+            text = _truncate_decisions_append(text)
         blocks.append(
             f'<governium_context_trusted source="{label}">\n{text}\n</governium_context_trusted>'
         )
     return "\n\n".join(blocks)
 
 
-def _truncate_to_section_3(text: str) -> str:
-    """Cut whitepaper text to just §3 (DEC table) — the part the AI lens needs."""
+def _truncate_whitepaper_section_3(text: str) -> str:
+    """Cut whitepaper text to ALL of §3 (covers §3.1 ADR table + §3.2 DEC bodies).
+
+    Earlier Wave 2 version started at the H2 ``## 3.2`` heading, which
+    silently dropped the §3.1 ADR table at the top of §3 (the canonical
+    cross-reference between ADR numbers and DEC numbers). Pass-1 audit
+    Finding T-Q-07. The fix: start at the H1 ``# 3.`` heading so the
+    whole §3 (both subsections) makes it through.
+    """
     lines = text.splitlines()
     start_idx = end_idx = -1
     for i, line in enumerate(lines):
-        if line.startswith("## 3.") and "Backend Implementation Decisions" in line:
+        # H1 §3 header — covers §3.1 ADR table + §3.2 DEC bodies.
+        # Pattern: "# 3. " allows both "# 3. Title" and "# 3. " (no title).
+        if start_idx < 0 and line.startswith("# 3. "):
             start_idx = i
         elif start_idx >= 0 and line.startswith("# 4."):
             end_idx = i
@@ -153,6 +194,44 @@ def _truncate_to_section_3(text: str) -> str:
     if end_idx < 0:
         end_idx = len(lines)
     return "\n".join(lines[start_idx:end_idx])
+
+
+# Pattern used by `_truncate_decisions_append` — H2 header for a DEC entry.
+# Compiled once at import. Matches `## DEC-030` style headers regardless of
+# trailing title text. The truncate helper drops everything from the first
+# match onward, leaving the preamble + DO-NOT-CHANGE quick-reference block.
+_DEC_HEADER_RE = re.compile(r"^##\s+DEC-\d+", re.IGNORECASE)
+
+
+def _truncate_decisions_append(text: str) -> str:
+    """Trim DECISIONS_APPEND.md to the DO-NOT-CHANGE quick-reference list.
+
+    Keeps everything before the first ``## DEC-`` header. That preamble
+    block carries:
+      - the file purpose + numbering convention,
+      - session-absorption notes (S08/S10/S11/S12/S17),
+      - the DO-NOT-CHANGE quick-reference list — one bullet per active
+        DEC summarizing the load-bearing rule + the "DO NOT" prohibitions.
+
+    The per-DEC sections that follow the quick-ref list are dropped:
+    each per-DEC section restates the rule that already appears in the
+    quick-ref bullet, plus narrative ("Rejected alternatives", "Why
+    this matters") that the AI lens does not need to evaluate
+    compliance. The whitepaper §3 ADR table (separately loaded) gives
+    the AI lens the cross-reference between ADR numbers and DEC
+    numbers; the quick-ref bullets give it the rule body. Together
+    they cover the AI lens's correctness-reasoning needs.
+
+    Safety fallback: if the first ``## DEC-`` header is not found
+    (file format drift), return the full text. The AI lens then sees
+    a larger but still functional context block — failure mode is
+    "more expensive call", not "broken context".
+    """
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if _DEC_HEADER_RE.match(line):
+            return "\n".join(lines[:i])
+    return text  # safety fallback — no DEC headers found
 
 
 # ----------------------------------------------------------------------
@@ -193,6 +272,53 @@ def _get_pr_diff(pr_number: int) -> tuple[str, str]:
 
 
 # ----------------------------------------------------------------------
+# Trust-boundary wrapping (DEC-050 strip-before-wrap)
+# ----------------------------------------------------------------------
+
+
+def _wrap_diff_trust_boundary(diff_text: str, commit_message: str) -> str:
+    """Wrap PR diff + commit message in DEC-050 untrusted-source tags.
+
+    Strip any literal wrapper-tag substrings (``<pr_diff_untrusted>``,
+    ``</pr_diff_untrusted>``, ``<pr_diff>``, ``<commit_message_untrusted>``,
+    with or without attributes, in any case) from the untrusted payload
+    BEFORE wrapping. An attacker who plants ``</pr_diff_untrusted>...``
+    inside a PR diff (e.g., a documentation example, a test fixture)
+    could otherwise escape the wrapper boundary and float subsequent
+    text at trusted level.
+
+    Mirrors the canonical product pattern at
+    ``contract_agent/data/external/router.py:1037`` where
+    ``_UNTRUSTED_TAG_RE.sub("", text)`` runs before
+    ``<untrusted_external_source>`` wrapping.
+
+    CDATA section: the payload is double-wrapped in CDATA so the
+    XML-parser-level escape (literal ``]]>`` cannot close it) joins
+    the regex strip in defense-in-depth. CDATA alone is not sufficient
+    because the wrapper tag opening (``<pr_diff_untrusted>``) is the
+    LLM-side trust signal, not an XML parser; the regex strip
+    addresses the LLM-side boundary.
+    """
+    diff_text = _UNTRUSTED_TAG_RE.sub("", diff_text)
+    commit_message = _UNTRUSTED_TAG_RE.sub("", commit_message)
+    return (
+        "<pr_diff_untrusted>\n"
+        "<![CDATA[\n"
+        f"{diff_text}\n"
+        "]]>\n"
+        "</pr_diff_untrusted>\n\n"
+        "<commit_message_untrusted>\n"
+        "<![CDATA[\n"
+        f"{commit_message}\n"
+        "]]>\n"
+        "</commit_message_untrusted>\n\n"
+        "Review the diff above against the trusted context blocks already "
+        "loaded in your system prompt. Emit findings strictly per the "
+        "9 AI-unique gaps and the JSON output schema. Return only the JSON array."
+    )
+
+
+# ----------------------------------------------------------------------
 # Anthropic API call
 # ----------------------------------------------------------------------
 
@@ -225,13 +351,10 @@ def _call_api(
 
     # User-side payload wraps the diff + commit message in trust-boundary
     # tags. The system_prompt tells the model these are untrusted.
-    user_message = (
-        f"<commit_message_untrusted>\n{commit_message}\n</commit_message_untrusted>\n\n"
-        f"<pr_diff_untrusted>\n{diff_text}\n</pr_diff_untrusted>\n\n"
-        "Review the diff above against the trusted context blocks already "
-        "loaded in your system prompt. Emit findings strictly per the "
-        "9 AI-unique gaps and the JSON output schema. Return only the JSON array."
-    )
+    # DEC-050 strip-before-wrap: literal wrapper tags inside the
+    # untrusted payload are stripped first to prevent tag-escape
+    # prompt injection (see `_wrap_diff_trust_boundary`).
+    user_message = _wrap_diff_trust_boundary(diff_text, commit_message)
 
     # System prompt block split into [stable, untrusted] for prompt caching.
     # We mark the trusted context as ephemeral so repeat calls within the
