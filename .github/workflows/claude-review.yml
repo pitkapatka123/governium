@@ -305,16 +305,29 @@ jobs:
           # cache and every subsequent PR found a hit and never
           # save-back-ed → spend counter frozen → cap silently
           # bypassed for the rest of the month.
-          echo "key=ai-lens-cost-${MONTH}-${DAY}" >> "$GITHUB_OUTPUT"
-          echo "restore_prefix=ai-lens-cost-${MONTH}-" >> "$GITHUB_OUTPUT"
+          #
+          # Pass-3 N2 fix: GitHub Actions cache keys are IMMUTABLE on
+          # the server. With a day-scoped key, the first PR each day
+          # creates the cache; subsequent PRs within the same day
+          # silently 409 on save-back (save-always controls whether
+          # save fires, not whether the server accepts the write).
+          # Within-day cap counter lost every bump after the first.
+          # Append github.run_id (monotonic + unique per run) so each
+          # workflow run writes a unique key. Restore-keys cascade
+          # falls back to most-recent same-day → same-month → ever.
+          echo "key=ai-lens-cost-${MONTH}-${DAY}-${{ github.run_id }}" >> "$GITHUB_OUTPUT"
+          echo "restore_prefix_day=ai-lens-cost-${MONTH}-${DAY}-" >> "$GITHUB_OUTPUT"
+          echo "restore_prefix_month=ai-lens-cost-${MONTH}-" >> "$GITHUB_OUTPUT"
 
       # pinned: v4.2.3 (sha published 2025-03-19) — actions/cache is
       # a transitive trust for cost telemetry only; cache poisoning would
       # at worst cause a spurious skip, never a finding-bypass.
       #
       # save-always: true (Pass-2 F0-B) — re-save the cache even when
-      # the day-scoped key matched on restore. This is the load-bearing
-      # parameter that keeps the daily-cap counter strictly monotonic.
+      # the day-scoped key matched on restore. Orthogonal to the
+      # Pass-3 N2 key-immutability fix: save-always ensures save FIRES
+      # (including on workflow failure), unique keys ensure the server
+      # ACCEPTS the write.
       - name: Restore cost cache
         if: steps.gate.outputs.run == 'true'
         id: cache_restore
@@ -323,7 +336,8 @@ jobs:
           path: scripts/ci/ai-lens-cost-cache.json
           key: ${{ steps.cost_key.outputs.key }}
           restore-keys: |
-            ${{ steps.cost_key.outputs.restore_prefix }}
+            ${{ steps.cost_key.outputs.restore_prefix_day }}
+            ${{ steps.cost_key.outputs.restore_prefix_month }}
             ai-lens-cost-
           save-always: true
 
