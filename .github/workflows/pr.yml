@@ -380,3 +380,12 @@ jobs:
             --no-rewrite-rule-ids \
             --quiet \
             contract_agent/
+
+      - name: Verify semgrep rule fixtures fire (T-Q-11)
+        run: |
+          # Pass-2 T-Q-11: planted-offender fixtures at
+          # .github/semgrep-rules/tests/ assert each rule still fires
+          # on its expected pattern + does NOT fire on tagged OK lines.
+          # See scripts/ci/test_semgrep_fixtures.sh header for the
+          # rule-1 (brand-literal) carve-out + the follow-up gap.
+          bash scripts/ci/test_semgrep_fixtures.sh
