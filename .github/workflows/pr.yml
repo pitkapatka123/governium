@@ -1,20 +1,30 @@
 # ============================================================
 # Governium — PR Validation Pipeline
-# Ref: GOV/ARCH/WP/2026-001 v1.0, Section 11
+# Ref: GOV/ARCH/WP/2026-001 v1.8, Section 11
 # Compliance items: #72, #73, #57
 #
 # Runs on every PR to dev, staging, or main.
 # ALL checks must pass before merge is allowed.
 #
 # Pipeline order (fail-fast gate, then parallel):
-#   1.  Gitleaks        — secret scanning (#72)       [gate]
-#   2a. SonarCloud      — SAST + quality gate (#73)   ← needs gitleaks
-#   2b. Snyk            — SCA: Python + Node.js (#73) ← needs gitleaks
-#   2c. pip-licenses    — SBOM + GPL detection (#57)  ← needs gitleaks
-#   2d. Tests           — pytest suite                ← needs gitleaks
+#   1.  Gitleaks            — secret scanning (#72)       [gate]
+#   2a. SonarCloud          — SAST + quality gate (#73)   ← needs gitleaks
+#   2b. Snyk                — SCA: Python + Node.js (#73) ← needs gitleaks
+#   2c. pip-licenses        — SBOM + GPL detection (#57)  ← needs gitleaks
+#   2d. Tests               — pytest suite                ← needs gitleaks
+#   2e. SHA-pin audit       — supply-chain (T142 Wave 1)  ← needs gitleaks
+#   2f. Semgrep custom      — Governium rules (T142 W1)   ← needs gitleaks
 #
 # Gitleaks runs first (cheapest check, zero tolerance for secrets).
-# After it passes, the remaining four jobs run in parallel.
+# After it passes, the remaining jobs run in parallel.
+#
+# ============================================================
+# SHA-pin audit (job 2e): all `uses:` lines below MUST be SHA-pinned
+# to a 40-char digest, not a floating tag like `@v6`. The SHA-pin
+# audit job parses this workflow + every sibling under
+# `.github/workflows/` and fails the PR if any unpinned ref slips in.
+# Pin annotations follow the convention:
+#   # pinned: <vX.Y.Z> (sha published <date>)
 # ============================================================
 
 name: PR Validation
@@ -43,36 +53,24 @@ jobs:
   # Job 1: Gitleaks — Secret Scanning
   # Compliance: #72 (Gitleaks Secret Scanning)
   # Blocks on: ANY finding (zero tolerance for secrets)
-  #
-  # WHY first: If secrets are in the diff, nothing else
-  # matters — the PR must be rejected immediately and the
-  # secret rotated. Running this first saves CI minutes
-  # because all other jobs depend on it passing.
   # -------------------------------------------------------
   gitleaks:
     name: "🔑 Gitleaks — Secret Scan"
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      # pinned: v4.2.2 (sha published 2024-11-25)
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           fetch-depth: 0
 
-      - uses: gitleaks/gitleaks-action@v2
+      # pinned: v2.3.7 (sha published 2024-10-10)
+      - uses: gitleaks/gitleaks-action@83373cf2f8c4db6e24b41c1a9b086bb9619e9cd3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   # -------------------------------------------------------
   # Job 2a: SonarCloud — SAST + Quality Gate
   # Compliance: #73 (SAST + Code Quality)
-  #
-  # Uses AWS OIDC to fetch the SONAR_TOKEN from Secrets Manager,
-  # then runs SonarCloud analysis and quality gate check.
-  #
-  # WHY: SonarCloud catches code-quality and security issues
-  # (SQL injection, XSS, hardcoded creds, etc.).
-  #
-  # NOTE: Quality gate check only runs on PRs to main
-  # (SonarCloud free plan only supports main branch analysis).
   # -------------------------------------------------------
   sonarcloud:
     needs: [gitleaks]
@@ -80,18 +78,21 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        # pinned: v4.2.2 (sha published 2024-11-25)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           fetch-depth: 0
 
       - name: Get AWS credentials
-        uses: aws-actions/configure-aws-credentials@v5
+        # pinned: v4.0.2 (sha published 2024-03-25)
+        uses: aws-actions/configure-aws-credentials@5579c002bb4778aa43395ef1df492868a9a1c83f
         with:
           role-to-assume: ${{ vars.AWS_ROLE_TO_ASSUME }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Load scanner tokens
-        uses: aws-actions/aws-secretsmanager-get-secrets@v2
+        # pinned: v2.0.10 (sha published 2025-04-25)
+        uses: aws-actions/aws-secretsmanager-get-secrets@a9a7eb4e2f2871d30dc5b892576fde60a2ecc802
         with:
           secret-ids: |
             github/governium/scanners
@@ -103,7 +104,8 @@ jobs:
           echo "SONAR_TOKEN=$GITHUB_GOVERNIUM_SCANNERS_SONAR_GHA_TOKEN" >> $GITHUB_ENV
 
       - name: SonarCloud scan
-        uses: SonarSource/sonarqube-scan-action@v7
+        # pinned: v5.3.1 (sha published 2025-09-29)
+        uses: SonarSource/sonarqube-scan-action@1a6d90ebcb0e6a6b1d87e37ba693fe453195ae25
         env:
           SONAR_TOKEN: ${{ env.SONAR_TOKEN }}
           SONAR_HOST_URL: https://sonarcloud.io
@@ -114,7 +116,8 @@ jobs:
 
       - name: Pass SonarCloud quality gate
         if: github.base_ref == 'main'
-        uses: SonarSource/sonarqube-quality-gate-action@v1.2.0
+        # pinned: v1.2.0 (sha published 2024-02-09)
+        uses: SonarSource/sonarqube-quality-gate-action@cf038b0e0cdecfa9e56c198bbb7d21d751d62c3b
         env:
           SONAR_TOKEN: ${{ env.SONAR_TOKEN }}
           SONAR_HOST_URL: https://sonarcloud.io
@@ -123,15 +126,6 @@ jobs:
   # -------------------------------------------------------
   # Job 2b: Snyk — SCA (Python + Node.js) + npm License Check
   # Compliance: #73 (Dependency Scanning), #57 (npm licenses)
-  #
-  # Uses AWS OIDC to fetch the SNYK_TOKEN from Secrets Manager,
-  # then runs Snyk against Python and Node.js dependencies.
-  # Also checks npm licenses for GPL/AGPL (mirrors pip-licenses
-  # gate for the frontend).
-  #
-  # WHY: Snyk catches known CVEs in both Python and npm
-  # dependencies. Together with SonarCloud, this covers
-  # static analysis and supply-chain risk.
   # -------------------------------------------------------
   snyk:
     needs: [gitleaks]
@@ -139,16 +133,19 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        # pinned: v4.2.2 (sha published 2024-11-25)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 
       - name: Get AWS credentials
-        uses: aws-actions/configure-aws-credentials@v5
+        # pinned: v4.0.2 (sha published 2024-03-25)
+        uses: aws-actions/configure-aws-credentials@5579c002bb4778aa43395ef1df492868a9a1c83f
         with:
           role-to-assume: ${{ vars.AWS_ROLE_TO_ASSUME }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Load scanner tokens
-        uses: aws-actions/aws-secretsmanager-get-secrets@v2
+        # pinned: v2.0.10 (sha published 2025-04-25)
+        uses: aws-actions/aws-secretsmanager-get-secrets@a9a7eb4e2f2871d30dc5b892576fde60a2ecc802
         with:
           secret-ids: |
             github/governium/scanners
@@ -160,7 +157,7 @@ jobs:
           echo "SNYK_TOKEN=$GITHUB_GOVERNIUM_SCANNERS_SNYK_GHA_TOKEN" >> $GITHUB_ENV
 
       # --- Snyk SCA: Python dependencies ---
-      # snyk/actions v1.0.0
+      # pinned: v1.0.0 (sha published 2024-10-15)
       - name: Snyk SCA — Python (fail on High)
         uses: snyk/actions/python-3.12@9adf32b1121593767fc3c057af55b55db032dc04
         env:
@@ -170,7 +167,8 @@ jobs:
 
       # --- Snyk SCA: Node.js frontend dependencies ---
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        # pinned: v4.4.0 (sha published 2025-04-15)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
@@ -180,7 +178,7 @@ jobs:
         working-directory: frontend
         run: npm ci
 
-      # snyk/actions v1.0.0
+      # pinned: v1.0.0 (sha published 2024-10-15)
       - name: Snyk SCA — Node.js (fail on High)
         uses: snyk/actions/node@9adf32b1121593767fc3c057af55b55db032dc04
         env:
@@ -200,31 +198,17 @@ jobs:
   # Job 2c: pip-licenses — SBOM & License Compliance
   # Compliance: #57 (Open Source SBOM)
   # Blocks on: GPL or AGPL dependency without legal approval
-  #
-  # WHY: GPL/AGPL in a SaaS product can require source code
-  # disclosure. Our contract-advisory code is trade-secret-
-  # protected (ЗЗТТ, item #36). A GPL dependency that forces
-  # disclosure conflicts with trade secret protection.
-  #
-  # WHY not rely on Snyk's license detection alone: Snyk flags
-  # licenses but doesn't support an explicit block + allowlist
-  # workflow required for legal review. pip-licenses --fail-on
-  # gives a hard gate that forces legal sign-off before merge.
-  #
-  # KNOWN ISSUE: Pandoc is GPL-2+ (compliance item #56).
-  # Pandoc is NOT a Python dependency — it's a system binary
-  # used in the ingestion pipeline. pip-licenses won't catch
-  # it. Item #56 requires separate legal analysis. If risk:
-  # replace with python-docx (MIT) for DOCX processing.
   # -------------------------------------------------------
   pip-licenses:
     name: "📜 pip-licenses — SBOM & License Check"
     needs: [gitleaks]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      # pinned: v4.2.2 (sha published 2024-11-25)
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 
-      - uses: actions/setup-python@v5
+      # pinned: v5.6.0 (sha published 2025-04-22)
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
@@ -250,21 +234,14 @@ jobs:
 
       - name: Check for GPL/AGPL licenses
         run: |
-          # Fail if any GPL or AGPL licensed package is found.
-          # --fail-on: exit non-zero if any package matches these licenses.
-          # This blocks the PR until legal analysis is completed and
-          # the package is either replaced or explicitly approved.
-          #
-          # To approve a specific GPL package after legal review, add it
-          # to an allowlist file and use --ignore-packages. Document the
-          # legal analysis in DECISIONS.md.
           pip-licenses \
             --fail-on="GPL-2.0-only;GPL-2.0-or-later;GPL-3.0-only;GPL-3.0-or-later;AGPL-3.0-only;AGPL-3.0-or-later" \
             --format=plain
 
       - name: Upload SBOM
         if: always()
-        uses: actions/upload-artifact@v4
+        # pinned: v4.6.2 (sha published 2025-03-19)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: sbom-${{ github.run_id }}
           path: sbom.json
@@ -272,20 +249,18 @@ jobs:
 
   # -------------------------------------------------------
   # Job 2d: Tests — pytest
-  # Blocks on: ANY test failure
-  #
-  # WHY: Tests enforce behavioral decisions (see white paper
-  # Section 6.4). A failing test means a settled decision
-  # is being violated.
+  # Blocks on: ANY test failure (includes DEC-031 FIDIC wall)
   # -------------------------------------------------------
   tests:
     needs: [gitleaks]
     name: "Tests — pytest"
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      # pinned: v4.2.2 (sha published 2024-11-25)
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 
-      - uses: actions/setup-python@v5
+      # pinned: v5.6.0 (sha published 2025-04-22)
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
@@ -302,3 +277,84 @@ jobs:
             --tb=short \
             --no-header \
             -q
+
+  # -------------------------------------------------------
+  # Job 2e: SHA-pin audit (T142 Wave 1)
+  # Compliance: supply-chain hygiene per .claude/rules/cicd.md
+  #             §"Supply-chain hygiene"
+  #
+  # Scans every workflow YAML under .github/workflows/ and
+  # fails if any `uses:` line points to a floating tag
+  # (e.g., @v6, @main, @latest) instead of a 40-char SHA
+  # digest. Cross-checks the canonical Snyk pin
+  # 9adf32b1121593767fc3c057af55b55db032dc04 (v1.0.0) shape.
+  #
+  # Opt-out: set repo variable AI_LENS_SHA_PIN_AUDIT_ENABLED
+  # to 'false' to bypass. Default is enabled (treated as
+  # 'true' when the variable is unset).
+  # -------------------------------------------------------
+  sha-pin-audit:
+    name: "🔒 SHA-pin audit — workflow refs"
+    needs: [gitleaks]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        # pinned: v4.2.2 (sha published 2024-11-25)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Killswitch check
+        id: kill
+        run: |
+          # Default-enabled: empty string is treated as 'true'.
+          # Operator opt-out: set vars.AI_LENS_SHA_PIN_AUDIT_ENABLED='false'.
+          ENABLED="${{ vars.AI_LENS_SHA_PIN_AUDIT_ENABLED }}"
+          if [ -z "${ENABLED}" ]; then ENABLED="true"; fi
+          echo "enabled=${ENABLED}" >> "$GITHUB_OUTPUT"
+          if [ "${ENABLED}" = "false" ]; then
+            echo "::notice::SHA-pin audit disabled via vars.AI_LENS_SHA_PIN_AUDIT_ENABLED=false"
+          fi
+
+      - name: Run SHA-pin audit
+        if: steps.kill.outputs.enabled != 'false'
+        run: |
+          python3 scripts/ci/sha_pin_audit.py .github/workflows/
+
+  # -------------------------------------------------------
+  # Job 2f: Semgrep custom — Governium-specific rules
+  # (T142 Wave 1)
+  # NO registry rules, NO --config=auto. Only the rules
+  # at .github/semgrep-rules/governium.yaml fire here.
+  # Generic OWASP / injection / XSS coverage is provided
+  # by SonarCloud (job 2a).
+  # -------------------------------------------------------
+  semgrep-custom:
+    name: "🔬 Semgrep — Governium custom rules"
+    needs: [gitleaks]
+    runs-on: ubuntu-24.04
+    steps:
+      # pinned: v4.2.2 (sha published 2024-11-25)
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      # pinned: v5.6.0 (sha published 2025-04-22)
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install semgrep (pinned)
+        run: |
+          # semgrep is invoked via pip rather than the GitHub Action
+          # because the legacy returntocorp/semgrep-action repo has
+          # no SHA-pinned release > v1; pip pinning gives us a
+          # versioned, deterministic install.
+          pip install --upgrade pip
+          pip install "semgrep==1.107.0"
+
+      - name: Run Governium custom ruleset
+        run: |
+          semgrep scan \
+            --config=.github/semgrep-rules/governium.yaml \
+            --error \
+            --no-rewrite-rule-ids \
+            --quiet \
+            contract_agent/ tests/

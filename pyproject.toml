@@ -24,3 +24,59 @@ include = ["contract_agent*"]
 # -------------------------------------------------------------------
 [tool.pytest.ini_options]
 pythonpath = ["."]
+
+# -------------------------------------------------------------------
+# ruff config (T142 Wave 1)
+# -------------------------------------------------------------------
+# ruff runs in .pre-commit-config.yaml as a developer-ergonomics hook
+# (format + autofix on commit). It is NOT a CI gate — SonarCloud
+# already covers the Python rule surface in pr.yml.
+#
+# Rule selection is deliberately narrow to AVOID overlap with Sonar:
+#   - pycodestyle errors + warnings  (E, W) — formatting / whitespace
+#   - pyflakes                       (F)    — unused imports, undefined names
+#   - flake8-bugbear                 (B)    — likely-bugs idiom checks
+#   - pyupgrade                      (UP)   — modernize syntax for py3.12
+#
+# Rules NOT enabled because Sonar covers them:
+#   - pydocstyle (D)                — docstring conventions (Sonar)
+#   - flake8-bandit (S)             — security primitives (Sonar + semgrep)
+#   - flake8-simplify (SIM)         — refactor suggestions (Sonar)
+#   - pylint variants (PL*)         — style/complexity (Sonar)
+#
+# To run ruff manually:
+#   ruff format claude_architect_lab/
+#   ruff check --fix claude_architect_lab/
+#
+# Pinned in .pre-commit-config.yaml rev field; bump there + bump
+# ruff version in any future CI integration in lockstep.
+# -------------------------------------------------------------------
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+extend-exclude = [
+    "vector_store",
+    "local_data",
+    "dist",
+    "build",
+    "*.egg-info",
+    "frontend/dist",
+    "frontend/node_modules",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP"]
+# Per-file ignores: tests can be a little looser on long lines + unused
+# function args (pytest fixtures); ingest.py's CLI runner can use line
+# length up to 120 for table-formatted print output (those prints are
+# already out-of-scope for the semgrep print-ban rule).
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["E501", "B008"]
+"contract_agent/data/ingest.py" = ["E501"]
+"contract_agent/handler.py" = ["E501"]
+
+[tool.ruff.format]
+# Match black-compatible defaults so a future ruff bump doesn't churn
+# the existing layout.
+quote-style = "double"
+indent-style = "space"

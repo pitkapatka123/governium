@@ -1,0 +1,296 @@
+# ============================================================
+# Governium custom semgrep ruleset (T142 Wave 1)
+#
+# These rules are GOVERNIUM-SPECIFIC and deliberately avoid
+# overlap with the generic OWASP / injection / XSS coverage
+# already provided by SonarCloud (job 2a in pr.yml). Do not
+# add registry rules here — that's Sonar's job. The negative
+# list of "do NOT add" rule classes:
+#
+#   - SQL injection / template injection
+#   - XSS / output encoding
+#   - hardcoded passwords / generic secrets
+#   - generic command injection
+#   - generic XXE / SSRF on raw socket
+#
+# These rules ARE specific to:
+#
+#   - DEC-031 brand-wall (FIDIC + POC names) leak outside
+#     the test allowlist
+#   - DEC-021 / DEC-038 model strings hardcoded outside config.py
+#   - DEC-022 search-cap violation (direct Chroma/collection
+#     .query() calls bypassing the wrapper)
+#   - DEC-019 zero-search violation (HTTP egress from ingest /
+#     agent paths)
+#   - logging discipline (no `print(` in contract_agent/ Lambda
+#     runtime paths; CLI helpers + __main__ blocks are out of
+#     scope per the existing dev-runner pattern in handler.py and
+#     ingest.py)
+#   - eval / exec / compile ban (defense-in-depth)
+#
+# Rationale + DEC references live next to each rule.
+#
+# Exclusion strategy:
+# Each rule path-excludes the **canonical exception sites** that
+# exist in the current codebase by design. The test
+# `tests/test_no_fidic_regression.py` is the runtime guard for
+# DEC-031; the search wrapper at `contract_agent/data/contract.py`
+# IS the cap-bearing site for DEC-022. These files are excluded
+# from their respective rules with a documented justification.
+# Any NEW file that wants the same exemption must be added here
+# explicitly; semgrep then becomes the audit trail for "who got
+# to skip the rule and why."
+# ============================================================
+
+rules:
+  # ----------------------------------------------------------
+  # Rule 1: DEC-031 FIDIC brand string detection
+  #
+  # The FIDIC regression wall at tests/test_no_fidic_regression.py
+  # is the runtime guard. This rule is the pre-merge complement:
+  # catch a literal `"FIDIC"` (any case) BEFORE the test runs.
+  #
+  # Excluded: contract_agent/_banned_tokens.py (chr() codepoint
+  # assembly — has no literal hit) and contract_agent/agent.py
+  # (contains _KEYWORDS_EN detection vocabulary used to FORCE the
+  # zero-search block to fire on bare "fidic" queries; file is
+  # listed in the wall's _ALLOWLIST with the same justification).
+  # The wall test itself defends the live-source-of-truth invariant.
+  # ----------------------------------------------------------
+  - id: governium-dec031-fidic-brand-literal
+    message: |
+      DEC-031 FIDIC regression wall: a literal brand string was found
+      outside the test allowlist. Brand names must NEVER appear in
+      product source. Either remove the reference OR — if you are
+      writing test code that legitimately asserts on the absence of
+      the brand — add the file path to _ALLOWLIST in
+      tests/test_no_fidic_regression.py with a documented justification.
+      Wall reference: tests/test_no_fidic_regression.py;
+      vocabulary owner: contract_agent/_banned_tokens.py.
+    severity: ERROR
+    languages: [python]
+    paths:
+      include:
+        - "contract_agent/**/*.py"
+      exclude:
+        # The banned-token source-of-truth assembles via chr() codepoint
+        # arithmetic, so no literal hit. Excluded for documentary clarity.
+        - "contract_agent/_banned_tokens.py"
+        # agent.py contains _KEYWORDS_EN / _KEYWORDS_BG detection
+        # vocabulary used to FORCE the DEC-019 zero-search hard block
+        # to fire on bare "fidic" / "фидик" queries. Listed in the
+        # FIDIC regression wall's _ALLOWLIST with the same justification.
+        - "contract_agent/agent.py"
+    patterns:
+      - pattern-either:
+          - pattern: |
+              "$X"
+          - pattern: |
+              '$X'
+      - metavariable-regex:
+          metavariable: $X
+          # Case-insensitive substring match for FIDIC. We intentionally
+          # do NOT chase Cyrillic transliterations here — those live in
+          # _banned_tokens.py and the wall test. This rule is a
+          # PR-time net for the most common leak (English).
+          regex: '(?i).*fidic.*'
+
+  # ----------------------------------------------------------
+  # Rule 2: DEC-021 / DEC-038 — model strings hardcoded
+  # outside config.py
+  #
+  # MAIN_MODEL / CLASSIFIER_MODEL must be constants in
+  # contract_agent/config.py per DEC-021. Hardcoding model IDs
+  # elsewhere defeats DEC-038's killswitch and breaks the
+  # version-bump audit trail.
+  # ----------------------------------------------------------
+  - id: governium-dec021-hardcoded-model-string
+    message: |
+      DEC-021 model strings as constants: model IDs must be declared
+      in contract_agent/config.py (MAIN_MODEL / CLASSIFIER_MODEL /
+      MAIN_MODEL_ANTHROPIC / CLASSIFIER_MODEL_ANTHROPIC), not hardcoded
+      in arbitrary modules. A hardcoded model ID:
+        - bypasses DEC-038's LLM_PROVIDER killswitch (one-line
+          BedrockModel ↔ AnthropicModel flip);
+        - breaks the version-bump audit trail (DEC-039 disclosure
+          decorator + audit record);
+        - silently drifts from the EU cross-region inference profile
+          (DEC-037 eu.anthropic.*).
+      Move the string into config.py and import the constant.
+    severity: ERROR
+    languages: [python]
+    paths:
+      include:
+        - "contract_agent/**/*.py"
+      exclude:
+        - "contract_agent/config.py"
+    patterns:
+      - pattern-either:
+          - pattern: |
+              "$X"
+          - pattern: |
+              '$X'
+      - metavariable-regex:
+          metavariable: $X
+          # Match obvious model IDs: claude-opus, claude-sonnet,
+          # claude-haiku, claude-3-*, with optional version suffix and
+          # optional eu./anthropic. prefix.
+          regex: '^(?:eu\.)?(?:anthropic\.)?claude-(?:opus|sonnet|haiku|3)[-A-Za-z0-9.]*(?:-v\d+)?$'
+
+  # ----------------------------------------------------------
+  # Rule 3: DEC-022 search-cap violation
+  #
+  # The search cap at 4 (8 internal for event workflows) is
+  # enforced by the search wrapper at
+  # `contract_agent/data/contract.py::ContractSource`. Direct
+  # `.query(...)` calls on a chroma collection bypass the cap.
+  #
+  # Excluded: contract_agent/data/contract.py is THE wrapper; the
+  # cap is enforced one frame up the call stack in this same file
+  # via the search-counter. Any NEW callsite outside this file is
+  # a real violation.
+  # ----------------------------------------------------------
+  - id: governium-dec022-direct-chroma-query
+    message: |
+      DEC-022 search cap at 4: direct `.query(...)` on a Chroma
+      collection bypasses the search-cap wrapper. All vector
+      similarity searches must route through ContractSource at
+      contract_agent/data/contract.py (which is the canonical
+      cap-bearing site). If you genuinely need a query outside
+      ContractSource, the design needs a wrapper-side audit
+      before the call lands.
+    severity: ERROR
+    languages: [python]
+    paths:
+      include:
+        - "contract_agent/**/*.py"
+      exclude:
+        # The cap-bearing site itself. Its internal query() call IS
+        # the cap-counter site — the cap is enforced on entry, then
+        # the underlying collection.query() executes once per
+        # already-permitted call. Excluding this file lets the rule
+        # catch any other caller that tries to skip the wrapper.
+        - "contract_agent/data/contract.py"
+    pattern-either:
+      - pattern: chroma.query(...)
+      - pattern: collection.query(...)
+      - pattern: $X.collection.query(...)
+
+  # ----------------------------------------------------------
+  # Rule 4: DEC-019 zero-search violation — outbound HTTP from
+  # ingest / agent paths.
+  #
+  # DEC-019 prohibits any retrieval that brings external knowledge
+  # into the agent's reasoning loop except via the Phase C
+  # case-law providers (which go through the DEC-041 allowlisted
+  # external/ subpackage with SSRF guards). A direct `requests.get`
+  # or `httpx.get` from ingest.py or agent.py is a zero-search
+  # violation.
+  # ----------------------------------------------------------
+  - id: governium-dec019-zero-search-http-egress
+    message: |
+      DEC-019 zero-search: outbound HTTP detected in a path that must
+      not perform external retrieval. The agent's reasoning loop reads
+      ONLY from client-ingested documents (Chroma + S3). External
+      retrieval is allowed ONLY through contract_agent/data/external/*
+      providers behind the DEC-041 SSRF guard and DEC-047 escalation
+      gate. If this call is part of a legitimate ingestion-side
+      enrichment, route it through external/ and add the DEC-044
+      hostname to the NAT egress allowlist with a justification.
+    severity: ERROR
+    languages: [python]
+    paths:
+      include:
+        - "contract_agent/data/ingest.py"
+        - "contract_agent/agent.py"
+    pattern-either:
+      - pattern: requests.get(...)
+      - pattern: requests.post(...)
+      - pattern: requests.request(...)
+      - pattern: requests.Session(...).get(...)
+      - pattern: httpx.get(...)
+      - pattern: httpx.post(...)
+      - pattern: httpx.request(...)
+      - pattern: httpx.Client(...).get(...)
+      - pattern: urllib.request.urlopen(...)
+      - pattern: urllib3.PoolManager(...).request(...)
+
+  # ----------------------------------------------------------
+  # Rule 5: print( ban in contract_agent/ Lambda-runtime paths
+  #
+  # Structured logging via logging_utils.py is mandatory in Lambda
+  # runtime paths so the HMAC audit trail (DEC-034) and the PII
+  # scrubbing span processor (Strands M2) see every emission.
+  # Raw `print(` skips both.
+  #
+  # Out of scope (existing CLI dev surface):
+  #   - contract_agent/handler.py — contains `run_local()` + the
+  #     CLI `if __name__ == "__main__":` block which were never
+  #     Lambda-runtime; Lambda enters via `lambda_handler` /
+  #     `ingestion_handler` / `erasure_handler`. Prints in those
+  #     functions are out-of-scope; the rule still catches any
+  #     NEW lambda_handler-flow print via flow control if added
+  #     elsewhere in the package.
+  #   - contract_agent/data/ingest.py — contains the bulk
+  #     ingestion CLI (`def main():` + `if __name__ == "__main__":`).
+  #     The CLI predates the structured logging migration; T143
+  #     (backend-engineer) is the planned cleanup.
+  #   - contract_agent/data/__init__.py — contains the
+  #     load-bearing `print("HF_SYMLINK_FAIL: ...")` observability
+  #     emission per commit 01505fd to surface symlink-fallback
+  #     in CloudWatch even before logging_utils is initialized.
+  #
+  # All three exclusions are TIGHTLY scoped to existing sites; any
+  # NEW file in contract_agent/ triggers the rule.
+  # ----------------------------------------------------------
+  - id: governium-print-ban
+    message: |
+      Logging discipline: contract_agent/** Lambda runtime paths must
+      use contract_agent.logging_utils for all emissions (structured
+      JSON, HMAC-audited per DEC-034, PII-scrubbed per DEC-059 / Strands
+      M2). Raw `print(...)` skips the audit trail and the span processor.
+      Replace with `log_event(...)` or `get_logger(__name__).info(...)`.
+      Note: existing CLI surfaces (handler.run_local, ingest.main) are
+      out of scope via path-exclusion in this rule — see governium.yaml
+      header for the full exclusion list and rationale.
+    severity: ERROR
+    languages: [python]
+    paths:
+      include:
+        - "contract_agent/**/*.py"
+      exclude:
+        # Existing CLI dev surface — not Lambda runtime.
+        - "contract_agent/handler.py"
+        - "contract_agent/data/ingest.py"
+        # Load-bearing observability print before logging_utils init.
+        - "contract_agent/data/__init__.py"
+        # banned-token assembly module — nothing to print here, listed
+        # for symmetry with other rules that exclude this file.
+        - "contract_agent/_banned_tokens.py"
+    pattern: print(...)
+
+  # ----------------------------------------------------------
+  # Rule 6: eval / exec / compile ban in contract_agent/
+  #
+  # Defense-in-depth on top of SonarCloud's generic dynamic-code
+  # check. We forbid these entirely in product code regardless of
+  # input source.
+  # ----------------------------------------------------------
+  - id: governium-eval-exec-compile-ban
+    message: |
+      Dynamic code execution is forbidden in contract_agent/.
+      `eval()`, `exec()`, and `compile()` create prompt-injection
+      pivots and break the static-analysis posture. If you genuinely
+      need dynamic dispatch, build a switch on a closed enum (the
+      tool dispatcher pattern in contract_agent/tools/ is the model).
+      No exception — defense-in-depth over SonarCloud's generic
+      dynamic-code rule.
+    severity: ERROR
+    languages: [python]
+    paths:
+      include:
+        - "contract_agent/**/*.py"
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: exec(...)
+      - pattern: compile(...)

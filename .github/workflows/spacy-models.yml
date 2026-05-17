@@ -150,12 +150,14 @@ jobs:
       skipped: ${{ steps.precheck.outputs.skipped }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        # pinned: v4.2.2 (sha published 2024-11-25)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           fetch-depth: 1
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        # pinned: v5.6.0 (sha published 2025-04-22)
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
@@ -176,7 +178,8 @@ jobs:
           echo "s3_latest_uri=s3://${BUCKET}/${LATEST_KEY}"       >> "$GITHUB_OUTPUT"
 
       - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@v5
+        # pinned: v4.0.2 (sha published 2024-03-25)
+        uses: aws-actions/configure-aws-credentials@5579c002bb4778aa43395ef1df492868a9a1c83f
         with:
           role-to-assume: ${{ steps.resolve.outputs.role_arn }}
           aws-region: ${{ env.AWS_REGION }}

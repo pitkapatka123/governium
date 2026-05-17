@@ -31,3 +31,19 @@ repos:
         args: ['--maxkb=500']
       - id: check-merge-conflict
       - id: detect-private-key
+
+  # -----------------------------------------------------------
+  # ruff — Python formatter + linter (T142 Wave 1)
+  # NOT a CI gate (SonarCloud covers the Python rule surface in
+  # pr.yml). This is developer-ergonomics only: format + autofix
+  # at commit time. Rule selection is in pyproject.toml
+  # [tool.ruff.lint] section.
+  # Pinned to v0.6.9 — bump alongside the pyproject.toml ruff
+  # section in a single commit if updated.
+  # -----------------------------------------------------------
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.6.9
+    hooks:
+      - id: ruff
+        args: ["--fix", "--exit-non-zero-on-fix"]
+      - id: ruff-format
