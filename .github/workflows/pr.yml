@@ -289,9 +289,17 @@ jobs:
   # digest. Cross-checks the canonical Snyk pin
   # 9adf32b1121593767fc3c057af55b55db032dc04 (v1.0.0) shape.
   #
-  # Opt-out: set repo variable AI_LENS_SHA_PIN_AUDIT_ENABLED
-  # to 'false' to bypass. Default is enabled (treated as
-  # 'true' when the variable is unset).
+  # Opt-out: set repo variable SHA_PIN_AUDIT_ENABLED to
+  # 'false' to bypass. Default is enabled (treated as 'true'
+  # when the variable is unset).
+  #
+  # Pass-2 F10: variable name was renamed from
+  # AI_LENS_SHA_PIN_AUDIT_ENABLED → SHA_PIN_AUDIT_ENABLED
+  # for parity with the infra-repo SHA-pin audit naming +
+  # to remove the misleading "AI_LENS" prefix (this job
+  # has nothing to do with the AI lens). The legacy
+  # name is read as a fallback so the cutover does NOT
+  # require a same-instant GH repo-var rename.
   # -------------------------------------------------------
   sha-pin-audit:
     name: "🔒 SHA-pin audit — workflow refs"
@@ -306,12 +314,20 @@ jobs:
         id: kill
         run: |
           # Default-enabled: empty string is treated as 'true'.
-          # Operator opt-out: set vars.AI_LENS_SHA_PIN_AUDIT_ENABLED='false'.
-          ENABLED="${{ vars.AI_LENS_SHA_PIN_AUDIT_ENABLED }}"
+          # Operator opt-out: set vars.SHA_PIN_AUDIT_ENABLED='false'.
+          # F10 cutover: prefer SHA_PIN_AUDIT_ENABLED; fall back
+          # to the legacy AI_LENS_SHA_PIN_AUDIT_ENABLED if it is
+          # set and SHA_PIN_AUDIT_ENABLED is unset. Operator
+          # action: rename the GH repo variable at next visit;
+          # the fallback can then be dropped.
+          ENABLED="${{ vars.SHA_PIN_AUDIT_ENABLED }}"
+          if [ -z "${ENABLED}" ]; then
+            ENABLED="${{ vars.AI_LENS_SHA_PIN_AUDIT_ENABLED }}"
+          fi
           if [ -z "${ENABLED}" ]; then ENABLED="true"; fi
           echo "enabled=${ENABLED}" >> "$GITHUB_OUTPUT"
           if [ "${ENABLED}" = "false" ]; then
-            echo "::notice::SHA-pin audit disabled via vars.AI_LENS_SHA_PIN_AUDIT_ENABLED=false"
+            echo "::notice::SHA-pin audit disabled via vars.SHA_PIN_AUDIT_ENABLED=false"
           fi
 
       - name: Run SHA-pin audit
@@ -352,9 +368,15 @@ jobs:
 
       - name: Run Governium custom ruleset
         run: |
+          # Pass-2 F11: drop tests/ from the scan target. Every
+          # rule in governium.yaml has `paths.include: contract_agent/**`,
+          # so passing tests/ as a scan root is dead weight (semgrep
+          # walks the path-tree, then filters out everything that
+          # doesn't match the rule's include list). Scoping to
+          # contract_agent/ matches the rule scope explicitly.
           semgrep scan \
             --config=.github/semgrep-rules/governium.yaml \
             --error \
             --no-rewrite-rule-ids \
             --quiet \
-            contract_agent/ tests/
+            contract_agent/

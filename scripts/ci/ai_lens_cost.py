@@ -7,6 +7,14 @@ for the AI code-review workflow. Two subcommands:
     check  — exit 0 if today's spend < cap, 2 if cap is exceeded
     bump   — add a single call's cost to today's running total
 
+Fail-CLOSED behavior: a corrupt or unreadable cache file makes
+``check`` exit 2 (cap-exceeded equivalent) rather than reset to zero
+spend. A silent zero-reset would let an adversary truncate the cache
+to force-bypass the cap for the rest of the month; the cost of one
+missed PR review is far less than the cost of a runaway month. ``bump``
+shares the same _load helper and inherits the same fail-CLOSED
+behavior — a write attempted on a corrupt cache also exits 2.
+
 JSON cache schema (single file, gitignored):
 
     {
@@ -29,6 +37,10 @@ Cost model (claude-opus-4-7 list pricing — verify before bumping):
     output:          $75 / 1M tokens
     cache_read:      $1.50 / 1M tokens  (90% discount)
     cache_creation:  $18.75 / 1M tokens (25% premium)
+
+Price table as of 2026-05-17 — see Anthropic pricing page at
+https://www.anthropic.com/pricing#anthropic-api. Bump these constants
+ONLY together with the model bump in ai-lens.py (_DEFAULT_MODEL).
 
 The daily cap defaults to $1.00. Monthly ceiling is therefore <= $30.
 Real spend is much lower with prompt caching — typical PR call lands
@@ -54,15 +66,40 @@ _PRICE_CACHE_CREATION_PER_M = 18.75
 
 
 def _load(cache_path: Path) -> dict:
+    """Load + parse the cost-cache JSON file.
+
+    Returns the canonical empty-state dict ``{"month": "", "days": {}}``
+    when the file does not yet exist (first run of the month, or a
+    fresh CI worker without a restored cache). Treats existence-of-no-
+    file as a legitimate "no spend yet today" signal, distinct from
+    file-exists-but-corrupt.
+
+    Fail-CLOSED on corruption: if the file exists but cannot be parsed
+    (OSError on read, json.JSONDecodeError on parse, plus any structural
+    drift surfaced by the calling subcommand), the function does NOT
+    silently reset to zero spend — that would let an adversary or a
+    flaky filesystem force-bypass the cap for the rest of the month.
+    Instead it writes a diagnostic to stderr and exits 2 (cap-exceeded
+    equivalent). Cost of one missed PR review << cost of a runaway
+    month from silent bypass.
+    """
     if not cache_path.exists():
         return {"month": "", "days": {}}
     try:
-        return json.loads(cache_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        # A corrupt cache resets the day's spend tracking; this is
-        # acceptable because the cap is per-day and a corruption-induced
-        # reset can at most cost one extra call before the cap re-enforces.
-        return {"month": "", "days": {}}
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        sys.stderr.write(
+            f"::error::ai_lens_cost: cache file unreadable at {cache_path} ({exc}); "
+            "fail-CLOSED (exit 2). Inspect the file manually OR delete it to reset.\n"
+        )
+        sys.exit(2)
+    if not isinstance(data, dict) or "days" not in data:
+        sys.stderr.write(
+            f"::error::ai_lens_cost: cache file at {cache_path} has unexpected shape; "
+            "fail-CLOSED (exit 2). Inspect the file manually OR delete it to reset.\n"
+        )
+        sys.exit(2)
+    return data
 
 
 def _save(cache_path: Path, data: dict) -> None:

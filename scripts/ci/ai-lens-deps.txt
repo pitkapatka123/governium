@@ -1,0 +1,61 @@
+# ============================================================
+# Pass-2 S04 (T142 supply-chain hardening) — top-level package
+# hash-pin for the AI lens GitHub Actions job.
+#
+# Used by .github/workflows/claude-review.yml:
+#
+#   pip install --upgrade pip
+#   # Phase A: install top-level deps with hash verification but
+#   # NOT --require-hashes (which would force-pin the entire
+#   # transitive closure of ~80 packages). pip still verifies the
+#   # --hash entries it finds, just doesn't error on un-hashed
+#   # transitive deps.
+#   pip install --no-deps -r scripts/ci/ai-lens-deps.txt
+#   # Phase B: install transitive deps (no hash pin — Snyk SCA
+#   # runs separately in pr.yml for vulnerability gating).
+#   pip install "anthropic==0.39.0"
+#
+# Why this two-phase split:
+#   `pip install --require-hashes` requires EVERY transitive dep
+#   to be listed with a hash — that means pre-resolving anthropic's
+#   ~12 deps and semgrep's ~60 deps, freezing them all, and
+#   re-running the resolve dance on every version bump. Heavy
+#   maintenance burden for a CI job. The two-phase split gives us
+#   strong supply-chain protection on the TOP-level packages
+#   (which is where prompt-injection / SDK-tampering attacks would
+#   land) plus normal resolution for transitive deps (which Snyk
+#   SCA scans separately in pr.yml's existing job 2b).
+#
+# Hash source: PyPI JSON API
+#   https://pypi.org/pypi/anthropic/0.39.0/json
+#   https://pypi.org/pypi/semgrep/1.107.0/json
+# (`digests.sha256` field on each entry under `urls[]`). Cross-checked
+# locally via `python3 -m pip download --no-binary=:none:` +
+# sha256sum.
+#
+# Platform coverage notes:
+#   - anthropic ships a pure-Python `py3-none-any.whl` — one hash
+#     applies to every runner.
+#   - semgrep ships multi-arch wheels (manylinux + musllinux +
+#     macos). All currently-published wheel hashes are listed;
+#     pip picks the right one for the runner and rejects any
+#     wheel whose hash isn't listed.
+#   - The sdists (tar.gz) are also included so pip can fall back
+#     to source build if no wheel matches (rare but legal).
+#
+# Bump procedure (when bumping any version):
+#   1. curl https://pypi.org/pypi/<package>/<new-ver>/json | jq '.urls[]'
+#   2. Replace ALL wheel + sdist hashes for that package.
+#   3. Run pip download locally in a fresh venv to confirm.
+# ============================================================
+
+anthropic==0.39.0 \
+    --hash=sha256:ea17093ae0ce0e1768b0c46501d6086b5bcd74ff39d68cd2d6396374e9de7c09 \
+    --hash=sha256:94671cc80765f9ce693f76d63a97ee9bef4c2d6063c044e983d21a2e262f63ba
+
+semgrep==1.107.0 \
+    --hash=sha256:bc5e9efebc4dbfa61616e489dd6f14b30cfdde691766a3c2d9691b16eb77caf8 \
+    --hash=sha256:91106cb2269252f32af19e7aa49577a7945b48f5d0a08332576c3502cb16bf44 \
+    --hash=sha256:6e1979397715ace306b02be820930d23f43eab0ae6b7c353b6191046289eb674 \
+    --hash=sha256:8d1bfaa0d43b2792d7f866c3f4614278ddfbd6dd81fcb1ebaa872d51855e4c39 \
+    --hash=sha256:aedd05bdd41fa8fbcbc22c5cbf0fb0b57fcb769e33dbac82a09c7f569194e3c4

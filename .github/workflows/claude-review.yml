@@ -50,20 +50,59 @@ on:
 
 # Don't pile up reviews on rapid pushes — cancel in-flight if a new
 # push lands on the same PR.
+#
+# Pass-2 F1-C race protection: the per-PR concurrency group below
+# only serializes runs that target the SAME PR. Across DIFFERENT
+# PRs the cap-check + cap-bump steps could interleave (PR-A
+# reads cache → PR-B reads same cache → both bump → both write,
+# last-writer-wins → one bump silently lost). The repo-wide
+# concurrency group at job level (jobs.ai-lens.concurrency below)
+# closes that race by forcing every ai-lens job in the repo to
+# serialize through one mutex, regardless of which PR triggered
+# it. cancel-in-progress is FALSE at the job-level mutex so a
+# second PR's job queues behind the first instead of canceling
+# it — we want every PR's cost to land in the ledger.
 concurrency:
   group: claude-review-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
+# Pass-2 S08 — tighten workflow-level perms. The workflow needs:
+#   contents: read         — checkout
+#   pull-requests: write   — post the review comment
+# `id-token: write` is required ONLY for Phase 2 OIDC (AWS Secrets
+# Manager retrieval). It is now scoped to the per-job permissions
+# block below so the elevated token scope is narrower than
+# workflow-wide. Currently the workflow has a single `ai-lens` job
+# so the practical difference is small — but the principle of
+# least privilege holds AND a future second job (e.g., findings
+# uploader) would inherit the narrower default.
 permissions:
   contents: read
   pull-requests: write
-  id-token: write  # reserved for Phase 2 OIDC
 
 jobs:
   ai-lens:
     name: "🤖 AI lens — composite code review"
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # Per-job perms: lifts id-token: write to the job level only.
+    # Phase 1 (current default) does not exercise OIDC; Phase 2
+    # `vars.SECRETS_SOURCE=aws_sm` does. The token is always
+    # mintable here, but the workflow-level default no longer
+    # carries it.
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write  # Phase 2 OIDC for AWS Secrets Manager
+    # Pass-2 F1-C: repo-wide mutex on cost-accounting. Across
+    # different PRs in the same repo, this serializes cache
+    # restore → cost-cap check → API call → cost-bump → cache
+    # save so that two concurrent PRs cannot race the bump and
+    # silently drop one PR's cost from the daily ledger.
+    # cancel-in-progress is OFF (default) at this level so a
+    # second PR's job queues behind the first.
+    concurrency:
+      group: claude-review-cost-accounting-${{ github.repository }}
     steps:
       # pinned: v4.2.2 (sha published 2024-11-25)
       - name: Checkout
@@ -154,7 +193,18 @@ jobs:
       # ----------------------------------------------------------
       # Killswitch 4 — operator override. If ANY commit on the
       # PR head branch carries `override-ai-review: <reason>` in
-      # its body with reason >= 3 chars, skip.
+      # its body with a STRUCTURED reason, skip.
+      #
+      # Pass-2 F1-D format hardening: the override marker MUST
+      # be one of:
+      #   - override-ai-review: T###: <reason>      (task ref)
+      #   - override-ai-review: ITR-<reason>: <reason>  (iter)
+      #   - override-ai-review: <reason>            (free-form,
+      #       must START with alphanumeric, length >= 3 chars)
+      # The first non-whitespace character after the colon must
+      # be alphanumeric — defeats degenerate "override-ai-review:
+      # ..." or "override-ai-review:    ;" sneak-throughs that
+      # parsed as 3+ chars under the old pattern.
       # ----------------------------------------------------------
       - name: Killswitch — operator override marker
         if: |
@@ -167,14 +217,21 @@ jobs:
         run: |
           BASE="${{ github.event.pull_request.base.sha }}"
           HEAD="${{ github.event.pull_request.head.sha }}"
+          # First alphanumeric char + at least 2 more non-newline
+          # chars = >= 3-char reason starting with [A-Za-z0-9].
+          # The optional T<digits>: / ITR-<text>: prefixes are
+          # explicitly NOT required by the regex — they are
+          # convention, not enforcement. The regex enforces only
+          # that the reason starts with an alphanumeric and has
+          # length >= 3.
           OVERRIDE="$(
             git log "${BASE}..${HEAD}" --format=%B 2>/dev/null \
-              | grep -E '^override-ai-review:\s*.{3,}' \
+              | grep -E '^override-ai-review:[[:space:]]+[A-Za-z0-9].{2,}$' \
               | head -n 1 \
               || echo ""
           )"
           if [ -n "${OVERRIDE}" ]; then
-            REASON="$(echo "${OVERRIDE}" | sed -E 's/^override-ai-review:\s*//')"
+            REASON="$(echo "${OVERRIDE}" | sed -E 's/^override-ai-review:[[:space:]]+//')"
             echo "::notice::operator override-ai-review: ${REASON}"
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "reason=operator-override: ${REASON}" >> "$GITHUB_OUTPUT"
@@ -209,9 +266,18 @@ jobs:
       - name: Install ai-lens deps
         if: steps.gate.outputs.run == 'true'
         run: |
-          # anthropic SDK pinned at install time — bump together with the
-          # ai-lens.py default model constant.
+          # Pass-2 S04 — install top-level deps with hash-pin
+          # verification, then resolve transitive deps in a second
+          # phase. Two-phase install avoids the maintenance burden
+          # of pinning every transitive (anthropic + semgrep
+          # together pull ~80 packages); transitive vulnerabilities
+          # are caught separately by Snyk SCA in pr.yml job 2b.
+          # See scripts/ci/ai-lens-deps.txt header for the full
+          # rationale + bump procedure.
           pip install --upgrade pip
+          pip install --require-hashes --no-deps -r scripts/ci/ai-lens-deps.txt
+          # Phase B: resolve transitive deps (hash check disabled
+          # by design — see deps.txt header).
           pip install "anthropic==0.39.0"
 
       # ----------------------------------------------------------
@@ -289,18 +355,31 @@ jobs:
       # Phase 2 — Anthropic API key from AWS Secrets Manager via OIDC.
       # vars.SECRETS_SOURCE selects (default 'gh_secret').
       # ----------------------------------------------------------
+      # Pass-2 F1-E — pass the secret as an env-var, NOT
+      # template substitution. Template substitution would
+      # inline the literal secret value into the shell-script
+      # text before bash parses it, exposing the secret to:
+      #   - any shell-trace output (`set -x` enabled),
+      #   - process-list visibility on the runner,
+      #   - any error-handler that echoes ${BASH_COMMAND}.
+      # Env-var indirection keeps the secret out of the command
+      # line entirely; bash sees only the variable name, and
+      # the masking that GitHub Actions applies to secrets
+      # remains effective on stderr / stdout.
       - name: Read API key (Phase 1 — GitHub secret)
         if: |
           steps.gate.outputs.run == 'true' &&
           steps.cost_check.outputs.skip != 'true' &&
           vars.SECRETS_SOURCE != 'aws_sm'
+        env:
+          API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
-          if [ -z "${{ secrets.ANTHROPIC_API_KEY }}" ]; then
+          if [ -z "${API_KEY:-}" ]; then
             echo "::error::AI_LENS_ENABLED=true but ANTHROPIC_API_KEY is not set in repo secrets."
             echo "::error::Operator: Settings → Secrets and variables → Actions → New repository secret: ANTHROPIC_API_KEY"
             exit 1
           fi
-          echo "ANTHROPIC_API_KEY=${{ secrets.ANTHROPIC_API_KEY }}" >> "$GITHUB_ENV"
+          echo "ANTHROPIC_API_KEY=${API_KEY}" >> "$GITHUB_ENV"
 
       - name: Configure AWS credentials (Phase 2 — OIDC)
         if: |
