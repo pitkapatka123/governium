@@ -106,6 +106,9 @@ override.tf.json
 *_override.tf.json
 .terraform.lock.hcl
 
+# --- T142 Wave 2 AI lens cost-tracking cache (restored from Actions cache) ---
+scripts/ci/ai-lens-cost-cache.json
+
 # --- IDE ---
 .vscode/
 .idea/

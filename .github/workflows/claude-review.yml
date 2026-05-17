@@ -1,0 +1,356 @@
+# ============================================================
+# Governium — Claude Code Review (the AI lens) — T142 Wave 2
+#
+# Single-composite-lens AI code reviewer that fires on every PR
+# open / synchronize / reopen. Catches the class of issues the
+# automated tools miss:
+#
+#   - DEC compliance drift (49 binding DECs at v1.8)
+#   - Honesty-mandate drift (commit msg vs diff reality)
+#   - Doc-vs-reality lies (comments saying X, code doing Y)
+#   - Trust-boundary semantics (DEC-050 XML-wrapping)
+#   - Cross-territory drift
+#   - Test-behavior alignment (tests that don't assert behavior)
+#   - Reasoning about absence (missing audit emits, asymmetric
+#     handler shapes)
+#   - Layer-1 whitepaper drift
+#
+# Explicitly NOT covered by this lens (delegated to other gates):
+#   - Style / formatting           → Sonar + ruff pre-commit
+#   - Generic SQL/XSS/injection    → Sonar + semgrep-custom
+#   - CVE in deps                  → Snyk
+#   - License violations           → pip-licenses + license-checker
+#   - Secrets in commits           → Gitleaks
+#
+# Killswitches (any returns "skip"):
+#   1. vars.AI_LENS_ENABLED != 'true'             — repo-wide off
+#   2. PR diff is *.md / *.txt / *.rst only       — docs-only PR
+#   3. commit msg starts `scribe(` or `chore(state)` — scribe commit
+#   4. commit body contains `override-ai-review: ...` (>= 3 chars)
+#   5. daily cost cap exceeded                    — circuit-broken
+#
+# Cost discipline: $1/day cap → ~$30/month ceiling, real spend much
+# lower with prompt caching. Per-call estimate ~$0.05-0.40 with
+# cache hits; ~$0.45 cold start.
+#
+# Secret source:
+#   Phase 1 (today, AWS-blocked per T131):  GitHub secret
+#     ANTHROPIC_API_KEY (operator adds via Settings → Secrets and
+#     variables → Actions before flipping AI_LENS_ENABLED=true).
+#   Phase 2 (post-T131):  AWS Secrets Manager + OIDC, mirroring
+#     the Snyk/Sonar pattern. Flip via vars.SECRETS_SOURCE=aws_sm.
+# ============================================================
+
+name: 🤖 Claude Code Review
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+# Don't pile up reviews on rapid pushes — cancel in-flight if a new
+# push lands on the same PR.
+concurrency:
+  group: claude-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write  # reserved for Phase 2 OIDC
+
+jobs:
+  ai-lens:
+    name: "🤖 AI lens — composite code review"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # pinned: v4.2.2 (sha published 2024-11-25)
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0  # need merge-base for diff
+
+      # ----------------------------------------------------------
+      # Killswitch 1 — operator can turn the whole lens off at any
+      # time by setting the repo variable AI_LENS_ENABLED to
+      # anything other than 'true'. Default is treated as 'false'
+      # (opt-in at first deploy).
+      # ----------------------------------------------------------
+      - name: Killswitch — AI_LENS_ENABLED gate
+        id: kill_enabled
+        run: |
+          ENABLED="${{ vars.AI_LENS_ENABLED }}"
+          if [ "${ENABLED}" != "true" ]; then
+            echo "::notice::AI_LENS_ENABLED=${ENABLED:-unset} — AI lens is OFF for this repo. Set vars.AI_LENS_ENABLED=true to enable."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "reason=killswitch-disabled" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ----------------------------------------------------------
+      # Killswitch 2 — docs-only PR. If the diff touches only
+      # .md / .txt / .rst, skip the review. The whitepaper / state
+      # files / readme / docs/ all get hand-reviewed by the
+      # operator anyway.
+      # ----------------------------------------------------------
+      - name: Killswitch — docs-only PR check
+        if: steps.kill_enabled.outputs.skip != 'true'
+        id: kill_docs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # gh pr diff --name-only lists only the changed paths.
+          FILES="$(
+            gh pr diff "${{ github.event.pull_request.number }}" --name-only 2>/dev/null \
+              || echo ""
+          )"
+          if [ -z "${FILES}" ]; then
+            echo "::warning::could not enumerate PR files; proceeding (will be caught downstream)"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Are ALL changed files in {*.md, *.txt, *.rst}? If yes, skip.
+          NON_DOC="$(
+            echo "${FILES}" \
+              | grep -vE '\.(md|txt|rst)$' \
+              | head -n 1
+          )"
+          if [ -z "${NON_DOC}" ]; then
+            echo "::notice::PR touches only docs files — AI lens skipped"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "reason=docs-only" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ----------------------------------------------------------
+      # Killswitch 3 — scribe / chore(state) commit skip.
+      # Layer 2 state writes don't get an AI review; the scribe
+      # is the authoritative writer.
+      # ----------------------------------------------------------
+      - name: Killswitch — scribe commit detector
+        if: steps.kill_enabled.outputs.skip != 'true' && steps.kill_docs.outputs.skip != 'true'
+        id: kill_scribe
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TITLE="$(
+            gh pr view "${{ github.event.pull_request.number }}" --json title --jq '.title' 2>/dev/null \
+              || echo ""
+          )"
+          case "${TITLE}" in
+            scribe\(*) SKIP="true" REASON="scribe-title" ;;
+            chore\(state\)*) SKIP="true" REASON="state-chore" ;;
+            *) SKIP="false" REASON="" ;;
+          esac
+          if [ "${SKIP}" = "true" ]; then
+            echo "::notice::PR title matches scribe/state pattern — AI lens skipped (${REASON})"
+          fi
+          echo "skip=${SKIP}" >> "$GITHUB_OUTPUT"
+          echo "reason=${REASON}" >> "$GITHUB_OUTPUT"
+
+      # ----------------------------------------------------------
+      # Killswitch 4 — operator override. If ANY commit on the
+      # PR head branch carries `override-ai-review: <reason>` in
+      # its body with reason >= 3 chars, skip.
+      # ----------------------------------------------------------
+      - name: Killswitch — operator override marker
+        if: |
+          steps.kill_enabled.outputs.skip != 'true' &&
+          steps.kill_docs.outputs.skip != 'true' &&
+          steps.kill_scribe.outputs.skip != 'true'
+        id: kill_override
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          OVERRIDE="$(
+            git log "${BASE}..${HEAD}" --format=%B 2>/dev/null \
+              | grep -E '^override-ai-review:\s*.{3,}' \
+              | head -n 1 \
+              || echo ""
+          )"
+          if [ -n "${OVERRIDE}" ]; then
+            REASON="$(echo "${OVERRIDE}" | sed -E 's/^override-ai-review:\s*//')"
+            echo "::notice::operator override-ai-review: ${REASON}"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "reason=operator-override: ${REASON}" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ----------------------------------------------------------
+      # Aggregated skip — bail early before doing any cost-bearing work.
+      # ----------------------------------------------------------
+      - name: Decide whether to run
+        id: gate
+        run: |
+          if [ "${{ steps.kill_enabled.outputs.skip }}" = "true" ] \
+             || [ "${{ steps.kill_docs.outputs.skip }}" = "true" ] \
+             || [ "${{ steps.kill_scribe.outputs.skip }}" = "true" ] \
+             || [ "${{ steps.kill_override.outputs.skip }}" = "true" ] ; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "AI lens skipped — see prior step notices for reason"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # pinned: v5.6.0 (sha published 2025-04-22)
+      - name: Set up Python
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install ai-lens deps
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          # anthropic SDK pinned at install time — bump together with the
+          # ai-lens.py default model constant.
+          pip install --upgrade pip
+          pip install "anthropic==0.39.0"
+
+      # ----------------------------------------------------------
+      # Daily cost cap — restore + check.
+      # We use a date-stamped cache key so each day starts fresh.
+      # If today's spend > $1.00, bail without making an API call.
+      # ----------------------------------------------------------
+      - name: Compute today's cache key
+        if: steps.gate.outputs.run == 'true'
+        id: cost_key
+        run: |
+          DAY="$(date -u +%Y-%m-%d)"
+          MONTH="$(date -u +%Y-%m)"
+          echo "day=${DAY}" >> "$GITHUB_OUTPUT"
+          echo "month=${MONTH}" >> "$GITHUB_OUTPUT"
+          # Cache key includes month so storage rolls naturally; the
+          # script keys its own data by day-of-month internally.
+          echo "key=ai-lens-cost-${MONTH}" >> "$GITHUB_OUTPUT"
+
+      # pinned: v4.2.3 (sha published 2025-03-19) — actions/cache is
+      # a transitive trust for cost telemetry only; cache poisoning would
+      # at worst cause a spurious skip, never a finding-bypass.
+      - name: Restore cost cache
+        if: steps.gate.outputs.run == 'true'
+        id: cache_restore
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: scripts/ci/ai-lens-cost-cache.json
+          key: ${{ steps.cost_key.outputs.key }}
+          restore-keys: |
+            ai-lens-cost-
+
+      # ----------------------------------------------------------
+      # Killswitch 5 — daily cost cap.
+      # The helper reads the cache, returns 0 if there's budget,
+      # 2 if the cap is exceeded.
+      # ----------------------------------------------------------
+      - name: Daily cost cap check
+        if: steps.gate.outputs.run == 'true'
+        id: cost_check
+        run: |
+          set +e
+          python3 scripts/ci/ai_lens_cost.py check \
+            --cache scripts/ci/ai-lens-cost-cache.json \
+            --day "${{ steps.cost_key.outputs.day }}" \
+            --daily-cap-usd 1.00
+          RC=$?
+          set -e
+          if [ "${RC}" -eq 2 ]; then
+            echo "::warning::AI lens daily cost cap exceeded for ${{ steps.cost_key.outputs.day }} — skipping review"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ----------------------------------------------------------
+      # Phase 1 — Anthropic API key from GitHub secret (default).
+      # Phase 2 — Anthropic API key from AWS Secrets Manager via OIDC.
+      # vars.SECRETS_SOURCE selects (default 'gh_secret').
+      # ----------------------------------------------------------
+      - name: Read API key (Phase 1 — GitHub secret)
+        if: |
+          steps.gate.outputs.run == 'true' &&
+          steps.cost_check.outputs.skip != 'true' &&
+          vars.SECRETS_SOURCE != 'aws_sm'
+        run: |
+          if [ -z "${{ secrets.ANTHROPIC_API_KEY }}" ]; then
+            echo "::error::AI_LENS_ENABLED=true but ANTHROPIC_API_KEY is not set in repo secrets."
+            echo "::error::Operator: Settings → Secrets and variables → Actions → New repository secret: ANTHROPIC_API_KEY"
+            exit 1
+          fi
+          echo "ANTHROPIC_API_KEY=${{ secrets.ANTHROPIC_API_KEY }}" >> "$GITHUB_ENV"
+
+      - name: Configure AWS credentials (Phase 2 — OIDC)
+        if: |
+          steps.gate.outputs.run == 'true' &&
+          steps.cost_check.outputs.skip != 'true' &&
+          vars.SECRETS_SOURCE == 'aws_sm'
+        # pinned: v4.0.2 (sha published 2024-03-25)
+        uses: aws-actions/configure-aws-credentials@5579c002bb4778aa43395ef1df492868a9a1c83f
+        with:
+          role-to-assume: ${{ vars.OIDC_ROLE_ARN_CI_SCANNERS }}
+          aws-region: eu-central-1
+
+      - name: Load Anthropic API key from Secrets Manager (Phase 2)
+        if: |
+          steps.gate.outputs.run == 'true' &&
+          steps.cost_check.outputs.skip != 'true' &&
+          vars.SECRETS_SOURCE == 'aws_sm'
+        # pinned: v2.0.10 (sha published 2025-04-25)
+        uses: aws-actions/aws-secretsmanager-get-secrets@a9a7eb4e2f2871d30dc5b892576fde60a2ecc802
+        with:
+          secret-ids: |
+            governium/ci/anthropic-api-key
+          name-transformation: uppercase
+          parse-json-secrets: true
+
+      - name: Export Anthropic token (Phase 2)
+        if: |
+          steps.gate.outputs.run == 'true' &&
+          steps.cost_check.outputs.skip != 'true' &&
+          vars.SECRETS_SOURCE == 'aws_sm'
+        run: |
+          # Secret JSON shape:  { "ANTHROPIC_API_KEY": "sk-ant-..." }
+          # After SM action transformations the var name is:
+          #   GOVERNIUM_CI_ANTHROPIC_API_KEY_ANTHROPIC_API_KEY
+          echo "ANTHROPIC_API_KEY=${GOVERNIUM_CI_ANTHROPIC_API_KEY_ANTHROPIC_API_KEY}" >> "$GITHUB_ENV"
+
+      # ----------------------------------------------------------
+      # Run the lens. Writes ai-lens-findings.json artifact +
+      # posts a PR comment with all findings. Updates the cost
+      # cache with this run's actual token spend.
+      # ----------------------------------------------------------
+      - name: Run AI lens
+        if: |
+          steps.gate.outputs.run == 'true' &&
+          steps.cost_check.outputs.skip != 'true'
+        env:
+          ANTHROPIC_API_KEY: ${{ env.ANTHROPIC_API_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          python3 scripts/ci/ai-lens.py \
+            --pr-number "${PR_NUMBER}" \
+            --output-json ai-lens-findings.json \
+            --cost-cache scripts/ci/ai-lens-cost-cache.json \
+            --cost-day "${{ steps.cost_key.outputs.day }}" \
+            --pr-comment
+
+      - name: Upload findings artifact
+        if: |
+          always() &&
+          steps.gate.outputs.run == 'true' &&
+          steps.cost_check.outputs.skip != 'true'
+        # pinned: v4.6.2 (sha published 2025-03-19)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ai-lens-findings-${{ github.event.pull_request.number }}
+          path: ai-lens-findings.json
+          if-no-files-found: warn
+          retention-days: 30
