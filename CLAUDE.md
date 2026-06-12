@@ -24,10 +24,11 @@ issues → `@claude` dispatch. Agents work on branches and open PRs to `dev`;
 - **DEC-026** — `auth.py` stays standalone: no imports from handler
   modules; `_SAFE_TENANT_RE` semantics are load-bearing and cross-referenced
   by `handler.py`.
-- **DEC-031** — the brand-reference regression wall
-  (`tests/test_no_fidic_regression.py`) is NEVER weakened — it scans the
-  whole repo for banned legacy-brand terms, prose and docs included. Same
-  for removals from `tests/test_adversarial.py`.
+- **DEC-031** — the brand-reference regression wall (the
+  `test_no_*_regression.py` suite under `tests/`) is NEVER weakened — it
+  scans the whole repo for banned legacy-brand terms, prose and docs
+  included (even naming its own file outside the allowlist fails it).
+  Same for removals from `tests/test_adversarial.py`.
 - **DEC-041/044** — SSRF URL allowlist + DNS/egress allowlist defenses.
 - **DEC-043** — 3-level killswitch hierarchy (master/provider/tool).
 - **DEC-050** — untrusted text (documents, issue bodies, search results)
