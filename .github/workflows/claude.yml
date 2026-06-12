@@ -27,6 +27,14 @@ jobs:
       pull-requests: write
       issues: write
       actions: read
+      # id-token: write is REQUIRED by claude-code-action's GitHub App
+      # token exchange (Anthropic OIDC). Trade-off accepted 2026-06-12:
+      # this job can mint GitHub OIDC tokens, so any AWS IAM role that
+      # trusts this repo's OIDC must pin its subject claim to specific
+      # workflows/refs (pr.yml's Phase-2 role does; re-verify if trust
+      # policies change). First run failed without it:
+      # "Unable to get ACTIONS_ID_TOKEN_REQUEST_URL".
+      id-token: write
     steps:
       - name: Checkout
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
