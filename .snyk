@@ -4,91 +4,136 @@
 # Compliance: #73 (SCA — accepted risk documentation)
 #
 # This file documents accepted CVE risks with justification.
-# Expiry dates force periodic re-review.
+# Expiry dates force periodic re-review (30-day standard).
+#
+# 2026-06-12 renewal (GOV-34): previous entries expired
+# 2026-05-13 → CI red since 2026-05-17. All 10 ignored findings
+# below are UNFIXABLE BY UPGRADE as of 2026-06-12 (no patched
+# release exists; transformers batch rejected by maintainer).
+# The one fixable finding (PyJWT SNYK-PYTHON-PYJWT-17053408) was
+# FIXED by upgrading to 2.13.0 — not ignored. Per-finding
+# exploitability analysis with file:line evidence:
+# archives/linear-refactor-research + GOV-34 in Linear.
+# Next review forced 2026-07-12 (pre-beta-ready security pass).
 # ============================================================
 version: v1.5.0
 ignore:
+  SNYK-PYTHON-CHROMADB-16758047:
+    - '*':
+        reason: >-
+          Critical (CVE-2026-45829, "ChromaToast") pre-auth RCE — lives
+          EXCLUSIVELY in ChromaDB's Python FastAPI HTTP server
+          (create_collection deserializes embedding-function config
+          before auth). No fixed release exists (affected through
+          >=1.5.9). Governium runs ChromaDB embedded-only via
+          chromadb.PersistentClient on EFS (handler.py, data/ingest.py,
+          data/contract.py); chromadb.HttpClient / server.fastapi /
+          'chroma run' are never imported or started (repo-wide grep
+          verified 2026-06-12); trust_remote_code never set; embedding
+          function always supplied in-code; HF_HUB_OFFLINE=1 +
+          TRANSFORMERS_OFFLINE=1 at runtime; egress allowlisted
+          (DEC-044). Every exploit precondition is absent. Re-evaluate
+          immediately if any change introduces HttpClient/server mode
+          (treat as security carve-out). DEC-002 note: any future
+          version bump is a re-ingestion-risk event — validate against
+          synthetic tenants before touching EFS.
+        expires: 2026-07-12T00:00:00.000Z
+  SNYK-PYTHON-TORCH-15746467:
+    - '*':
+        reason: >-
+          High, Deserialization of Untrusted Data in torch.load/.pt2
+          handling. No fixed release exists (Snyk affected [0,)).
+          torch is transitive via sentence-transformers==5.3.0; the
+          only deserialization is the build-time-baked, revision-pinned
+          embedding model inside the Docker image (bake self-test
+          asserts offline 384-dim load). Attacker-controlled inputs
+          (tenant docs, JWTs, queries) reach torch only as plain text
+          to model.encode() — never as a serialized artifact. Any
+          future code introducing torch.load / runtime model fetching
+          invalidates this acceptance (security carve-out). Take a
+          patched torch opportunistically when upstream ships one
+          (+ embedding-drift spot-check).
+        expires: 2026-07-12T00:00:00.000Z
   SNYK-PYTHON-TRANSFORMERS-14560695:
     - '*':
         reason: >-
-          0-day (CVE-2025-14926), no fix available — rejected by Hugging Face.
-          Vulnerable code path (SEW convert_config) is never called.
-          Models loaded only from trusted Hugging Face Hub source
-          (paraphrase-multilingual-MiniLM-L12-v2). Supply-chain risk
-          (compromised Hub) mitigated by pinning model hash in production
-          model loading (Backend workstream). Not a CI/CD concern.
-        expires: 2026-05-13T00:00:00.000Z
+          0-day (CVE-2025-14926), rejected by Hugging Face as
+          out-of-scope, no fix exists (affected [0,)) — upgrade cannot
+          clear it. Vulnerable path (SEW convert_config developer CLI)
+          is never called. Models are build-time-baked from a pinned
+          revision; HF_HUB_OFFLINE=1/TRANSFORMERS_OFFLINE=1 at runtime;
+          trust_remote_code never set; no attacker-supplied model or
+          checkpoint file can reach transformers. Introducing
+          trust_remote_code, runtime model downloads, or checkpoint
+          conversion tooling invalidates this acceptance.
+        expires: 2026-07-12T00:00:00.000Z
   SNYK-PYTHON-TRANSFORMERS-14563374:
     - '*':
         reason: >-
-          0-day (CVE-2025-14930), no fix available — rejected by Hugging Face.
-          Vulnerable code path (GLM4 weight parsing) is never called.
-          Models loaded only from trusted Hugging Face Hub source
-          (paraphrase-multilingual-MiniLM-L12-v2). Supply-chain risk
-          (compromised Hub) mitigated by pinning model hash in production
-          model loading (Backend workstream). Not a CI/CD concern.
-        expires: 2026-05-13T00:00:00.000Z
+          0-day (CVE-2025-14930), rejected by Hugging Face, no fix
+          exists (affected [0,)). Vulnerable path (GLM4 weight parsing)
+          never called — same architectural containment as
+          SNYK-PYTHON-TRANSFORMERS-14560695: baked pinned model,
+          offline flags, no trust_remote_code, no attacker-supplied
+          model/checkpoint files reachable.
+        expires: 2026-07-12T00:00:00.000Z
   SNYK-PYTHON-TRANSFORMERS-14564275:
     - '*':
         reason: >-
-          0-day (CVE-2025-14929), no fix available — rejected by Hugging Face.
-          Vulnerable code path (X-CLIP checkpoint conversion) is never called.
-          Models loaded only from trusted Hugging Face Hub source
-          (paraphrase-multilingual-MiniLM-L12-v2). Supply-chain risk
-          (compromised Hub) mitigated by pinning model hash in production
-          model loading (Backend workstream). Not a CI/CD concern.
-        expires: 2026-05-13T00:00:00.000Z
+          0-day (CVE-2025-14929), rejected by Hugging Face, no fix
+          exists (affected [0,)). Vulnerable path (X-CLIP checkpoint
+          conversion) never called — same architectural containment as
+          SNYK-PYTHON-TRANSFORMERS-14560695.
+        expires: 2026-07-12T00:00:00.000Z
   SNYK-PYTHON-TRANSFORMERS-14564363:
     - '*':
         reason: >-
-          0-day (CVE-2025-14924), no fix available — rejected by Hugging Face.
-          Vulnerable code path (megatron_gpt2 process) is never called.
-          Models loaded only from trusted Hugging Face Hub source
-          (paraphrase-multilingual-MiniLM-L12-v2). Supply-chain risk
-          (compromised Hub) mitigated by pinning model hash in production
-          model loading (Backend workstream). Not a CI/CD concern.
-        expires: 2026-05-13T00:00:00.000Z
+          0-day (CVE-2025-14924), rejected by Hugging Face, no fix
+          exists (affected [0,)). Vulnerable path (megatron_gpt2
+          conversion CLI) never called — same architectural containment
+          as SNYK-PYTHON-TRANSFORMERS-14560695.
+        expires: 2026-07-12T00:00:00.000Z
   SNYK-PYTHON-TRANSFORMERS-14564364:
     - '*':
         reason: >-
-          0-day (CVE-2025-14928), no fix available — rejected by Hugging Face.
-          Vulnerable code path (HuBERT convert_config) is never called.
-          Models loaded only from trusted Hugging Face Hub source
-          (paraphrase-multilingual-MiniLM-L12-v2). Supply-chain risk
-          (compromised Hub) mitigated by pinning model hash in production
-          model loading (Backend workstream). Not a CI/CD concern.
-        expires: 2026-05-13T00:00:00.000Z
+          0-day (CVE-2025-14928), rejected by Hugging Face, no fix
+          exists (affected [0,)). Vulnerable path (HuBERT
+          convert_config) never called — same architectural containment
+          as SNYK-PYTHON-TRANSFORMERS-14560695.
+        expires: 2026-07-12T00:00:00.000Z
   SNYK-PYTHON-TRANSFORMERS-14564365:
     - '*':
         reason: >-
-          0-day (CVE-2025-14921), no fix available — rejected by Hugging Face.
-          Vulnerable code path (Transformer-XL model file parsing) is never
-          called. Models loaded only from trusted Hugging Face Hub source
-          (paraphrase-multilingual-MiniLM-L12-v2). Supply-chain risk
-          (compromised Hub) mitigated by pinning model hash in production
-          model loading (Backend workstream). Not a CI/CD concern.
-        expires: 2026-05-13T00:00:00.000Z
+          0-day (CVE-2025-14921), rejected by Hugging Face, no fix
+          exists (affected [0,)). Vulnerable path (Transformer-XL model
+          file parsing) never called — same architectural containment
+          as SNYK-PYTHON-TRANSFORMERS-14560695.
+        expires: 2026-07-12T00:00:00.000Z
   SNYK-PYTHON-TRANSFORMERS-14564366:
     - '*':
         reason: >-
-          0-day (CVE-2025-14927), no fix available — rejected by Hugging Face.
-          Vulnerable code path (SEW-D convert_config) is never called.
-          Models loaded only from trusted Hugging Face Hub source
-          (paraphrase-multilingual-MiniLM-L12-v2). Supply-chain risk
-          (compromised Hub) mitigated by pinning model hash in production
-          model loading (Backend workstream). Not a CI/CD concern.
-        expires: 2026-05-13T00:00:00.000Z
+          0-day (CVE-2025-14927), rejected by Hugging Face, no fix
+          exists (affected [0,)). Vulnerable path (SEW-D convert_config)
+          never called — same architectural containment as
+          SNYK-PYTHON-TRANSFORMERS-14560695.
+        expires: 2026-07-12T00:00:00.000Z
   SNYK-PYTHON-PYMUPDF-15923526:
     - '*':
         reason: >-
-          Integer Overflow or Wraparound in pymupdf@1.27.2.2 (High).
-          No upgrade or patch available from upstream. PyMuPDF is used
-          in the ingestion pipeline (upload_validator.py) for PDF
-          parsing. The vulnerable code path requires a maliciously
-          crafted PDF with specific integer overflow triggers. Risk
-          mitigated by: (a) upload_validator.py enforces file size cap
-          + magic-bytes validation before PyMuPDF parses, (b) ingestion
-          Lambda runs in isolated VPC with no outbound except allowed
-          hosts, (c) reserved_concurrency=1 limits blast radius.
-          Re-review when pymupdf 1.27.3+ or patch is released.
-        expires: 2026-05-13T00:00:00.000Z
+          High (CVSS 8.5) integer overflow in MuPDF's image decoder
+          (pdf_load_image_imp). UNPATCHED in every released PyMuPDF as
+          of 2026-06-12 (fix exists only in MuPDF master PR #87 /
+          CERT VU#951662) — upgrade cannot clear it. Tenant PDFs are
+          attacker-controlled and DO reach fitz.open()+get_text(), but
+          Governium extracts the TEXT layer only — zero
+          get_pixmap/extract_image/render calls repo-wide (verified
+          2026-06-12), and image decode is the single trigger path.
+          Additional containment: upload_validator size cap +
+          magic-bytes check before parse; per-invocation Lambda
+          isolation. NOTE: ingestion reserved_concurrency=1 is
+          currently DISABLED pending AWS quota (GOV-14/T114) — not
+          cited as a control. HARD GATE: any future vision/OCR
+          pipeline that decodes images MUST remediate this CVE first
+          (blocking precondition in that design review). Upgrade the
+          moment a fixed wheel ships.
+        expires: 2026-07-12T00:00:00.000Z
