@@ -233,21 +233,63 @@ class TestInvalidSignature:
 
 
 class TestTenantValidation:
-    def test_missing_tenant_id_returns_unauthorized(self, mock_jwks):
-        """Token without custom:tenant_id claim is rejected."""
+    def test_missing_tenant_id_returns_deny_policy(self, mock_jwks):
+        """Token without custom:tenant_id claim returns an explicit Deny policy (→ 403)."""
         from contract_agent.auth import handler
 
         token = _make_token({"custom:tenant_id": ""})
         result = handler(_make_event(token=token), None)
-        assert result == "Unauthorized"
+        assert isinstance(result, dict), "Expected a policy dict, not a string"
+        assert result["policyDocument"]["Statement"][0]["Effect"] == "Deny"
 
-    def test_invalid_tenant_id_format_returns_unauthorized(self, mock_jwks):
-        """Tenant ID with path traversal characters is rejected."""
+    def test_invalid_tenant_id_format_returns_deny_policy(self, mock_jwks):
+        """Tenant ID with path traversal characters returns an explicit Deny policy (→ 403)."""
         from contract_agent.auth import handler
 
         token = _make_token({"custom:tenant_id": "../traversal"})
         result = handler(_make_event(token=token), None)
-        assert result == "Unauthorized"
+        assert isinstance(result, dict), "Expected a policy dict, not a string"
+        assert result["policyDocument"]["Statement"][0]["Effect"] == "Deny"
+
+    def test_missing_claim_key_returns_deny_policy(self, mock_jwks):
+        """Token lacking the custom:tenant_id key entirely returns Deny (→ 403)."""
+        from contract_agent.auth import handler
+        import jwt as pyjwt
+
+        claims = {
+            "sub": "user-uuid-123",
+            "iss": _TEST_ISSUER,
+            "aud": _TEST_CLIENT_ID,
+            "exp": int(time.time()) + 3600,
+            "iat": int(time.time()),
+            "token_use": "id",
+            "cognito:groups": ["engineer"],
+            # No "custom:tenant_id" key at all
+        }
+        token = pyjwt.encode(claims, _TEST_PRIVATE_KEY, algorithm="RS256",
+                             headers={"kid": _TEST_KID})
+        result = handler(_make_event(token=token), None)
+        assert isinstance(result, dict), "Expected a policy dict, not a string"
+        assert result["policyDocument"]["Statement"][0]["Effect"] == "Deny"
+
+    def test_invalid_tenant_id_not_an_exception(self, mock_jwks):
+        """Invalid tenant_id must not raise — it must return a Deny policy dict."""
+        from contract_agent.auth import handler
+
+        token = _make_token({"custom:tenant_id": "bad tenant!"})
+        result = handler(_make_event(token=token), None)
+        assert isinstance(result, dict), "handler must return dict, not raise or return string"
+        assert result["policyDocument"]["Statement"][0]["Effect"] == "Deny"
+
+    def test_valid_tenant_id_returns_allow_policy(self, mock_jwks):
+        """Valid tenant_id still produces an Allow policy (unchanged behavior)."""
+        from contract_agent.auth import handler
+
+        token = _make_token({"custom:tenant_id": "acme_corp-01"})
+        result = handler(_make_event(token=token), None)
+        assert isinstance(result, dict)
+        assert result["policyDocument"]["Statement"][0]["Effect"] == "Allow"
+        assert result["context"]["tenant_id"] == "acme_corp-01"
 
 
 class TestRolePriority:
