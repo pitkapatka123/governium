@@ -178,7 +178,11 @@ def handler(event, context):
         tenant_id = claims.get("custom:tenant_id", "")
         if not tenant_id or not _SAFE_TENANT_RE.match(tenant_id):
             logger.warning("Missing or invalid tenant_id in JWT: %r", tenant_id[:64] if tenant_id else "")
-            raise ValueError("Invalid tenant_id")
+            return _build_policy(
+                principal_id=claims.get("sub", "unknown"),
+                effect="Deny",
+                resource_arn=method_arn,
+            )
 
         # ---- Extract role ----
         groups = claims.get("cognito:groups", [])
