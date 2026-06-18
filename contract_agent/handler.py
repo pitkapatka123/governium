@@ -10,7 +10,7 @@ import boto3
 from contract_agent.config import (
     RUNTIME, DYNAMODB_TABLE, S3_BUCKET, S3_BUCKET_OWNER, PII_TABLE,
     CHROMADB_PATH, AWS_REGION, S3_CLIENT_CONFIG, today_iso,
-    AUDIT_HMAC_KEY_VERSION,
+    AUDIT_HMAC_KEY_VERSION, LOG_LEVEL,
 )
 # NOTE: This import creates a dependency chain: handler → upload_validator → ingest.
 # If ingest.py fails to import (e.g., missing chromadb/sentence-transformers),
@@ -32,6 +32,11 @@ from contract_agent.prompts.system_prompt import PROMPT_VERSION
 from contract_agent.logging_utils import hash_filename
 
 logger = logging.getLogger(__name__)
+
+# Apply LOG_LEVEL at module import time so all loggers in the process
+# honour the configured level. Lambda's Python runtime installs a WARNING
+# handler before our code runs; force=True re-configures it.
+logging.basicConfig(level=LOG_LEVEL, force=True)
 
 # ---- Input validation ----
 # session_id and book_type come from request body (untrusted).

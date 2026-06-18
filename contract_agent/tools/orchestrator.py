@@ -143,8 +143,8 @@ def determine_procedure(event_description: str, event_date: str, data_source,
     # Step 0: Search contracts for relevant context BEFORE classifying
     contract_context = _search_contract_context(event_description, data_source)
 
-    logger.info("Classifying event: %.100s | date: %s | search_results: %d excerpts",
-                event_description, event_date, len(contract_context.split("\n\n")) if contract_context else 0)
+    logger.info("Classifying event: description_len=%d | date: %s | search_results: %d excerpts",
+                len(event_description), event_date, len(contract_context.split("\n\n")) if contract_context else 0)
 
     # Step 1: Build classifier input and classify
     classifier_input = event_description
@@ -172,7 +172,7 @@ RELEVANT CONTRACT EXCERPTS:
             ),
         }, ensure_ascii=False)
 
-    logger.info("Classification result: event_types=%s, reasoning=%.100s", event_types, reasoning)
+    logger.info("Classification result: event_types=%s, reasoning_len=%d", event_types, len(reasoning))
 
     if not event_types:
         return json.dumps({
