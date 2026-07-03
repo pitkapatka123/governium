@@ -15,6 +15,7 @@
 # exploitability analysis with file:line evidence:
 # archives/linear-refactor-research + GOV-34 in Linear.
 # Next review forced 2026-07-12 (pre-beta-ready security pass).
+# 2026-07-04 additions (GOV-78): 4 new chromadb advisories added (17337041/17337044/17337045/17337048).
 # ============================================================
 version: v1.5.0
 ignore:
@@ -38,6 +39,67 @@ ignore:
           version bump is a re-ingestion-risk event — validate against
           synthetic tenants before touching EFS.
         expires: 2026-07-12T00:00:00.000Z
+  SNYK-PYTHON-CHROMADB-17337041:
+    - '*':
+        reason: >-
+          Critical, Arbitrary Code Injection — same class as
+          SNYK-PYTHON-CHROMADB-16758047 (ChromaToast); vulnerable path
+          lives in ChromaDB's FastAPI HTTP server deserialization layer
+          (server-side request handling before or during auth). Requires
+          a running chromadb HTTP server accepting network requests.
+          Governium runs ChromaDB embedded-only via
+          chromadb.PersistentClient on EFS (handler.py, data/ingest.py,
+          data/contract.py); chromadb.HttpClient / server.fastapi /
+          'chroma run' are never imported or started (repo-wide grep
+          verified 2026-07-03); HF_HUB_OFFLINE=1; egress allowlisted
+          (DEC-044). Every exploit precondition is absent. Re-evaluate
+          immediately if any change introduces HttpClient/server mode.
+        expires: 2026-08-03T00:00:00.000Z
+  SNYK-PYTHON-CHROMADB-17337044:
+    - '*':
+        reason: >-
+          High, Authorization Bypass Through User-Controlled Key — lives
+          in ChromaDB's HTTP server authentication layer (server-side
+          authz; bypass requires a running chromadb HTTP server with auth
+          enabled and a client presenting a user-controlled key).
+          chromadb.PersistentClient (embedded mode) has no authentication
+          or authorization layer; the exploit precondition (HTTP server +
+          auth) is entirely absent. Governium uses PersistentClient on
+          EFS exclusively; HttpClient / server.fastapi / 'chroma run'
+          never imported (repo-wide grep verified 2026-07-03); egress
+          allowlisted (DEC-044). Re-evaluate immediately if any change
+          introduces HttpClient/server mode.
+        expires: 2026-08-03T00:00:00.000Z
+  SNYK-PYTHON-CHROMADB-17337045:
+    - '*':
+        reason: >-
+          High, Incorrect Authorization — lives in ChromaDB's HTTP server
+          authorization layer (flawed authz logic in server-side request
+          handling; requires a running chromadb HTTP server with auth
+          enabled). chromadb.PersistentClient (embedded mode) has no
+          authorization layer; the exploit precondition (HTTP server +
+          auth) is entirely absent. Governium uses PersistentClient on
+          EFS exclusively; HttpClient / server.fastapi / 'chroma run'
+          never imported (repo-wide grep verified 2026-07-03); egress
+          allowlisted (DEC-044). Re-evaluate immediately if any change
+          introduces HttpClient/server mode.
+        expires: 2026-08-03T00:00:00.000Z
+  SNYK-PYTHON-CHROMADB-17337048:
+    - '*':
+        reason: >-
+          High, Authorization Bypass Through User-Controlled Key —
+          distinct bypass vector from 17337044 but same component class:
+          ChromaDB's HTTP server authentication layer. Requires a running
+          chromadb HTTP server with auth enabled and a client presenting
+          a user-controlled key. chromadb.PersistentClient (embedded
+          mode) has no authentication or authorization layer; the exploit
+          precondition (HTTP server + auth) is entirely absent. Governium
+          uses PersistentClient on EFS exclusively; HttpClient /
+          server.fastapi / 'chroma run' never imported (repo-wide grep
+          verified 2026-07-03); egress allowlisted (DEC-044).
+          Re-evaluate immediately if any change introduces
+          HttpClient/server mode.
+        expires: 2026-08-03T00:00:00.000Z
   SNYK-PYTHON-TORCH-15746467:
     - '*':
         reason: >-
