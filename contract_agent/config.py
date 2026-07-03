@@ -229,6 +229,19 @@ CHROMADB_PATH = os.environ.get(
 # ---- Logging ----
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO")
 
+
+def apply_log_level(level: str = LOG_LEVEL) -> int:
+    """Set the root logger level from a string name; fall back to INFO on an
+    unknown value (never raise). Returns the numeric level applied."""
+    numeric = getattr(logging, str(level).upper(), logging.INFO)
+    if not isinstance(numeric, int):
+        numeric = logging.INFO
+    logging.getLogger().setLevel(numeric)
+    return numeric
+
+
+apply_log_level()
+
 # ---- S3 client config (Sonar S7618: explicit timeouts for Lambda) ----
 from botocore.config import Config as BotoConfig
 S3_CLIENT_CONFIG = BotoConfig(connect_timeout=5, read_timeout=30, retries={"max_attempts": 2})
