@@ -566,3 +566,38 @@ class TestEmptyApiKeyGuard:
         with patch.dict(os.environ, env, clear=True):
             with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY not set"):
                 cfg.get_api_key()
+
+
+# =============================================================
+# apply_log_level (GOV-68)
+# =============================================================
+
+class TestApplyLogLevel:
+    """Tests for apply_log_level() — applies LOG_LEVEL to the root logger."""
+
+    def test_apply_log_level_sets_root_info(self):
+        """apply_log_level("INFO") sets the root logger's effective level to INFO.
+        Contract (AC-1, GOV-68): the function must honour known level names."""
+        import logging
+        cfg = _reload_config(LOG_LEVEL="INFO")
+        result = cfg.apply_log_level("INFO")
+        assert result == logging.INFO
+        assert logging.getLogger().level == logging.INFO
+
+    def test_apply_log_level_invalid_falls_back_to_info(self):
+        """apply_log_level("bogus") falls back to INFO and does not raise.
+        Contract (AC-2, GOV-68): unknown level names must not crash the
+        Lambda cold-start — fall back silently to INFO."""
+        import logging
+        cfg = _reload_config(LOG_LEVEL="INFO")
+        result = cfg.apply_log_level("bogus")
+        assert result == logging.INFO
+        assert logging.getLogger().level == logging.INFO
+
+    def test_log_level_applied_on_import(self):
+        """Importing contract_agent.config applies LOG_LEVEL to root logger.
+        Contract (AC-3, GOV-68): the module-level apply_log_level() call
+        must fire at cold start so Lambda does not stay at WARNING default."""
+        import logging
+        cfg = _reload_config(LOG_LEVEL="INFO")
+        assert logging.getLogger().level <= logging.INFO
