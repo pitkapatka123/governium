@@ -16,10 +16,15 @@ on:
 
 jobs:
   claude:
+    # C-thin (GOV-76): issue-opened may be triggered by the repo owner OR the
+    # governium-linear-bridge[bot] App. The bot only opens issues after the
+    # linear-bridge Lambda verifies the Linear webhook HMAC (GOV-74/75), so the
+    # HMAC verification is the effective trigger gate for bot-opened issues.
+    # Comment triggers stay owner-only — a human drives all iteration.
     if: >-
       (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude') && github.event.comment.user.login == 'pitkapatka123') ||
       (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@claude') && github.event.comment.user.login == 'pitkapatka123') ||
-      (github.event_name == 'issues' && contains(github.event.issue.body, '@claude') && github.event.issue.user.login == 'pitkapatka123')
+      (github.event_name == 'issues' && contains(github.event.issue.body, '@claude') && (github.event.issue.user.login == 'pitkapatka123' || github.event.issue.user.login == 'governium-linear-bridge[bot]'))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
