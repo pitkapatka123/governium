@@ -15,6 +15,7 @@
 # exploitability analysis with file:line evidence:
 # archives/linear-refactor-research + GOV-34 in Linear.
 # Next review forced 2026-07-12 (pre-beta-ready security pass).
+# 2026-07-04 additions (GOV-78): 4 new chromadb advisories added (17337041/17337044/17337045/17337048).
 # ============================================================
 version: v1.5.0
 ignore:
@@ -37,6 +38,68 @@ ignore:
           (treat as security carve-out). DEC-002 note: any future
           version bump is a re-ingestion-risk event — validate against
           synthetic tenants before touching EFS.
+        expires: 2026-07-12T00:00:00.000Z
+  SNYK-PYTHON-CHROMADB-17337041:
+    - '*':
+        reason: >-
+          Critical, Arbitrary Code Injection — lives in ChromaDB's FastAPI
+          HTTP server deserialization layer. Exploitation is POST-auth and
+          additionally requires trust_remote_code=true (repo-wide grep
+          verified 2026-07-03: zero hits — not set anywhere in Governium).
+          Governium runs ChromaDB embedded-only via
+          chromadb.PersistentClient on EFS (handler.py, data/ingest.py,
+          data/contract.py); chromadb.HttpClient / server.fastapi /
+          'chroma run' are never imported or started (repo-wide grep
+          verified 2026-07-03); HF_HUB_OFFLINE=1; egress allowlisted
+          (DEC-044). Both exploit preconditions (HTTP server mode and
+          trust_remote_code=true) are absent. Re-evaluate immediately if
+          any change introduces HttpClient/server mode or sets
+          trust_remote_code.
+        expires: 2026-07-12T00:00:00.000Z
+  SNYK-PYTHON-CHROMADB-17337044:
+    - '*':
+        reason: >-
+          High, Authorization Bypass Through User-Controlled Key — lives
+          in ChromaDB's HTTP server authentication layer (server-side
+          authz; bypass requires a running chromadb HTTP server with auth
+          enabled and a client presenting a user-controlled key).
+          chromadb.PersistentClient (embedded mode) has no authentication
+          or authorization layer; the exploit precondition (HTTP server +
+          auth) is entirely absent. Governium uses PersistentClient on
+          EFS exclusively; HttpClient / server.fastapi / 'chroma run'
+          never imported (repo-wide grep verified 2026-07-03); egress
+          allowlisted (DEC-044). Re-evaluate immediately if any change
+          introduces HttpClient/server mode.
+        expires: 2026-07-12T00:00:00.000Z
+  SNYK-PYTHON-CHROMADB-17337045:
+    - '*':
+        reason: >-
+          High, Incorrect Authorization — lives in ChromaDB's HTTP server
+          authorization layer (flawed authz logic in server-side request
+          handling; requires a running chromadb HTTP server with auth
+          enabled). chromadb.PersistentClient (embedded mode) has no
+          authorization layer; the exploit precondition (HTTP server +
+          auth) is entirely absent. Governium uses PersistentClient on
+          EFS exclusively; HttpClient / server.fastapi / 'chroma run'
+          never imported (repo-wide grep verified 2026-07-03); egress
+          allowlisted (DEC-044). Re-evaluate immediately if any change
+          introduces HttpClient/server mode.
+        expires: 2026-07-12T00:00:00.000Z
+  SNYK-PYTHON-CHROMADB-17337048:
+    - '*':
+        reason: >-
+          High, Authorization Bypass Through User-Controlled Key — Snyk
+          locates this vulnerability in chromadb/api/segment.py (the
+          shared segment/local API), which is loaded in embedded mode.
+          However, chromadb.PersistentClient in single-process embedded
+          mode has no authorization layer or tenant boundary to bypass and
+          no network attacker to impersonate; the CWE-639 bypass has no
+          exploitable surface without a multi-tenant server with configured
+          auth. Governium uses PersistentClient on EFS exclusively;
+          HttpClient / server.fastapi / 'chroma run' never imported
+          (repo-wide grep verified 2026-07-03); egress allowlisted
+          (DEC-044). Re-evaluate immediately if any change introduces
+          HttpClient/server mode or multi-tenant auth configuration.
         expires: 2026-07-12T00:00:00.000Z
   SNYK-PYTHON-TORCH-15746467:
     - '*':

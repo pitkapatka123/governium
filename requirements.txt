@@ -39,4 +39,5 @@ PyYAML==6.0.3
 # Snyk: SNYK-PYTHON-PYJWT-17053408 (Improper Authentication / alg-confusion, CVE-2026-48526) fixed in 2.13.0
 PyJWT[crypto]==2.13.0
 # Snyk: SNYK-PYTHON-CRYPTOGRAPHY-15263096 (Insufficient Data Auth) fixed in 46.0.5
-cryptography==46.0.6
+# Snyk: SNYK-PYTHON-CRYPTOGRAPHY-17344551 fixed in 48.0.1
+cryptography==48.0.1
