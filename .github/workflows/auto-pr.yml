@@ -9,7 +9,11 @@ name: Auto-open PR from Claude branch
 
 on:
   issue_comment:
-    types: [created]
+    # claude-code-action uses a STICKY comment: it CREATES a progress placeholder
+    # (no "Create PR" link yet) and then EDITS it at completion to add the
+    # quick_pull link. Listen to both so we catch the edit that carries the link;
+    # the if: gate + idempotency check make the extra fires safe.
+    types: [created, edited]
 
 permissions:
   contents: read
