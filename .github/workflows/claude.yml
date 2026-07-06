@@ -49,3 +49,8 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           claude_args: "--max-turns 50"
+          # C-thin (GOV-82): claude-code-action blocks bot-initiated runs by
+          # default. Allow ONLY the linear-bridge App (not '*') to initiate on
+          # bot-opened issues; combined with the owner/bot if: gate (GOV-76)
+          # and the bridge's Linear-HMAC verification, this is defense-in-depth.
+          allowed_bots: "governium-linear-bridge"
