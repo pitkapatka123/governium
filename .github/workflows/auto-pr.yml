@@ -73,9 +73,17 @@ jobs:
           [ -n "$body" ]  || body="Auto-opened from the Claude Code branch."
           body="${body}"$'\n\n'"_Auto-opened by the auto-pr workflow from ${head}. A human reviews and squash-merges._"
 
-          # Idempotency: skip if an open PR already exists for this head branch.
-          if [ "$(gh pr list --repo "$REPO" --head "$head" --state open --json number --jq 'length')" != "0" ]; then
-            echo "PR already open for $head — nothing to do."; exit 0
+          # Idempotency: skip ONLY if we can CONFIRM an open PR already exists.
+          # A failed query (e.g. the App token missing Pull requests access) must
+          # fail LOUDLY — never be misread as "already open", which silently drops
+          # the PR and reports a false success.
+          if ! existing="$(gh pr list --repo "$REPO" --head "$head" --state open --json number --jq 'length' 2>&1)"; then
+            echo "::error::gh pr list failed for $head (App token missing Pull requests access?): $existing"; exit 1
           fi
+          case "$existing" in
+            0) : ;;                                                       # no open PR — create it
+            [1-9]*) echo "PR already open for $head — nothing to do."; exit 0 ;;
+            *) echo "::error::unexpected pr-list result: '$existing'"; exit 1 ;;
+          esac
 
           gh pr create --repo "$REPO" --base "$base" --head "$head" --title "$title" --body "$body"
