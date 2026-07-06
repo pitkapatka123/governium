@@ -1,0 +1,77 @@
+name: Auto-open PR from Claude branch
+
+# claude-code-action (tag mode) pushes a branch and posts a "Create PR" link
+# instead of opening the PR (by design). This workflow parses that link from
+# the claude[bot] completion comment and opens the PR with a scoped GitHub App
+# token, so the repo's on:pull_request CI gates run automatically (a PR opened
+# with the default GITHUB_TOKEN would be stuck "approval required" and skip CI).
+# Human-in-the-loop is preserved: the operator still reviews and squash-merges.
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+jobs:
+  open-pr:
+    # Only the claude[bot] completion comment carrying a quick_pull compare link
+    # for an agent branch. claude[bot] is the only actor that can author as
+    # claude[bot], so this is the primary trust gate.
+    if: >-
+      github.event.comment.user.login == 'claude[bot]' &&
+      contains(github.event.comment.body, 'quick_pull=1') &&
+      contains(github.event.comment.body, '/compare/dev...claude/')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Mint scoped GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ secrets.GOV_BRIDGE_APP_ID }}
+          private-key: ${{ secrets.GOV_BRIDGE_APP_PRIVATE_KEY }}
+
+      - name: Parse the Create-PR link and open the PR
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          urldecode() { local s="${1//+/ }"; printf '%b' "${s//%/\\x}"; }
+
+          # Extract the first quick_pull compare URL from the (untrusted) comment body.
+          url="$(printf '%s' "$COMMENT_BODY" \
+            | grep -oE 'https://github\.com/[^ )]+/compare/dev\.\.\.claude/[^ )]*quick_pull=1[^ )]*' \
+            | head -1 || true)"
+          if [ -z "$url" ]; then echo "No quick_pull compare URL found; nothing to do."; exit 0; fi
+
+          # base...head is the path segment between /compare/ and '?'
+          pair="${url#*/compare/}"; pair="${pair%%\?*}"
+          base="${pair%%...*}"
+          head="${pair#*...}"
+
+          # title/body live in the query string (URL-encoded).
+          query="${url#*\?}"
+          title="$(urldecode "$(printf '%s' "$query" | tr '&' '\n' | sed -n 's/^title=//p' | head -1)")"
+          body="$(urldecode "$(printf '%s' "$query" | tr '&' '\n' | sed -n 's/^body=//p' | head -1)")"
+
+          # Defense-in-depth beyond the author gate: base must be dev, head an agent branch.
+          [ "$base" = "dev" ] || { echo "Unexpected base '$base' — abort."; exit 1; }
+          case "$head" in
+            claude/issue-*) : ;;
+            *) echo "Unexpected head '$head' — abort."; exit 1 ;;
+          esac
+
+          [ -n "$title" ] || title="$head"
+          [ -n "$body" ]  || body="Auto-opened from the Claude Code branch."
+          body="${body}"$'\n\n'"_Auto-opened by the auto-pr workflow from ${head}. A human reviews and squash-merges._"
+
+          # Idempotency: skip if an open PR already exists for this head branch.
+          if [ "$(gh pr list --repo "$REPO" --head "$head" --state open --json number --jq 'length')" != "0" ]; then
+            echo "PR already open for $head — nothing to do."; exit 0
+          fi
+
+          gh pr create --repo "$REPO" --base "$base" --head "$head" --title "$title" --body "$body"
