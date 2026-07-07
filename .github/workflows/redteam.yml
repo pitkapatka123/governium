@@ -26,6 +26,10 @@ on:
 
 permissions:
   contents: read
+  # id-token: write is REQUIRED by claude-code-action's GitHub App token
+  # exchange (Anthropic OIDC) — same as claude.yml. Without it the Opus audit
+  # step dies with "Could not fetch an OIDC token" before it ever runs.
+  id-token: write
 
 jobs:
   redteam:
