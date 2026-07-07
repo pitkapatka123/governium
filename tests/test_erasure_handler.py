@@ -468,6 +468,37 @@ class TestErasureExternalArtifacts:
 
 
 # =============================================================
+# S3 deletion audit logging (GDPR Art.17 traceability)
+# =============================================================
+
+
+class TestErasureS3AuditLog:
+    """Each successful S3 deletion must emit exactly one INFO audit line
+    naming the subject, file, and tenant (GDPR Art.17 CloudWatch traceability)."""
+
+    @patch("contract_agent.handler._s3_client")
+    def test_audit_line_emitted_on_successful_delete(self, mock_s3, caplog):
+        """_erasure_delete_s3_objects emits one INFO audit line per successful delete."""
+        import logging
+        from contract_agent.handler import _erasure_delete_s3_objects
+
+        with caplog.at_level(logging.INFO, logger="contract_agent.handler"):
+            s3_deleted, errors = _erasure_delete_s3_objects(
+                "tenant_abc", ["contract.pdf"], "subj-uuid-123"
+            )
+
+        assert s3_deleted == 1
+        assert errors == []
+        audit_lines = [r for r in caplog.records if "Erasure: removed document" in r.message]
+        assert len(audit_lines) == 1
+        record = audit_lines[0]
+        assert record.levelno == logging.INFO
+        assert "subj-uuid-123" in record.message
+        assert "contract.pdf" in record.message
+        assert "tenant_abc" in record.message
+
+
+# =============================================================
 # HMAC tamper-evidence on erasure audit records
 # =============================================================
 
