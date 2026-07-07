@@ -1,0 +1,202 @@
+name: Red-team gate (Opus audits the branch before PR)
+
+# =============================================================================
+# GOV-84 — autonomous audit gate. Sonnet (@claude) builds + pushes a branch and
+# posts its "Create PR" completion comment. THIS workflow fires on that comment,
+# checks out the branch, and has OPUS adversarially audit it — READ-ONLY,
+# execution-grounded, and scoped strictly to the linked issue's task.
+#
+#   CLEAN     → the PR is opened (PR = "ready"); the deterministic CI gates
+#               (Gitleaks / Snyk / SonarCloud / pytest / pip-licenses) then run
+#               and gate the merge.
+#   BLOCKERS  → scoped findings are posted on the ISSUE and @claude is re-tagged
+#               to fix — bounded to 3 rounds, ENFORCED HERE (a deterministic
+#               counter), never by the model.
+#   3 rounds  → an operator-facing decision comment (iterate or accept-as-is).
+#
+# The auditor is READ-ONLY (never commits). All consequential actions (open PR,
+# post findings, re-tag) are done by deterministic steps using the
+# governium-linear-bridge App token (the default GITHUB_TOKEN would not
+# re-trigger @claude and can't open a CI-triggering PR).
+# =============================================================================
+
+on:
+  issue_comment:
+    types: [created, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  redteam:
+    if: >-
+      github.event.comment.user.login == 'claude[bot]' &&
+      contains(github.event.comment.body, 'quick_pull=1') &&
+      contains(github.event.comment.body, '/compare/dev...claude/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Mint scoped App token
+        id: app-token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ secrets.GOV_BRIDGE_APP_ID }}
+          private-key: ${{ secrets.GOV_BRIDGE_APP_PRIVATE_KEY }}
+
+      - name: Parse branch + compute round (deterministic)
+        id: ctx
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          url="$(printf '%s' "$COMMENT_BODY" | grep -oE 'https://github\.com/[^ )]+/compare/dev\.\.\.claude/[^ )]*quick_pull=1[^ )]*' | head -1 || true)"
+          [ -n "$url" ] || { echo "::error::no quick_pull compare URL in comment"; exit 1; }
+          pair="${url#*/compare/}"; pair="${pair%%\?*}"
+          head="${pair#*...}"
+          case "$head" in claude/issue-*) : ;; *) echo "::error::unexpected head '$head'"; exit 1 ;; esac
+          if ! open_prs="$(gh pr list --repo "$REPO" --head "$head" --state open --json number --jq 'length' 2>&1)"; then
+            echo "::error::gh pr list failed: $open_prs"; exit 1
+          fi
+          if [ "$open_prs" != "0" ]; then echo "PR already open for $head — gate already cleared."; echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          prior="$(gh api "repos/$REPO/issues/$ISSUE/comments" --paginate --jq '[.[] | select(.user.login=="governium-linear-bridge[bot]") | select(.body|contains("<!--RED-TEAM-BLOCKERS-->"))] | length')"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          echo "compare_url=$url" >> "$GITHUB_OUTPUT"
+          echo "prior_rounds=$prior" >> "$GITHUB_OUTPUT"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "Auditing $head — prior blocker rounds: $prior"
+
+      - name: Checkout the agent branch
+        if: steps.ctx.outputs.skip != 'true'
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          ref: ${{ steps.ctx.outputs.head }}
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Setup Python (execution grounding)
+        if: steps.ctx.outputs.skip != 'true'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Opus red-team audit (READ-ONLY — writes verdict file only)
+        if: steps.ctx.outputs.skip != 'true'
+        uses: anthropics/claude-code-action@0cb4f3e5e764d2e00407d29b6bf0aa9df0976d88 # v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          allowed_bots: "claude"
+          claude_args: "--model opus --max-turns 30"
+          prompt: |
+            You are an INDEPENDENT ADVERSARIAL RED-TEAM AUDITOR. A different,
+            cheaper model (Sonnet, the @claude builder) wrote this change on the
+            currently-checked-out branch. Your ONE job: decide whether it is safe
+            to open a pull request, by trying to BREAK it — not to rubber-stamp,
+            and NOT to polish. You are READ-ONLY: do NOT edit files, commit, push,
+            open PRs, or post comments. Your ONLY output is the verdict file
+            described at the bottom.
+
+            ## Scope — HARD RULE
+            Audit ONLY (a) this branch's diff vs origin/dev, and (b) whether it
+            correctly accomplishes the LINKED ISSUE's stated task. Get both:
+              git fetch origin dev --quiet && git diff origin/dev...HEAD
+              gh issue view ${{ github.event.issue.number }} --repo ${{ github.repository }} --json title,body
+            Do NOT roam the rest of the repo hunting for unrelated problems. ONE
+            exception: a genuinely game-breaking security/data-leak issue anywhere
+            is always in scope.
+
+            ## Severity — report ONLY these; everything else you IGNORE
+            - P0 = blocker: a security hole, tenant-content/PII leak (incl. PII in
+              logs), a weakening of the DEC-019 zero-search default, DEC-026
+              standalone-auth boundary, DEC-031 brand wall, DEC-041/044 SSRF/egress
+              defenses, DEC-043 killswitch, or DEC-050 untrusted-input-as-data
+              handling; OR the change fails to do what the linked issue asked; OR
+              it breaks an existing test (incl. the tests/test_no_*_regression.py
+              brand wall, which is NEVER weakened).
+            - P1 = a correctness bug that will break in prod, or missing error
+              handling on a real (not hypothetical) path, WITHIN this diff's scope.
+            You DO NOT report P2/nits, style, naming, "consider library X",
+            defense-in-depth suggestions, theoretical risks, pre-existing issues
+            unrelated to this diff, or anything outside the linked issue's scope.
+            When unsure whether something is P2 or out-of-scope: DROP it.
+
+            ## Execution grounding — MANDATORY
+            An LLM auditor that reasons in prose over-flags and invents bugs. So:
+            for EVERY P0/P1 you report you MUST provide a CONCRETE reproduction —
+            either a command you actually ran that fails (paste the real output),
+            or a specific file:line + the exact input/state that triggers the bad
+            behavior and why. Actually run what you can (pytest runs from the repo
+            root; the package is contract_agent/):
+              python -m pip install -q -r requirements.txt   # if imports are needed and it's quick; skip if it times out
+              python -m pytest <the changed area's tests> -q
+            If the full test env is too heavy to install in time, run the targeted
+            tests / a focused repro you CAN, and say so — do not fabricate results.
+            A finding you cannot ground in a concrete failing command or a precise
+            file:line+trigger is NOT a P0/P1 — DROP it.
+
+            ## Verdict file — your only output
+            Write exactly this file at the repo root: redteam-verdict.md
+            - FIRST line must be exactly one of:
+                VERDICT: CLEAN
+                VERDICT: BLOCKERS
+            - CLEAN means: the change does what the issue asked, the tests you ran
+              pass, and you found no grounded P0/P1.
+            - If BLOCKERS, follow with a numbered markdown list; each item:
+              `Pn — path:line — <one-line problem> — repro: <failing command output
+              or exact file:line+trigger> — fix: <one-line fix>`.
+            Keep it tight. Be honest — never write CLEAN if it isn't; never invent
+            a BLOCKER to look thorough.
+
+      - name: Act on verdict (deterministic; App token)
+        if: steps.ctx.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number }}
+          HEAD: ${{ steps.ctx.outputs.head }}
+          COMPARE_URL: ${{ steps.ctx.outputs.compare_url }}
+          PRIOR: ${{ steps.ctx.outputs.prior_rounds }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ ! -f redteam-verdict.md ]; then
+            echo "::error::auditor produced no verdict file"
+            gh issue comment "$ISSUE" --repo "$REPO" --body "🔴 Red-team: the audit did not produce a verdict (run: $RUN_URL). No PR opened. A human should check the run."
+            exit 1
+          fi
+          verdict="$(head -1 redteam-verdict.md | tr -d '\r')"
+          round=$(( PRIOR + 1 ))
+
+          if [ "$verdict" = "VERDICT: CLEAN" ]; then
+            q="${COMPARE_URL#*\?}"
+            urldecode() { local s="${1//+/ }"; printf '%b' "${s//%/\\x}"; }
+            title="$(urldecode "$(printf '%s' "$q" | tr '&' '\n' | sed -n 's/^title=//p' | head -1)")"
+            body="$(urldecode "$(printf '%s' "$q" | tr '&' '\n' | sed -n 's/^body=//p' | head -1)")"
+            [ -n "$title" ] || title="$HEAD"
+            body="${body}"$'\n\n'"_✅ Red-team (Opus) cleared this branch (round ${round}); PR opened by the gate. Deterministic CI gates still apply; a human squash-merges._"
+            url="$(gh pr create --repo "$REPO" --base dev --head "$HEAD" --title "$title" --body "$body")"
+            gh issue comment "$ISSUE" --repo "$REPO" --body "✅ **Red-team (Opus) — no blockers** (round ${round}). Branch \`${HEAD}\` cleared; pull request opened: ${url}. Deterministic CI gates (Gitleaks/Snyk/SonarCloud/pytest/pip-licenses) run there; a human squash-merges. Audit run: ${RUN_URL}"
+            echo "CLEAN → opened $url"
+            exit 0
+          fi
+
+          if [ "$verdict" = "VERDICT: BLOCKERS" ]; then
+            findings="$(tail -n +2 redteam-verdict.md)"
+            # round = PRIOR + 1. Escalate when this is the 3rd audit still finding
+            # blockers (PRIOR == 2 → 2 prior re-tags → this is red-team #3): up to
+            # 3 red-teams, then the operator decides. No 3rd @claude re-tag.
+            if [ "$PRIOR" -ge 2 ]; then
+              gh issue comment "$ISSUE" --repo "$REPO" --body "$(printf '⚠️ <!--RED-TEAM-OPERATOR-DECISION--> **Red-team: 3 rounds done, blockers still open.** Operator decision needed.\n\n%s\n\n---\n**To iterate again:** reply with `@claude` + guidance on this issue.\n**To accept as-is:** open the PR yourself via the "Create PR" link in the completion comment above.\nAudit run: %s' "$findings" "$RUN_URL")"
+              echo "BLOCKERS at round $round (>=3) → operator decision"
+              exit 0
+            fi
+            gh issue comment "$ISSUE" --repo "$REPO" --body "$(printf '🔴 <!--RED-TEAM-BLOCKERS--> **Red-team (Opus) — round %s: blockers found.** @claude please fix ONLY the items below on this same branch (do not widen scope) and push; the red-team will re-audit.\n\n%s\n\nAudit run: %s' "$round" "$findings" "$RUN_URL")"
+            echo "BLOCKERS at round $round → re-tagged @claude"
+            exit 0
+          fi
+
+          echo "::error::unrecognized verdict first line: '$verdict'"
+          gh issue comment "$ISSUE" --repo "$REPO" --body "🔴 Red-team: audit verdict was malformed (run: $RUN_URL). No PR opened; a human should check."
+          exit 1

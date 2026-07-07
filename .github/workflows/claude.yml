@@ -17,12 +17,13 @@ on:
 jobs:
   claude:
     # C-thin (GOV-76): issue-opened may be triggered by the repo owner OR the
-    # governium-linear-bridge[bot] App. The bot only opens issues after the
-    # linear-bridge Lambda verifies the Linear webhook HMAC (GOV-74/75), so the
-    # HMAC verification is the effective trigger gate for bot-opened issues.
-    # Comment triggers stay owner-only — a human drives all iteration.
+    # governium-linear-bridge[bot] App (after the bridge Lambda verifies the
+    # Linear webhook HMAC — GOV-74/75). GOV-84: issue COMMENTS may also be
+    # triggered by the bridge bot, so the red-team gate can re-tag @claude to
+    # fix its findings (bounded to 3 rounds by redteam.yml). PR-review comments
+    # stay owner-only.
     if: >-
-      (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude') && github.event.comment.user.login == 'pitkapatka123') ||
+      (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude') && (github.event.comment.user.login == 'pitkapatka123' || github.event.comment.user.login == 'governium-linear-bridge[bot]')) ||
       (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@claude') && github.event.comment.user.login == 'pitkapatka123') ||
       (github.event_name == 'issues' && contains(github.event.issue.body, '@claude') && (github.event.issue.user.login == 'pitkapatka123' || github.event.issue.user.login == 'governium-linear-bridge[bot]'))
     runs-on: ubuntu-latest
@@ -48,7 +49,9 @@ jobs:
         uses: anthropics/claude-code-action@0cb4f3e5e764d2e00407d29b6bf0aa9df0976d88 # v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          claude_args: "--max-turns 50"
+          # GOV-84: the BUILDER runs on Sonnet (cheaper / saves Opus quota);
+          # Opus is reserved for the read-only red-team audit in redteam.yml.
+          claude_args: "--model sonnet --max-turns 50"
           # C-thin (GOV-82): claude-code-action blocks bot-initiated runs by
           # default. Allow ONLY the linear-bridge App (not '*') to initiate on
           # bot-opened issues; combined with the owner/bot if: gate (GOV-76)
