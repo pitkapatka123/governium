@@ -92,7 +92,14 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           allowed_bots: "claude"
-          claude_args: "--model opus --max-turns 30"
+          # In prompt mode the action allows only read-only tools by default —
+          # verification run 1 (run 28896261480) ended with 13 permission
+          # denials and no verdict file. Allow exactly what the audit prompt
+          # requires: git diff/fetch, gh issue view, pytest grounding, and
+          # writing the single verdict file. Nothing else (stays read-only).
+          claude_args: >-
+            --model opus --max-turns 30
+            --allowedTools "Bash(git:*),Bash(gh issue view:*),Bash(python:*),Bash(pytest:*),Write(redteam-verdict.md)"
           prompt: |
             You are an INDEPENDENT ADVERSARIAL RED-TEAM AUDITOR. A different,
             cheaper model (Sonnet, the @claude builder) wrote this change on the
