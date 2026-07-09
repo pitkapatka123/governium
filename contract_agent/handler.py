@@ -412,7 +412,7 @@ def _erasure_delete_chromadb_chunks(tenant_id, subject_id):
     return chunks_deleted, errors
 
 
-def _erasure_delete_s3_objects(tenant_id, files_affected):
+def _erasure_delete_s3_objects(tenant_id, files_affected, subject_id):
     """Step C: Delete S3 source documents.
     Returns (s3_deleted, errors)."""
     s3_deleted = 0
@@ -425,6 +425,10 @@ def _erasure_delete_s3_objects(tenant_id, files_affected):
                 ExpectedBucketOwner=S3_BUCKET_OWNER,
             )
             s3_deleted += 1
+            logger.info(
+                "Erasure: removed document subject=%s file=%s tenant=%s",
+                hash_filename(subject_id), hash_filename(source_file), tenant_id,
+            )
         except Exception as e:
             logger.warning(
                 "S3 delete failed for tenant=%s file_hash=%s: %s",
@@ -771,7 +775,7 @@ def erasure_handler(event, context):
     errors.extend(step_b_errors)
 
     # Step C: Delete S3 source documents
-    s3_deleted, step_c_errors = _erasure_delete_s3_objects(tenant_id, files_affected)
+    s3_deleted, step_c_errors = _erasure_delete_s3_objects(tenant_id, files_affected, subject_id)
     errors.extend(step_c_errors)
 
     # Step C2 (DEC-046): Delete external-search cache entries and

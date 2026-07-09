@@ -557,3 +557,49 @@ class TestErasureAuditHMAC:
         assert hmacs[0] == hmacs[1], (
             "HMAC must be deterministic for the same identity fields"
         )
+
+
+# =============================================================
+# S3 audit log — GDPR Art.17 CloudWatch traceability
+# =============================================================
+
+
+class TestErasureS3AuditLog:
+    """Each successful S3 deletion must emit exactly one INFO audit line
+    naming the subject hash, file hash, and tenant — never raw PII."""
+
+    @patch("contract_agent.handler._s3_client")
+    def test_audit_line_emitted_on_successful_delete(self, mock_s3, caplog):
+        """One INFO audit line per successful S3 delete, using hashed values."""
+        import logging
+        from contract_agent.handler import _erasure_delete_s3_objects
+        from contract_agent.logging_utils import hash_filename
+
+        subject_id = "subj-uuid-123"
+        source_file = "contract.pdf"
+        tenant_id = "tenant_abc"
+
+        expected_subject_hash = hash_filename(subject_id)
+        expected_file_hash = hash_filename(source_file)
+
+        with caplog.at_level(logging.INFO, logger="contract_agent.handler"):
+            s3_deleted, errors = _erasure_delete_s3_objects(
+                tenant_id, [source_file], subject_id
+            )
+
+        assert s3_deleted == 1
+        assert errors == []
+
+        audit_records = [
+            r for r in caplog.records
+            if "Erasure: removed document" in r.getMessage()
+        ]
+        assert len(audit_records) == 1, (
+            f"Expected exactly 1 audit line, got {len(audit_records)}: {caplog.text}"
+        )
+        msg = audit_records[0].getMessage()
+        assert f"subject={expected_subject_hash}" in msg
+        assert f"file={expected_file_hash}" in msg
+        assert f"tenant={tenant_id}" in msg
+        assert subject_id not in msg, "Raw subject_id must not appear in log"
+        assert source_file not in msg, "Raw filename must not appear in log"
