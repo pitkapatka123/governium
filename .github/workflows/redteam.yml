@@ -173,7 +173,7 @@ jobs:
             --model opus --max-turns 30
             --permission-mode acceptEdits
             --setting-sources user
-            --allowedTools "Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*),Bash(git rev-parse:*),Bash(git ls-files:*),Bash(gh issue view:*),Bash(python:*),Bash(pytest:*),Bash(pip install:*)"
+            --allowedTools "Read(//home/runner/work/_temp/redteam-dossier.md),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*),Bash(git rev-parse:*),Bash(git ls-files:*),Bash(gh issue view:*),Bash(python:*),Bash(pytest:*),Bash(pip install:*)"
           prompt: |
             You are an INDEPENDENT ADVERSARIAL RED-TEAM AUDITOR. A different,
             cheaper model (Sonnet, the @claude builder) wrote this change on the
